@@ -27,6 +27,6 @@ services:
       - key: ADMIN_TOKEN
         sync: false
       - key: TURN_URLS
-        value: ""
+        value: "turn:staticauth.openrelay.metered.ca:80?transport=udp,turn:staticauth.openrelay.metered.ca:80?transport=tcp,turns:staticauth.openrelay.metered.ca:443?transport=tcp"
       - key: TURN_SHARED_SECRET
-        value: ""
+        value: "openrelayprojectsecret"
