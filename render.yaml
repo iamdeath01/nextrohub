@@ -6,7 +6,7 @@ services:
     region: singapore
     domains:
       - p2playr.com
-    buildCommand: if [ -f source.tar.gz ]; then tar -xzf source.tar.gz; fi && if [ -f source-patch.tar.gz ]; then tar -xzf source-patch.tar.gz; fi && rm -f apps/web/public/downloads/NextroHubHost.exe apps/web/public/downloads/NextroHubStarterGame.exe apps/web/public/downloads/NextroHubHost.zip apps/web/public/downloads/P2PlayHost.zip && corepack enable && pnpm install --frozen-lockfile --prod=false && P2PLAY_STATIC_EXPORT=true NEXT_PUBLIC_API_URL=/ pnpm --dir apps/web build
+    buildCommand: if [ -f source.tar.gz ]; then tar -xzf source.tar.gz; fi && if [ -f source-patch.tar.gz ]; then tar -xzf source-patch.tar.gz; fi && rm -f apps/web/public/downloads/NextroHubHost.exe apps/web/public/downloads/NextroHubStarterGame.exe apps/web/public/downloads/NextroHubHost.zip apps/web/public/downloads/P2PlayHost.zip && corepack enable && pnpm install --frozen-lockfile --prod=false && P2PLAY_STATIC_EXPORT=true NEXT_PUBLIC_API_URL=/ pnpm --dir apps/web build && rm -f apps/web/out/downloads/NextroHubHost.exe apps/web/out/downloads/NextroHubStarterGame.exe apps/web/out/downloads/NextroHubHost.zip apps/web/out/downloads/P2PlayHost.zip
     startCommand: pnpm --dir apps/api migrate && pnpm --dir apps/api start
     healthCheckPath: /ready
     envVars:
