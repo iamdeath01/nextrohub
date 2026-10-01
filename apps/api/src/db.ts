@@ -20,6 +20,37 @@ export const pool = new pg.Pool({
   } : undefined
 });
 
+export function isSafeIntegrationDatabaseUrl(value: string | undefined): value is string {
+  if (!value) return false;
+  try {
+    const url = new URL(value);
+    const database = decodeURIComponent(url.pathname.slice(1));
+    return ["postgres:", "postgresql:"].includes(url.protocol) &&
+      ["localhost", "127.0.0.1", "::1", "[::1]"].includes(url.hostname) &&
+      /^p2play_test_[a-z0-9_]{1,48}$/.test(database);
+  } catch {
+    return false;
+  }
+}
+
+if (process.env.P2PLAY_INTEGRATION_DB === "1" &&
+    (process.env.NODE_ENV === "production" || !isSafeIntegrationDatabaseUrl(process.env.DATABASE_URL))) {
+  throw new Error("P2PLAY_INTEGRATION_DB is restricted to an explicitly named localhost p2play_test_* database");
+}
+
+export async function assertIntegrationDatabaseIsolated(): Promise<void> {
+  if (process.env.P2PLAY_INTEGRATION_DB !== "1" || process.env.NODE_ENV === "production" ||
+      !isSafeIntegrationDatabaseUrl(process.env.DATABASE_URL)) {
+    throw new Error("Database integration tests require an explicitly named localhost p2play_test_* database");
+  }
+  const result = await pool.query("SELECT current_database() AS database, current_schema() AS schema");
+  const expectedDatabase = decodeURIComponent(new URL(process.env.DATABASE_URL!).pathname.slice(1));
+  if (result.rows[0]?.database !== expectedDatabase || !/^p2play_test_[a-z0-9_]{1,48}$/.test(result.rows[0]?.database ?? "") ||
+      result.rows[0]?.schema !== "public") {
+    throw new Error("Refusing database integration test: active database does not match its isolated localhost target");
+  }
+}
+
 let poolClose: Promise<void> | undefined;
 
 export function closePool(): Promise<void> {

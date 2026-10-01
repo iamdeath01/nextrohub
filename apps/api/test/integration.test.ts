@@ -4,13 +4,14 @@ import { randomUUID } from "node:crypto";
 import { buildServer } from "../src/server.js";
 import { configFromEnv } from "../src/config.js";
 import { SessionService } from "../src/sessions.js";
-import { pool } from "../src/db.js";
+import { assertIntegrationDatabaseIsolated, pool } from "../src/db.js";
 import WebSocket from "ws";
 
 const integration = process.env.P2PLAY_INTEGRATION_DB === "1" ? test : test.skip;
 const DEMO_ID = randomUUID();
 
 integration("PostgreSQL free demo, paid mock proration, rights gate and host fault", async () => {
+  await assertIntegrationDatabaseIsolated();
   const config = configFromEnv({ ...process.env, NODE_ENV: "test", MOCK_PAYMENTS: "true", PLAYER_RECONNECT_GRACE_MS: "100",
     CLOUDFLARE_TURN_KEY_ID: "", CLOUDFLARE_TURN_API_TOKEN: "" });
   const app = await buildServer(config);

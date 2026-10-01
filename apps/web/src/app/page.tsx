@@ -56,7 +56,12 @@ function GameCard({ game, index, onClick }: { game: Game; index: number; onClick
   </button>;
 }
 
-function HostPicker({ game, onClose, onPlay }: { game: Game; onClose: () => void; onPlay: (host: Host) => void }) {
+function coinRate(paise: number, scale: number) {
+  const units = Math.ceil(paise * scale / 100);
+  return `${(units / scale).toLocaleString(undefined, { maximumFractionDigits: 2 })} coins`;
+}
+
+function HostPicker({ game, onClose, onPlay, cashEnabled, coinScale }: { game: Game; onClose: () => void; onPlay: (host: Host) => void; cashEnabled: boolean; coinScale: number }) {
   const [hosts, setHosts] = useState<Host[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -73,22 +78,18 @@ function HostPicker({ game, onClose, onPlay }: { game: Game; onClose: () => void
     {loading ? <div className="picker-state"><div className="skeleton-row"/><div className="skeleton-row"/></div> : error ? <div className="picker-state"><CircleHelp size={30}/><h3>Couldn't load hosts</h3><p>{error}</p><button className="button button-secondary" onClick={() => void load()}>Try again</button></div> : hosts.length === 0 ? <div className="picker-state"><MonitorPlay size={34}/><h3>No PC online for this game yet</h3><p>Hosts choose when their gaming PCs are available. Check back shortly or explore another game.</p><button className="button button-secondary" onClick={onClose}>Explore games</button></div> : <div className="host-list">
       {hosts.map((host, index) => <div className={`host-option ${index === 0 ? "best-host" : ""}`} key={host.installationId}>
         <div className="host-rank"><div className="host-icon"><MonitorPlay size={21}/></div><div><span className="host-badge">{index === 0 ? <><Zap size={13}/> BEST CONNECTION</> : `OPTION ${index + 1}`}</span><h3>{host.gpu}</h3><span className="muted">Hosted by {host.hostDisplayName || "Community host"} · {host.name}{host.ramGb ? ` · ${host.ramGb} GB RAM` : ""}</span></div></div>
-        <div className="host-facts"><div><span>CONNECTION</span><strong className="quality-text"><Signal size={16}/> {host.connectionQuality || "Available"}</strong><small>{host.latencyMs === null || host.latencyMs === undefined ? "Measured on connect" : `${host.latencyMs} ms estimated`}</small></div><div><span>RELIABILITY</span><strong>{host.reliability === undefined ? "New host" : `${Math.round(host.reliability)}%`}</strong><small>Session completion</small></div><div><span>PRICE</span><strong>{game.isDemoFree ? "Free" : rupees(host.pricePerHourPaise)}<em>{game.personalOnly && !game.sharedFree ? " personal play" : game.isDemoFree ? " free play" : "/hour"}</em></strong><small>{host.surgePaise > 0 ? `${rupees(host.surgePaise)}/hr demand adjustment` : "Choose 15, 30 or 60 min"}</small>{!game.personalOnly && <small>Host earning: {rupees(host.potentialHostEarningsPerHourPaise)}/hr estimate</small>}</div></div>
+        <div className="host-facts"><div><span>CONNECTION</span><strong className="quality-text"><Signal size={16}/> {host.connectionQuality || "Available"}</strong><small>{host.latencyMs === null || host.latencyMs === undefined ? "Measured on connect" : `${host.latencyMs} ms estimated`}</small></div><div><span>RELIABILITY SCORE</span><strong>{host.reliability === undefined ? "New host" : `${Math.round(host.reliability)}/100`}</strong><small>Based on session history</small></div><div><span>PRICE</span><strong>{game.isDemoFree || game.sharedFree || (game.personalOnly && !game.sharedFree) ? "Free" : cashEnabled ? rupees(host.pricePerHourPaise) : coinRate(host.pricePerHourPaise, coinScale)}<em>{game.personalOnly && !game.sharedFree ? " personal play" : game.isDemoFree || game.sharedFree ? " free play" : "/hour"}</em></strong><small>{host.surgePaise > 0 ? `${cashEnabled ? rupees(host.surgePaise) : coinRate(host.surgePaise, coinScale)}/hr demand adjustment` : "Choose 15, 30 or 60 min"}</small>{!game.personalOnly && <small>Host earning: {cashEnabled ? rupees(host.potentialHostEarningsPerHourPaise) : coinRate(host.potentialHostEarningsPerHourPaise, coinScale)}/hr estimate</small>}</div></div>
         <button className={`button ${index === 0 ? "button-primary" : "button-secondary"} host-play`} onClick={() => onPlay(host)}>Play on this PC <ArrowRight size={17}/></button>
       </div>)}
     </div>}
   </section></div>;
 }
 
-function Checkout({ game, host, onClose, onStarted }: { game: Game; host: Host; onClose: () => void; onStarted: (session: Session, playMode: PlayMode) => void }) {
+function Checkout({ game, host, onClose, onStarted, platformConfig, paymentConfigLoading, paymentConfigError, paymentConfigRetry }: { game: Game; host: Host; onClose: () => void; onStarted: (session: Session, playMode: PlayMode) => void; platformConfig: PlatformPaymentConfig | null; paymentConfigLoading: boolean; paymentConfigError: string; paymentConfigRetry: () => Promise<void> }) {
   const { user } = useAuth();
   const [minutes, setMinutes] = useState<15 | 30 | 60>(30);
   const [playMode, setPlayMode] = useState<PlayMode>(savedPlayMode);
   const [coinBalanceUnits, setCoinBalanceUnits] = useState<number | null>(null);
-  const [platformConfig, setPlatformConfig] = useState<PlatformPaymentConfig | null>(null);
-  const [paymentConfigLoading, setPaymentConfigLoading] = useState(true);
-  const [paymentConfigError, setPaymentConfigError] = useState("");
-  const paymentConfigRevision = useRef(0);
   const [reviewQuote, setReviewQuote] = useState<Quote | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -99,27 +100,7 @@ function Checkout({ game, host, onClose, onStarted }: { game: Game; host: Host; 
   const coinScale = platformConfig?.coinScale ?? 100;
   const coinCostUnits = Math.ceil(estimatedPaise * coinScale / 100);
   const coinDisplay = (units: number) => (units / coinScale).toLocaleString(undefined, { maximumFractionDigits: 2 });
-  const coinOnly = paymentOptions.primary === "coins";
-  const paymentConfigRetry = useCallback(async () => {
-    const revision = ++paymentConfigRevision.current;
-    setPaymentConfigLoading(true);
-    setPaymentConfigError("");
-    try {
-      const config = await api<PlatformPaymentConfig>("/platform/config");
-      if (!Number.isSafeInteger(config.coinScale) || config.coinScale <= 0 || typeof config.coinsEnabled !== "boolean" || typeof config.cashCheckoutEnabled !== "boolean") {
-        throw new Error("Payment settings were incomplete.");
-      }
-      if (revision === paymentConfigRevision.current) setPlatformConfig(config);
-    } catch (cause) {
-      if (revision === paymentConfigRevision.current) {
-        setPlatformConfig(null);
-        setPaymentConfigError(cause instanceof Error ? cause.message : "Could not check payment availability.");
-      }
-    } finally {
-      if (revision === paymentConfigRevision.current) setPaymentConfigLoading(false);
-    }
-  }, []);
-  useEffect(() => { void paymentConfigRetry(); }, [paymentConfigRetry]);
+  const coinOnly = paymentOptions.primary === "coins" || paymentOptions.paidPublic && platformConfig?.cashCheckoutEnabled !== true && platformConfig?.coinsEnabled !== false;
   useEffect(() => {
     let current = true;
     if (user) void api<{ balanceUnits: number }>("/coins/wallet").then(wallet => { if (current) setCoinBalanceUnits(wallet.balanceUnits); }).catch(() => { if (current) setCoinBalanceUnits(null); });
@@ -213,7 +194,7 @@ function Checkout({ game, host, onClose, onStarted }: { game: Game; host: Host; 
       if (reservation.quote.amountPaise !== estimatedPaise) {
         await post(`/sessions/${sessionId}/end`); sessionId = undefined;
         setReviewQuote(reservation.quote);
-        setError(`The host price changed. Review the updated total of ${rupees(reservation.quote.amountPaise, 2)} before using coins.`);
+        setError(`The host price changed. Review the updated total of ${coinDisplay(Math.ceil(reservation.quote.amountPaise * coinScale / 100))} coins before checkout.`);
         return;
       }
       const result = await post<{ session: Session }>(`/sessions/${sessionId}/payment/coins`);
@@ -233,9 +214,9 @@ function Checkout({ game, host, onClose, onStarted }: { game: Game; host: Host; 
       <button type="button" className={playMode === "phone" ? "selected" : ""} aria-pressed={playMode === "phone"} onClick={() => setAndSaveMode("phone")}><Smartphone size={20}/><span><strong>Phone</strong><small>Touch controls · landscape recommended</small></span></button>
       <button type="button" className={playMode === "pc" ? "selected" : ""} aria-pressed={playMode === "pc"} onClick={() => setAndSaveMode("pc")}><MonitorPlay size={20}/><span><strong>PC</strong><small>Keyboard and mouse</small></span></button>
     </div>
-    <div className="checkout-section-title"><span>PLAY TIME</span><span>{game.personalOnly && !game.sharedFree ? "Free personal play" : game.isDemoFree ? "Free play" : `${rupees(currentQuote?.pricePerHourPaise ?? host.pricePerHourPaise)}/hour`}</span></div>
+    <div className="checkout-section-title"><span>PLAY TIME</span><span>{game.personalOnly && !game.sharedFree ? "Free personal play" : game.isDemoFree || game.sharedFree ? "Free play" : `${coinOnly ? coinRate(currentQuote?.pricePerHourPaise ?? host.pricePerHourPaise, coinScale) : rupees(currentQuote?.pricePerHourPaise ?? host.pricePerHourPaise)}/hour`}</span></div>
     <div className="duration-options">{([15, 30, 60] as const).map(value => <button key={value} className={minutes === value ? "selected" : ""} onClick={() => { setMinutes(value); setReviewQuote(null); setError(""); }}><strong>{value}</strong><span>min</span></button>)}</div>
-    <div className="price-lines"><div><span>Base game time · {minutes} min</span><strong>{coinOnly ? `${coinDisplay(Math.ceil(basePaise * coinScale / 100))} coins` : rupees(basePaise, 2)}</strong></div><div><span>Demand adjustment</span><strong>{coinOnly ? `${coinDisplay(Math.ceil((estimatedPaise - basePaise) * coinScale / 100))} coins` : rupees(estimatedPaise - basePaise, 2)}</strong></div><div><span>Platform fee</span><strong>{coinOnly ? "0 coins" : "₹0"}</strong></div><div className="price-total"><span>{coinOnly ? "Total in coins" : "Due now"}</span><strong>{coinOnly ? `${coinDisplay(coinCostUnits)} coins` : rupees(estimatedPaise, 2)}</strong></div></div>
+    {game.personalOnly && !game.sharedFree ? <div className="price-total"><span>Personal play</span><strong>Free</strong></div> : <div className="price-lines"><div><span>Base game time · {minutes} min</span><strong>{coinOnly ? `${coinDisplay(Math.ceil(basePaise * coinScale / 100))} coins` : rupees(basePaise, 2)}</strong></div><div><span>Demand adjustment</span><strong>{coinOnly ? `${coinDisplay(Math.ceil((estimatedPaise - basePaise) * coinScale / 100))} coins` : rupees(estimatedPaise - basePaise, 2)}</strong></div><div><span>Platform fee</span><strong>{coinOnly ? "0 coins" : "₹0"}</strong></div><div className="price-total"><span>{coinOnly ? "Total in coins" : "Due now"}</span><strong>{coinOnly ? `${coinDisplay(coinCostUnits)} coins` : rupees(estimatedPaise, 2)}</strong></div></div>}
     {error && <div className="inline-error" role="alert">{error}</div>}
       {paymentOptions.showPlay && <button className="button button-primary full checkout-pay" onClick={() => void play()} disabled={busy}>{busy ? "Starting your session…" : game.personalOnly && !game.sharedFree ? "Play from my PC" : "Start free session"}<ArrowRight size={19}/></button>}
       {paymentOptions.showCash && <button className={`button ${paymentOptions.primary === "cash" ? "button-primary" : "button-outline"} full checkout-pay`} onClick={() => void play()} disabled={busy}>{busy ? "Starting your session…" : "Pay & play"}<ArrowRight size={19}/></button>}
@@ -266,6 +247,10 @@ export default function HomePage() {
   const [player, setPlayer] = useState<{ session: Session; game: Game; playMode: PlayMode } | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [notice, setNotice] = useState("");
+  const [platformConfig, setPlatformConfig] = useState<PlatformPaymentConfig | null>(null);
+  const [paymentConfigLoading, setPaymentConfigLoading] = useState(true);
+  const [paymentConfigError, setPaymentConfigError] = useState("");
+  const paymentConfigRevision = useRef(0);
   const previousUserId = useRef<string | null | undefined>(undefined);
 
   const loadGames = useCallback(async () => {
@@ -274,6 +259,18 @@ export default function HomePage() {
     finally { setLoading(false); }
   }, []);
   useEffect(() => { void loadGames(); const refresh = window.setInterval(() => void loadGames(), 20000); return () => window.clearInterval(refresh); }, [loadGames]);
+  const loadPlatformConfig = useCallback(async () => {
+    const revision = ++paymentConfigRevision.current;
+    setPaymentConfigLoading(true); setPaymentConfigError("");
+    try {
+      const config = await api<PlatformPaymentConfig>("/platform/config");
+      if (!Number.isSafeInteger(config.coinScale) || config.coinScale <= 0 || typeof config.coinsEnabled !== "boolean" || typeof config.cashCheckoutEnabled !== "boolean") throw new Error("Payment settings were incomplete.");
+      if (revision === paymentConfigRevision.current) setPlatformConfig(config);
+    } catch (cause) {
+      if (revision === paymentConfigRevision.current) { setPlatformConfig(null); setPaymentConfigError(cause instanceof Error ? cause.message : "Could not check payment availability."); }
+    } finally { if (revision === paymentConfigRevision.current) setPaymentConfigLoading(false); }
+  }, []);
+  useEffect(() => { void loadPlatformConfig(); }, [loadPlatformConfig]);
   useEffect(() => {
     const nextUserId = user?.id ?? null;
     const oldUserId = previousUserId.current;
@@ -331,13 +328,13 @@ export default function HomePage() {
       </main>
       <footer className="site-footer"><Link href="/" className="brand" aria-label="P2Playr home"><span className="brand-mark"><Gamepad2 size={18}/></span><span>P2Playr</span></Link><span>Play PC games from wherever you are.</span><Link href="/host">Host a PC <ArrowUpRight size={14}/></Link></footer>
     </div>
-    {selectedGame && !selectedHost && <HostPicker game={selectedGame} onClose={() => setSelectedGame(null)} onPlay={chooseHost}/>}
-    {selectedGame && selectedHost && !player && <Checkout game={selectedGame} host={selectedHost} onClose={() => setSelectedHost(null)} onStarted={(session, playMode) => { setPlayer({ session, game: selectedGame, playMode }); setSelectedHost(null); setSelectedGame(null); }}/>}
+    {selectedGame && !selectedHost && <HostPicker game={selectedGame} onClose={() => setSelectedGame(null)} onPlay={chooseHost} cashEnabled={platformConfig?.cashCheckoutEnabled === true} coinScale={platformConfig?.coinScale ?? 100}/>}
+    {selectedGame && selectedHost && !player && <Checkout game={selectedGame} host={selectedHost} platformConfig={platformConfig} paymentConfigLoading={paymentConfigLoading} paymentConfigError={paymentConfigError} paymentConfigRetry={loadPlatformConfig} onClose={() => setSelectedHost(null)} onStarted={(session, playMode) => { setPlayer({ session, game: selectedGame, playMode }); setSelectedHost(null); setSelectedGame(null); }}/>}
     {authOpen && <AuthModal onClose={() => { setAuthOpen(false); setPendingHost(null); }} onSuccess={authSuccess}/>}
     {walletOpen && <WalletModal onClose={() => setWalletOpen(false)}/>}
     {historyOpen && <SessionHistoryModal onClose={() => setHistoryOpen(false)}/>}
     {recoveryOpen && <RecoveryCodeModal onClose={() => setRecoveryOpen(false)}/>}
-    {player && <PlayerStage session={player.session} gameTitle={player.game.title} playMode={player.playMode} onReturn={() => { setPlayer(null); void loadGames(); }} onSwitchHost={() => { setSelectedGame(player.game); setPlayer(null); }}/ >}
+    {player && <PlayerStage session={player.session} gameTitle={player.game.title} playMode={player.playMode} personalFree={player.game.personalOnly === true && !player.game.sharedFree} onReturn={() => { setPlayer(null); void loadGames(); }} onSwitchHost={() => { setSelectedGame(player.game); setPlayer(null); }}/ >}
     {notice && <div className="toast"><Check size={17}/>{notice}</div>}
   </>;
 }

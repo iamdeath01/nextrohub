@@ -7,7 +7,7 @@ with no personal files or signed-in personal apps.
 Requirements: Windows 11, a current NVIDIA driver and supported NVIDIA GPU,
 and FFmpeg with the gfxcapture filter, h264_nvenc encoder, and libopus encoder.
 
-1. Start P2PlayrHost-v0.1.0-b998377a443907e8.exe. Sign in at p2playr.com, create a host machine, then copy
+1. Start P2PlayrHost-v0.1.0-80a90c2defe9bfbf.exe. Sign in at p2playr.com, create a host machine, then copy
    its machine ID and one-time token into the app. The token is encrypted for
    this Windows account and cleared from the screen after pairing.
 2. Scan Steam and Epic to find installed titles, select the game, and choose its
@@ -23,7 +23,7 @@ and FFmpeg with the gfxcapture filter, h264_nvenc encoder, and libopus encoder.
 6. On a different Windows account, pair again; credentials use Windows DPAPI.
 
 The Host download does not bundle FFmpeg. The optional winget package is GPL-3.0.
-Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.1.0-b998377a443907e8.exe. If the
+Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.1.0-80a90c2defe9bfbf.exe. If the
 app reports a missing filter, encoder, or NVIDIA device, use a Windows FFmpeg
 build containing all three required components and check again. Host
 logs are saved beside the per-user P2Playr Host configuration as host.log.
@@ -34,4 +34,4 @@ or anti-cheat games, exclusive fullscreen, remote use, and publishers' licensing
 may prevent use. VALORANT is not supported. The process job is not a security
 sandbox; do not host untrusted games on an account with personal data.
 
-Release source: ac001dc530d9977ea01706a270331711638e172e-b998377a443907e8
+Release source: 3c8a14fca79e9dac75ce26fff09ca724da5203e6-80a90c2defe9bfbf

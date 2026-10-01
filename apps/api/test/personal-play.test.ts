@@ -3,12 +3,13 @@ import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { buildServer } from "../src/server.js";
 import { configFromEnv } from "../src/config.js";
-import { pool } from "../src/db.js";
+import { assertIntegrationDatabaseIsolated, pool } from "../src/db.js";
 import { tokenHash } from "../src/security.js";
 
 const integration = process.env.P2PLAY_INTEGRATION_DB === "1" ? test : test.skip;
 
 integration("owner-only game stays hidden, reserves free and rejects other accounts", async () => {
+  await assertIntegrationDatabaseIsolated();
   const adminToken = `personal-test-${randomUUID()}`;
   const app = await buildServer(configFromEnv({ ...process.env, NODE_ENV: "test", MOCK_PAYMENTS: "true", ADMIN_TOKEN: adminToken }));
   const suffix = randomUUID().slice(0, 8);

@@ -1,10 +1,11 @@
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { pool, transaction } from "./db.js";
+import { assertIntegrationDatabaseIsolated, pool, transaction } from "./db.js";
 
 const migrations = ["001_initial", "002_public_host_name", "003_personal_play", "004_shared_personal_games", "005_rebrand_starter_game", "006_coin_ledger", "007_coin_ledger_hardening", "008_database_api_boundary", "009_game_title_scope", "010_account_recovery"];
 
 try {
+  if (process.env.P2PLAY_INTEGRATION_DB === "1") await assertIntegrationDatabaseIsolated();
   await transaction(async (client) => {
     await client.query("SELECT pg_advisory_xact_lock(91827364)");
     await client.query("CREATE TABLE IF NOT EXISTS schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");

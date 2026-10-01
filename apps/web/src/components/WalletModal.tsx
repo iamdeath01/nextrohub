@@ -82,7 +82,7 @@ export function WalletModal({ onClose }: { onClose: () => void }) {
       <div className="surface" style={{ padding: 20, marginTop: 18, background: "#111a16" }}>
         <span className="eyebrow">AVAILABLE BALANCE</span>
         <strong style={{ display: "flex", alignItems: "center", gap: 9, fontSize: 32, marginTop: 8 }}><Coins size={24}/>{loading ? "…" : wallet ? (wallet.balanceUnits / wallet.scale).toLocaleString(undefined, { maximumFractionDigits: 2 }) : "—"}</strong>
-        <small className="field-hint" style={{ display: "block", marginTop: 5 }}>For game sessions, 1 coin covers ₹1 of the quoted play price.</small>
+        <small className="field-hint" style={{ display: "block", marginTop: 5 }}>Coins are internal platform credits. They can be transferred between accounts, but cannot be bought, redeemed, or converted to cash.</small>
       </div>
       <form className="setup-form" onSubmit={event => void transfer(event)}>
         <label>Recipient account email<input type="email" autoComplete="email" required maxLength={254} value={email} onChange={event => { setEmail(event.target.value); idempotencyKey.current = ""; }} placeholder="friend@example.com"/></label>

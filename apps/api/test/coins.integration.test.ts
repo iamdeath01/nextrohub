@@ -4,11 +4,12 @@ import { randomUUID } from "node:crypto";
 import { buildServer } from "../src/server.js";
 import { configFromEnv } from "../src/config.js";
 import { SessionService } from "../src/sessions.js";
-import { pool } from "../src/db.js";
+import { assertIntegrationDatabaseIsolated, pool } from "../src/db.js";
 
 const integration = process.env.P2PLAY_INTEGRATION_DB === "1" ? test : test.skip;
 
 integration("coin grants, transfers, reservation spending and usage settlement are atomic", async () => {
+  await assertIntegrationDatabaseIsolated();
   const adminToken = `coin-test-${randomUUID()}`;
   const config = configFromEnv({ ...process.env, NODE_ENV: "test", MOCK_PAYMENTS: "true", ADMIN_TOKEN: adminToken });
   const app = await buildServer(config);
