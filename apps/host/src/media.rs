@@ -329,7 +329,7 @@ impl Media {
     }
 }
 
-fn current_client_size(hwnd: HWND) -> Result<(i32, i32)> {
+pub(crate) fn current_client_size(hwnd: HWND) -> Result<(i32, i32)> {
     if hwnd.is_null() {
         bail!("Cannot size capture: the game window handle is null");
     }
@@ -380,7 +380,7 @@ fn fit_capture_canvas(
     Ok((width, height))
 }
 
-fn build_gfxcapture_filter(
+pub(crate) fn build_gfxcapture_filter(
     hwnd: usize,
     client_size: (i32, i32),
     max_width: u32,
