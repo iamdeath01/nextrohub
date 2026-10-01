@@ -1,6 +1,6 @@
 # P2Playr launch status
 
-Last checked: 2026-10-01 (Asia/Kolkata). The live API check reported build `ec667f4`; final deployment verification is recorded in [the production audit report](../artifacts/production-audit-20261001/REPORT.md).
+Last checked: 2026-10-01 (Asia/Kolkata). The live API check reported runtime repair build `e5ca62a`; final deployment verification is recorded in [the production audit report](../artifacts/production-audit-20261001/REPORT.md).
 
 ## Live service
 
@@ -47,3 +47,6 @@ Last checked: 2026-10-01 (Asia/Kolkata). The live API check reported build `ec66
 - The wallet is an internal coin ledger only: no coin top-up, cash conversion, or withdrawal. Real-money checkout and host payouts require an enabled gateway, approved business/host payout setup, verified charge/refund/payout flows, and rights-cleared titles.
 - Public game sharing requires verified streaming rights. The local Steam/Epic scanner does not confirm ownership or permissions; VALORANT remains unsupported.
 - Do not treat the current host process/job-object setup as a security sandbox for arbitrary third-party executables. Use a dedicated non-admin Windows account with no personal files for hosting. Strong Windows isolation and anti-cheat compatibility checks remain launch gates.
+
+
+Final deployed PC-mode check (e5ca62a): actual RE9 at 1280x720 with no touch overlay. Capture mouse focused the video; remote keyboard F opened Main Story/Continue and Escape returned to the main menu. IAB rejected pointer lock and the UI showed its absolute mouse fallback. The matching viewport retained the full frame. Persistent login survived reload; web/API identity and source manifest matched. The session ended manually and the installed host remains enabled. This does not certify physical phones, external networks or protected titles.
