@@ -172,7 +172,8 @@ export async function buildServer(config: Config) {
   }
   sessions.onChanged = (session) => {
     const message = { type: "session_status", sessionId: session.id, payload: { status: session.status,
-      activeAt: session.activeAt, endedAt: session.endedAt, endReason: session.endReason,
+      activeAt: session.activeAt, startedAt: session.startedAt, playbackReadyAt: session.playbackReadyAt,
+      endedAt: session.endedAt, endReason: session.endReason,
       chargeAmountPaise: session.chargeAmountPaise, refundAmountPaise: session.refundAmountPaise,
       ...runtimeVersion(session.machineId) } };
     send(hostSockets.get(session.machineId), message);
@@ -1064,7 +1065,9 @@ export async function buildServer(config: Config) {
     const pendingEnd = playerDisconnectTimers.get(sessionId);
     if (pendingEnd) { clearTimeout(pendingEnd); playerDisconnectTimers.delete(sessionId); }
     playerSockets.set(sessionId, socket);
-    send(socket, { type: "session_status", sessionId, payload: { status: session.status, ...runtimeVersion(session.machineId) } });
+    send(socket, { type: "session_status", sessionId, payload: { status: session.status,
+      activeAt: session.activeAt, startedAt: session.startedAt, playbackReadyAt: session.playbackReadyAt,
+      ...runtimeVersion(session.machineId) } });
     let messageWindow = Date.now(), messageCount = 0;
     handleSignal = async (data) => {
       try {
@@ -1178,7 +1181,9 @@ export async function buildServer(config: Config) {
     relayPlayerProfiles.set(sessionId, streamProfile);
     const pendingEnd = playerDisconnectTimers.get(sessionId);
     if (pendingEnd) { clearTimeout(pendingEnd); playerDisconnectTimers.delete(sessionId); }
-    send(socket, { type: "session_status", sessionId, payload: { status: session.status, ...runtimeVersion(session.machineId) } });
+    send(socket, { type: "session_status", sessionId, payload: { status: session.status,
+      activeAt: session.activeAt, startedAt: session.startedAt, playbackReadyAt: session.playbackReadyAt,
+      ...runtimeVersion(session.machineId) } });
     if (["game_launched", "player_connected", "active"].includes(session.status)) {
       send(hostSockets.get(session.machineId), { type: "relay_start", sessionId,
         payload: { streamProfile } });

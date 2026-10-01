@@ -76,7 +76,45 @@ $hostExeName = "P2PlayrHost-$artifactTag.exe"
 $zipName = "P2PlayrHost-$artifactTag.zip"
 $setupName = "P2PlayrHost-$artifactTag-Setup.exe"
 $setupPath = Join-Path $downloadDir $setupName
-$packageDir = Join-Path $repoRoot "dist/p2playr-host-$artifactTag"
+$distRoot = Join-Path $repoRoot 'dist'
+if (-not (Test-Path -LiteralPath $distRoot -PathType Container)) {
+    New-Item -ItemType Directory -Force -Path $distRoot | Out-Null
+}
+$distItem = Get-Item -LiteralPath $distRoot -Force
+if (($distItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+    throw "Refusing to package through a junction or reparse point: $distRoot"
+}
+$distRoot = (Resolve-Path -LiteralPath $distRoot).Path
+$repoRootFull = [IO.Path]::GetFullPath($repoRoot).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+$expectedDistRoot = [IO.Path]::GetFullPath((Join-Path $repoRootFull 'dist')).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+if (-not [string]::Equals($distRoot.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar), $expectedDistRoot, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Resolved package output is outside the repository dist folder: $distRoot"
+}
+$packageDir = [IO.Path]::GetFullPath((Join-Path $distRoot "p2playr-host-$artifactTag"))
+$distPrefix = $distRoot.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+if (-not $packageDir.StartsWith($distPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Refusing to package outside repository dist: $packageDir"
+}
+if (Test-Path -LiteralPath $packageDir) {
+    $packageItem = Get-Item -LiteralPath $packageDir -Force
+    if (($packageItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing to clear a package directory that is a junction or reparse point: $packageDir"
+    }
+    $resolvedPackageDir = (Resolve-Path -LiteralPath $packageDir).Path
+    if (-not [string]::Equals($resolvedPackageDir.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar), $packageDir.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Resolved package directory differs from the validated target: $resolvedPackageDir"
+    }
+    $pending = [Collections.Generic.Stack[string]]::new()
+    $pending.Push($packageDir)
+    while ($pending.Count -gt 0) {
+        foreach ($item in Get-ChildItem -LiteralPath $pending.Pop() -Force) {
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Refusing to recursively clear package output containing a junction or reparse point: $($item.FullName)"
+            }
+            if ($item.PSIsContainer) { $pending.Push($item.FullName) }
+        }
+    }
+}
 New-Item -ItemType Directory -Force -Path $packageDir, $downloadDir | Out-Null
 Get-ChildItem -LiteralPath $packageDir -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 

@@ -14,6 +14,8 @@ use webrtc::rtp::packet::Packet;
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 use webrtc::track::track_local::TrackLocalWriter;
 use webrtc::util::Unmarshal;
+use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamProfile {
@@ -100,6 +102,14 @@ impl Media {
         ));
         let ffmpeg = ffmpeg_executable();
         let (max_width, max_height, bitrate_mbps, gop, level) = profile.webrtc_limits();
+        let client_size = current_client_size(hwnd as HWND)?;
+        let capture_filter = build_gfxcapture_filter(hwnd, client_size, max_width, max_height)?;
+        let (capture_width, capture_height) =
+            fit_capture_canvas(client_size.0, client_size.1, max_width, max_height)?;
+        eprintln!(
+            "Session {session_id}: game client {}x{}, capture canvas {}x{}",
+            client_size.0, client_size.1, capture_width, capture_height
+        );
         let scale_filter = format!(
             "hwdownload,format=bgra,scale=w='min({max_width},iw)':h='min({max_height},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,format=yuv420p"
         );
@@ -113,14 +123,50 @@ impl Media {
         let video_url = format!("rtp://127.0.0.1:{video_port}?pkt_size=1200");
         let mut video = Command::new(&ffmpeg)
             .args([
-                "-hide_banner", "-loglevel", "warning", "-nostdin", "-f", "lavfi", "-i",
-                &format!("gfxcapture=hwnd={hwnd}:capture_cursor=0:capture_border=0:display_border=0:resize_mode=scale_aspect:max_framerate=60"),
-                "-vf", &scale_filter,
-                "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull",
-                "-profile:v", "baseline", "-level:v", level, "-rc", "cbr",
-                "-b:v", &bitrate, "-maxrate", &bitrate, "-bufsize", &vbv_buffer,
-                "-g", &gop, "-bf", "0", "-rc-lookahead", "0", "-zerolatency", "1", "-forced-idr", "1",
-                "-bsf:v", "dump_extra=freq=keyframe", "-an", "-f", "rtp", &video_url,
+                "-hide_banner",
+                "-loglevel",
+                "warning",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                &capture_filter,
+                "-vf",
+                &scale_filter,
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p1",
+                "-tune",
+                "ull",
+                "-profile:v",
+                "baseline",
+                "-level:v",
+                level,
+                "-rc",
+                "cbr",
+                "-b:v",
+                &bitrate,
+                "-maxrate",
+                &bitrate,
+                "-bufsize",
+                &vbv_buffer,
+                "-g",
+                &gop,
+                "-bf",
+                "0",
+                "-rc-lookahead",
+                "0",
+                "-zerolatency",
+                "1",
+                "-forced-idr",
+                "1",
+                "-bsf:v",
+                "dump_extra=freq=keyframe",
+                "-an",
+                "-f",
+                "rtp",
+                &video_url,
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -283,9 +329,73 @@ impl Media {
     }
 }
 
+fn current_client_size(hwnd: HWND) -> Result<(i32, i32)> {
+    if hwnd.is_null() {
+        bail!("Cannot size capture: the game window handle is null");
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
+        bail!("Cannot size capture: GetClientRect failed for the game window");
+    }
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width <= 0 || height <= 0 || width > 16384 || height > 16384 {
+        bail!("Cannot size capture: invalid game client dimensions {width}x{height}");
+    }
+    Ok((width, height))
+}
+
+fn fit_capture_canvas(
+    client_width: i32,
+    client_height: i32,
+    max_width: u32,
+    max_height: u32,
+) -> Result<(u32, u32)> {
+    anyhow::ensure!(
+        client_width > 0 && client_height > 0,
+        "Game client dimensions must be positive"
+    );
+    anyhow::ensure!(
+        max_width >= 2 && max_height >= 2,
+        "Capture profile dimensions must be at least 2x2"
+    );
+
+    let width = client_width as u64;
+    let height = client_height as u64;
+    let max_width = max_width as u64;
+    let max_height = max_height as u64;
+    let (width, height) = if width <= max_width && height <= max_height {
+        (width, height)
+    } else if width * max_height >= height * max_width {
+        (max_width, height * max_width / width)
+    } else {
+        (width * max_height / height, max_height)
+    };
+    let width = (width as u32) & !1;
+    let height = (height as u32) & !1;
+    anyhow::ensure!(
+        width >= 2 && height >= 2,
+        "Game client dimensions are too small for an even-sized capture canvas"
+    );
+    Ok((width, height))
+}
+
+fn build_gfxcapture_filter(
+    hwnd: usize,
+    client_size: (i32, i32),
+    max_width: u32,
+    max_height: u32,
+) -> Result<String> {
+    anyhow::ensure!(hwnd != 0, "Cannot capture a null game window handle");
+    let (width, height) = fit_capture_canvas(client_size.0, client_size.1, max_width, max_height)?;
+    Ok(format!(
+        "gfxcapture=hwnd={hwnd}:width={width}:height={height}:capture_cursor=0:capture_border=0:display_border=0:resize_mode=scale_aspect:max_framerate=60"
+    ))
+}
+
 #[cfg(test)]
 mod profile_tests {
-    use super::StreamProfile;
+    use super::{build_gfxcapture_filter, fit_capture_canvas, StreamProfile};
 
     #[test]
     fn phone_profile_uses_the_lower_bandwidth_stream() {
@@ -323,6 +433,54 @@ mod profile_tests {
         assert!(StreamProfile::Pc
             .h264_fmtp()
             .contains("profile-level-id=42c02a"));
+    }
+
+    #[test]
+    fn capture_canvas_uses_current_16_by_9_client_dimensions() {
+        assert_eq!(
+            fit_capture_canvas(1920, 1080, 1920, 1080).unwrap(),
+            (1920, 1080)
+        );
+        assert_eq!(
+            fit_capture_canvas(1920, 1080, 1280, 720).unwrap(),
+            (1280, 720)
+        );
+    }
+
+    #[test]
+    fn capture_canvas_fits_16_by_10_without_stretching_or_cropping() {
+        assert_eq!(
+            fit_capture_canvas(1920, 1200, 1920, 1080).unwrap(),
+            (1728, 1080)
+        );
+        let filter = build_gfxcapture_filter(42, (1920, 1200), 1920, 1080).unwrap();
+        assert!(filter.contains(":width=1728:height=1080:"));
+        assert!(filter.contains(":resize_mode=scale_aspect:"));
+        assert!(!filter.contains("crop"));
+    }
+
+    #[test]
+    fn capture_canvas_bounds_odd_ultrawide_and_portrait_clients() {
+        let (wide_width, wide_height) = fit_capture_canvas(2561, 1081, 1920, 1080).unwrap();
+        assert_eq!((wide_width, wide_height), (1920, 810));
+        let (portrait_width, portrait_height) = fit_capture_canvas(1080, 1920, 1920, 1080).unwrap();
+        assert_eq!((portrait_width, portrait_height), (606, 1080));
+        for value in [wide_width, wide_height, portrait_width, portrait_height] {
+            assert_eq!(value % 2, 0, "capture dimensions must be encoder-safe");
+        }
+        assert_eq!(
+            fit_capture_canvas(1919, 1079, 1920, 1080).unwrap(),
+            (1918, 1078)
+        );
+    }
+
+    #[test]
+    fn capture_canvas_rejects_invalid_tiny_or_null_inputs() {
+        assert!(fit_capture_canvas(0, 1080, 1920, 1080).is_err());
+        assert!(fit_capture_canvas(1080, 0, 1920, 1080).is_err());
+        assert!(fit_capture_canvas(1, 1, 1920, 1080).is_err());
+        assert!(fit_capture_canvas(1920, 1080, 1, 1080).is_err());
+        assert!(build_gfxcapture_filter(0, (1920, 1080), 1920, 1080).is_err());
     }
 }
 

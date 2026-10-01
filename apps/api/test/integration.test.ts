@@ -109,6 +109,10 @@ integration("PostgreSQL free demo, paid mock proration, rights gate and host fau
     assert.equal(beforePlayback.json().session.status, "player_connected");
     playerWs.send(JSON.stringify({ type: "playback_ready", sessionId: demoSessionId, payload: {} }));
     await waitFor(() => playerSignals.some((message) => message.type === "session_status" && message.payload.status === "active"));
+    const activeSignal = playerSignals.find((message) => message.type === "session_status" && message.payload.status === "active");
+    assert.equal(typeof activeSignal.payload.activeAt, "string", "active status carries the authoritative timer anchor");
+    assert.equal(activeSignal.payload.startedAt, activeSignal.payload.activeAt, "legacy startedAt agrees with the billing anchor");
+    assert.equal(activeSignal.payload.playbackReadyAt, activeSignal.payload.activeAt, "playback readiness is anchored with activation");
     hostWs.send(JSON.stringify({ type: "transport_failed", sessionId: demoSessionId, payload: { reason: "peer_failed" } }));
     await waitFor(() => playerSignals.some((message) => message.type === "transport_failed"));
     assert.equal(playerSignals.find((message) => message.type === "transport_failed").payload.reason, "peer_failed");

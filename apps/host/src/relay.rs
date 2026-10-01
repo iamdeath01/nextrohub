@@ -4,7 +4,9 @@ use crate::audio::AudioCapture;
 use crate::config::Config;
 use crate::game::window_belongs_to;
 use crate::input::{InputEvent, InputQueueResult, InputWorker};
-use crate::media::{ffmpeg_executable, StreamProfile};
+use crate::media::{
+    build_gfxcapture_filter, current_client_size, ffmpeg_executable, StreamProfile,
+};
 use crate::rtc::Envelope;
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -140,20 +142,95 @@ impl RelayEncoder {
             bail!("Game window changed before relay capture");
         }
         let (max_width, max_height, bitrate_mbps, gop) = profile.relay_limits();
+        let capture_filter = build_gfxcapture_filter(
+            hwnd_id,
+            current_client_size(hwnd_id as HWND)?,
+            max_width,
+            max_height,
+        )?;
         let filter = format!("hwdownload,format=bgra,scale=w='min({max_width},iw)':h='min({max_height},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,format=yuv420p");
         let bitrate = format!("{bitrate_mbps}M");
         let vbv = format!("{}k", bitrate_mbps * 100);
-        let mut child = Command::new(ffmpeg_executable()).args([
-            "-hide_banner", "-loglevel", "warning", "-nostdin", "-thread_queue_size", "8",
-            "-f", "lavfi", "-i", &format!("gfxcapture=hwnd={hwnd_id}:capture_cursor=0:capture_border=0:display_border=0:resize_mode=scale_aspect:max_framerate=60"),
-            "-thread_queue_size", "8", "-f", "f32le", "-ar", "48000", "-ac", "2", "-probesize", "32", "-analyzeduration", "0", "-i", "pipe:0",
-            "-map", "0:v:0", "-map", "1:a:0", "-vf", &filter,
-            "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-profile:v", "baseline", "-level:v", "3.2", "-rc", "cbr",
-            "-b:v", &bitrate, "-maxrate", &bitrate, "-bufsize", &vbv,
-            "-g", &gop.to_string(), "-bf", "0", "-rc-lookahead", "0", "-zerolatency", "1", "-forced-idr", "1",
-            "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
-            "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-flush_packets", "1", "-f", "mp4", "pipe:1",
-        ]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+        let mut child = Command::new(ffmpeg_executable())
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "warning",
+                "-nostdin",
+                "-thread_queue_size",
+                "8",
+                "-f",
+                "lavfi",
+                "-i",
+                &capture_filter,
+                "-thread_queue_size",
+                "8",
+                "-f",
+                "f32le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-probesize",
+                "32",
+                "-analyzeduration",
+                "0",
+                "-i",
+                "pipe:0",
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-vf",
+                &filter,
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p1",
+                "-tune",
+                "ull",
+                "-profile:v",
+                "baseline",
+                "-level:v",
+                "3.2",
+                "-rc",
+                "cbr",
+                "-b:v",
+                &bitrate,
+                "-maxrate",
+                &bitrate,
+                "-bufsize",
+                &vbv,
+                "-g",
+                &gop.to_string(),
+                "-bf",
+                "0",
+                "-rc-lookahead",
+                "0",
+                "-zerolatency",
+                "1",
+                "-forced-idr",
+                "1",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-movflags",
+                "frag_keyframe+empty_moov+default_base_moof",
+                "-flush_packets",
+                "1",
+                "-f",
+                "mp4",
+                "pipe:1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .context("Could not start game relay video/audio capture")?;
         let output = child.stdout.take().context("Relay capture has no output")?;
         // std pipes are blocking handles; tokio::fs performs their reads on the

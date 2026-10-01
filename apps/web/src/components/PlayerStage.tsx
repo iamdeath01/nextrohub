@@ -9,6 +9,7 @@ import { pointToVideo, videoGeometry, type VideoFit, type VideoGeometry } from "
 import { Fmp4Parser, type Fmp4Unit } from "@/lib/fmp4";
 import { VirtualGamepad } from "@/components/VirtualGamepad";
 import { bindingOptions } from "@/lib/touchProfile";
+import { elapsedSessionSeconds } from "@/lib/sessionTimer";
 
 type Signal = { type: string; sessionId: string; payload?: Record<string, unknown> };
 export type PlayMode = "phone" | "pc";
@@ -208,7 +209,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, onRe
           pageLeft: window.visualViewport.pageLeft, pageTop: window.visualViewport.pageTop,
           scale: window.visualViewport.scale,
         } : null,
-        fullscreen: document.fullscreenElement === stage || Boolean(
+        fullscreen: Boolean(document.fullscreenElement && document.fullscreenElement.contains(stage)) || Boolean(
           (video as HTMLVideoElement & { webkitDisplayingFullscreen?: boolean }).webkitDisplayingFullscreen,
         ),
         safeArea: {
@@ -397,7 +398,17 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, onRe
     offerSentRef.current = false;
     const sessionId = session.id;
     const signal = (type: string, payload: Record<string, unknown>) => {
-      if (wsRef.current?.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({ type, sessionId, payload }));
+      if (wsRef.current?.readyState !== WebSocket.OPEN) return false;
+      try { wsRef.current.send(JSON.stringify({ type, sessionId, payload })); return true; }
+      catch { return false; }
+    };
+    const sendPlaybackReady = () => {
+      const channel = transportType === "relay" ? relayRef.current : wsRef.current;
+      if (channel?.readyState !== WebSocket.OPEN) return false;
+      try {
+        channel.send(JSON.stringify({ type: "playback_ready", sessionId, payload: {} }));
+        return true;
+      } catch { return false; }
     };
 
     const clearRtcFallback = () => {
@@ -411,8 +422,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, onRe
       setTransport("webrtc");
       setError("");
       if (!playbackReadySent && !videoRef.current.paused && videoRef.current.currentTime > 0) {
-        playbackReadySent = true;
-        signal("playback_ready", {});
+        playbackReadySent = sendPlaybackReady();
       }
       void videoRef.current.play().then(() => setAudioBlocked(false)).catch(() => setAudioBlocked(true));
     };
@@ -480,9 +490,8 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, onRe
           void video.play().catch(() => setAudioBlocked(true));
         }
         updateRelayMetrics();
-        if (!playbackReadySent && !video.paused && video.currentTime > 0 && relayRef.current?.readyState === WebSocket.OPEN) {
-          playbackReadySent = true;
-          relayRef.current.send(JSON.stringify({ type: "playback_ready", sessionId, payload: {} }));
+        if (!playbackReadySent && !video.paused && video.currentTime > 0) {
+          playbackReadySent = sendPlaybackReady();
         }
       };
       const flush = () => {
@@ -553,6 +562,8 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, onRe
       socket.onopen = () => {
         setDiagnostics(current => ({ ...current, signal: "relay open" }));
         flushReliableRef.current();
+        const video = videoRef.current;
+        if (!playbackReadySent && video && !video.paused && video.currentTime > 0) playbackReadySent = sendPlaybackReady();
       };
       socket.onmessage = event => {
         if (!alive) return;
@@ -689,6 +700,8 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, onRe
         offerRef.current = sendOffer;
         ws.onopen = () => {
           setDiagnostics(current => ({ ...current, signal: "open" }));
+          const video = videoRef.current;
+          if (!playbackReadySent && video && !video.paused && video.currentTime > 0) playbackReadySent = sendPlaybackReady();
           if (["GAME_LAUNCHED", "PLAYER_CONNECTED", "ACTIVE"].includes(initialSession.status.toUpperCase())) void sendOffer();
         };
         ws.onmessage = async event => {
@@ -826,10 +839,9 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, onRe
   }, [session.status]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      const start = session.startedAt ? new Date(session.startedAt).getTime() : Date.now();
-      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - start) / 1000)));
-    }, 1000);
+    const updateElapsed = () => setElapsedSeconds(elapsedSessionSeconds(session.startedAt, Date.now()) ?? 0);
+    updateElapsed();
+    const timer = window.setInterval(updateElapsed, 1000);
     return () => window.clearInterval(timer);
   }, [session.startedAt]);
 
@@ -1216,7 +1228,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, onRe
         {connection === "failed" && <div className="loading-actions"><button className="button button-primary" onClick={() => void switchHost()}>Choose another host</button><button className="button button-ghost" onClick={() => { void endSession().finally(onReturn); }}>Back to games</button></div>}
       </div>}
       {audioBlocked && !showLoading && <button className="audio-unlock" onClick={() => { void videoRef.current?.play().then(() => setAudioBlocked(false)); }}><Volume2 size={17}/> Tap to enable game audio</button>}
-      {ended && <div className="player-ended"><div className="ended-icon"><Gamepad2 size={27}/></div><h2>Session ended</h2><p>{error || "Thanks for playing. Your play time has been finalized."}</p>{(session.amountPaise !== undefined && session.amountPaise !== null || session.paymentMode === "coins") && <div className="player-final-bill"><span>Final game time</span><strong>{session.durationSeconds !== undefined && session.durationSeconds !== null ? formatDuration(session.durationSeconds) : formatDuration(elapsedSeconds)}</strong>{session.paymentMode === "coins" ? <><span>Reserved for this session</span><strong><Coins size={15}/> {((session.prepayCoinUnits ?? 0) / (session.coinScale || 100)).toLocaleString(undefined, { maximumFractionDigits: 2 })} coins</strong><span>Final charge</span><strong>{session.chargeCoinUnits === null || session.chargeCoinUnits === undefined ? "Finalizing" : <><Coins size={15}/> {(session.chargeCoinUnits / (session.coinScale || 100)).toLocaleString(undefined, { maximumFractionDigits: 2 })} coins</>}</strong>{session.refundAmountPaise ? <><span>Refunded to wallet</span><strong><Coins size={15}/> {(session.refundAmountPaise / 100).toLocaleString(undefined, { maximumFractionDigits: 2 })} coins</strong></> : null}{session.hostEarningsPaise !== null && session.hostEarningsPaise !== undefined ? <><span>Host earned</span><strong><Coins size={15}/> {(session.hostEarningsPaise / 100).toLocaleString(undefined, { maximumFractionDigits: 2 })} coins</strong></> : null}</> : <><span>Final charge</span><strong>{rupees(session.amountPaise!, 2)}</strong>{session.refundAmountPaise ? <><span>Refunded</span><strong>{rupees(session.refundAmountPaise, 2)}</strong></> : null}</>}</div>}<button className="button button-primary" onClick={onReturn}>Explore more games <ArrowLeft size={18}/></button></div>}
+      {ended && <div className="player-ended"><div className="ended-icon"><Gamepad2 size={27}/></div><h2>Session ended</h2><p>{error || "Thanks for playing. Your play time has been finalized."}</p>{(session.amountPaise !== undefined && session.amountPaise !== null || session.paymentMode === "coins") && <div className="player-final-bill"><span>Final game time</span><strong>{session.durationSeconds !== undefined && session.durationSeconds !== null ? formatDuration(session.durationSeconds) : session.startedAt ? formatDuration(elapsedSeconds) : "Playback start not confirmed"}</strong>{session.paymentMode === "coins" ? <><span>Reserved for this session</span><strong><Coins size={15}/> {((session.prepayCoinUnits ?? 0) / (session.coinScale || 100)).toLocaleString(undefined, { maximumFractionDigits: 2 })} coins</strong><span>Final charge</span><strong>{session.chargeCoinUnits === null || session.chargeCoinUnits === undefined ? "Finalizing" : <><Coins size={15}/> {(session.chargeCoinUnits / (session.coinScale || 100)).toLocaleString(undefined, { maximumFractionDigits: 2 })} coins</>}</strong>{session.refundAmountPaise ? <><span>Refunded to wallet</span><strong><Coins size={15}/> {(session.refundAmountPaise / 100).toLocaleString(undefined, { maximumFractionDigits: 2 })} coins</strong></> : null}{session.hostEarningsPaise !== null && session.hostEarningsPaise !== undefined ? <><span>Host earned</span><strong><Coins size={15}/> {(session.hostEarningsPaise / 100).toLocaleString(undefined, { maximumFractionDigits: 2 })} coins</strong></> : null}</> : <><span>Final charge</span><strong>{rupees(session.amountPaise!, 2)}</strong>{session.refundAmountPaise ? <><span>Refunded</span><strong>{rupees(session.refundAmountPaise, 2)}</strong></> : null}</>}</div>}<button className="button button-primary" onClick={onReturn}>Explore more games <ArrowLeft size={18}/></button></div>}
       {!ended && connection === "connected" && playMode === "phone" && <VirtualGamepad key={gameTitle} gameTitle={gameTitle} send={sendVirtualInput} show={touchShown} onToggle={() => setTouchShown(current => !current)} tapAction={tapAction} onTapActionChange={changeTapAction} fit={videoFit} onFitChange={setVideoFit} overlayStyle={overlayStyle}/>}
     </div>
 
@@ -1226,7 +1238,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, onRe
 
     <div className="player-topbar">
       <div className="player-identity"><div className="player-live"><span className="live-dot"/> LIVE SESSION</div><strong>{gameTitle}</strong></div>
-      <div className="player-top-actions"><span className={`connection-pill ${quality.toLowerCase()}`}><Signal size={15}/> {quality}</span><span className="player-time">{formatDuration(elapsedSeconds)}</span><button className="player-icon" onClick={() => setDetails(current => !current)} title="Connection details"><Info size={18}/></button><button className="player-icon" onClick={() => void enterFullscreen()} title="Fullscreen" aria-label="Fullscreen"><Maximize2 size={18}/></button><button className="player-end" onClick={() => setShowExitConfirm(true)} aria-label="End session">End session <X size={16}/></button></div>
+      <div className="player-top-actions"><span className={`connection-pill ${quality.toLowerCase()}`}><Signal size={15}/> {quality}</span><span className="player-time" title={session.startedAt ? "Server-confirmed session elapsed time" : "Waiting for server playback-start confirmation"}>{session.startedAt ? formatDuration(elapsedSeconds) : "Pending"}</span><button className="player-icon" onClick={() => setDetails(current => !current)} title="Connection details"><Info size={18}/></button><button className="player-icon" onClick={() => void enterFullscreen()} title="Fullscreen" aria-label="Fullscreen"><Maximize2 size={18}/></button><button className="player-end" onClick={() => setShowExitConfirm(true)} aria-label="End session">End session <X size={16}/></button></div>
     </div>
 
     {!ended && <div className="player-bottom-bar">
