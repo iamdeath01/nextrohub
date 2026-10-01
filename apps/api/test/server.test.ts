@@ -47,6 +47,29 @@ test("production responses add HSTS without broad subdomain scope", async () => 
   }
 });
 
+test("platform config advertises only enabled checkout modes and never returns gateway credentials", async () => {
+  const fetchConfig = async (env: NodeJS.ProcessEnv) => {
+    const app = await buildServer(configFromEnv(env));
+    try {
+      const response = await app.inject({ method: "GET", url: "/platform/config" });
+      assert.equal(response.statusCode, 200);
+      return response.json();
+    } finally { await app.close(); }
+  };
+  assert.deepEqual(await fetchConfig({ NODE_ENV: "production" }), {
+    coinScale: 100, coinsEnabled: true, cashCheckoutEnabled: false
+  });
+  assert.deepEqual(await fetchConfig({ NODE_ENV: "production", RAZORPAY_KEY_ID: "rzp_test_not_live", RAZORPAY_KEY_SECRET: "test-secret" }), {
+    coinScale: 100, coinsEnabled: true, cashCheckoutEnabled: false
+  });
+  const configured = await fetchConfig({ NODE_ENV: "production", RAZORPAY_KEY_ID: "rzp_live_testkey", RAZORPAY_KEY_SECRET: "configured-secret" });
+  assert.deepEqual(configured, { coinScale: 100, coinsEnabled: true, cashCheckoutEnabled: true });
+  assert.ok(!JSON.stringify(configured).includes("configured-secret"));
+  assert.deepEqual(await fetchConfig({ NODE_ENV: "test", MOCK_PAYMENTS: "true" }), {
+    coinScale: 100, coinsEnabled: true, cashCheckoutEnabled: true
+  });
+});
+
 test("static site serving stays inside its configured root", async () => {
   const previous = process.env.P2PLAY_SERVE_SITE;
   process.env.P2PLAY_SERVE_SITE = "true";

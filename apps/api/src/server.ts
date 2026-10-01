@@ -74,6 +74,13 @@ export function userPublic(row: Record<string, any>): User {
   return { id: row.id, name: publicHostLabel(row.name) ?? row.name, email: row.email, role: row.role };
 }
 
+function validCashGateway(config: Config): boolean {
+  const keyId = config.razorpayKeyId.trim();
+  const secret = config.razorpayKeySecret.trim();
+  const keyPattern = config.secureCookies ? /^rzp_live_[A-Za-z0-9]+$/ : /^rzp_(?:test|live)_[A-Za-z0-9]+$/;
+  return keyPattern.test(keyId) && secret.length > 0;
+}
+
 export async function buildServer(config: Config) {
   const app = Fastify({ logger: { redact: ["req.url", "req.headers.authorization", "req.headers.cookie"] },
     bodyLimit: 128 * 1024, trustProxy: process.env.TRUST_PROXY === "true" });
@@ -195,6 +202,11 @@ export async function buildServer(config: Config) {
 
   app.get("/health", async () => ({ ok: true }));
   app.get("/ready", async () => { await pool.query("SELECT 1"); return { ok: true }; });
+  app.get("/platform/config", async () => ({
+    coinScale: COIN_DISPLAY_SCALE,
+    coinsEnabled: true,
+    cashCheckoutEnabled: validCashGateway(config) || config.mockPayments
+  }));
   app.get("/version", async () => ({ service: "p2playr-api", version: API_VERSION,
     buildId: apiBuildId(), protocolMajor: PROTOCOL_MAJOR }));
 

@@ -11,6 +11,7 @@ import { WalletModal } from "@/components/WalletModal";
 import { SessionHistoryModal } from "@/components/SessionHistoryModal";
 import { RecoveryCodeModal } from "@/components/RecoveryCodeModal";
 import { loadPlayMode, savePlayMode, type PlayMode } from "@/lib/playModePreference";
+import { checkoutOptions, type PlatformPaymentConfig } from "@/lib/checkoutOptions";
 
 type Order = { orderId?: string; amountPaise: number; currency: string; keyId?: string; mode: "free" | "mock" | "razorpay" };
 type RazorpaySuccess = { razorpay_order_id: string; razorpay_payment_id: string; razorpay_signature: string };
@@ -84,13 +85,41 @@ function Checkout({ game, host, onClose, onStarted }: { game: Game; host: Host; 
   const [minutes, setMinutes] = useState<15 | 30 | 60>(30);
   const [playMode, setPlayMode] = useState<PlayMode>(savedPlayMode);
   const [coinBalanceUnits, setCoinBalanceUnits] = useState<number | null>(null);
+  const [platformConfig, setPlatformConfig] = useState<PlatformPaymentConfig | null>(null);
+  const [paymentConfigLoading, setPaymentConfigLoading] = useState(true);
+  const [paymentConfigError, setPaymentConfigError] = useState("");
+  const paymentConfigRevision = useRef(0);
   const [reviewQuote, setReviewQuote] = useState<Quote | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const currentQuote = reviewQuote?.minutes === minutes ? reviewQuote : null;
   const estimatedPaise = game.isDemoFree ? 0 : currentQuote?.amountPaise ?? Math.ceil(host.pricePerHourPaise * minutes / 60);
   const basePaise = game.isDemoFree ? 0 : currentQuote?.basePricePerHourPaise ?? Math.ceil(host.basePricePerHourPaise * minutes / 60);
-  const coinCost = Math.ceil(estimatedPaise);
+  const paymentOptions = checkoutOptions(game.personalOnly === true && !game.sharedFree, game.isDemoFree, platformConfig);
+  const coinScale = platformConfig?.coinScale ?? 100;
+  const coinCostUnits = Math.ceil(estimatedPaise * coinScale / 100);
+  const coinDisplay = (units: number) => (units / coinScale).toLocaleString(undefined, { maximumFractionDigits: 2 });
+  const coinOnly = paymentOptions.primary === "coins";
+  const paymentConfigRetry = useCallback(async () => {
+    const revision = ++paymentConfigRevision.current;
+    setPaymentConfigLoading(true);
+    setPaymentConfigError("");
+    try {
+      const config = await api<PlatformPaymentConfig>("/platform/config");
+      if (!Number.isSafeInteger(config.coinScale) || config.coinScale <= 0 || typeof config.coinsEnabled !== "boolean" || typeof config.cashCheckoutEnabled !== "boolean") {
+        throw new Error("Payment settings were incomplete.");
+      }
+      if (revision === paymentConfigRevision.current) setPlatformConfig(config);
+    } catch (cause) {
+      if (revision === paymentConfigRevision.current) {
+        setPlatformConfig(null);
+        setPaymentConfigError(cause instanceof Error ? cause.message : "Could not check payment availability.");
+      }
+    } finally {
+      if (revision === paymentConfigRevision.current) setPaymentConfigLoading(false);
+    }
+  }, []);
+  useEffect(() => { void paymentConfigRetry(); }, [paymentConfigRetry]);
   useEffect(() => {
     let current = true;
     if (user) void api<{ balanceUnits: number }>("/coins/wallet").then(wallet => { if (current) setCoinBalanceUnits(wallet.balanceUnits); }).catch(() => { if (current) setCoinBalanceUnits(null); });
@@ -112,6 +141,10 @@ function Checkout({ game, host, onClose, onStarted }: { game: Game; host: Host; 
   }
 
   async function play() {
+    if (paymentOptions.paidPublic && !paymentOptions.showCash) {
+      setError("Cash checkout is not enabled. Use an available coin option or try again later.");
+      return;
+    }
     preparePhoneMode();
     setBusy(true); setError("");
     let sessionId: string | undefined;
@@ -166,6 +199,10 @@ function Checkout({ game, host, onClose, onStarted }: { game: Game; host: Host; 
   }
 
   async function playWithCoins() {
+    if (!paymentOptions.showCoins) {
+      setError("Coin checkout is not enabled right now.");
+      return;
+    }
     preparePhoneMode();
     setBusy(true); setError("");
     let sessionId: string | undefined;
@@ -198,12 +235,16 @@ function Checkout({ game, host, onClose, onStarted }: { game: Game; host: Host; 
     </div>
     <div className="checkout-section-title"><span>PLAY TIME</span><span>{game.personalOnly && !game.sharedFree ? "Free personal play" : game.isDemoFree ? "Free play" : `${rupees(currentQuote?.pricePerHourPaise ?? host.pricePerHourPaise)}/hour`}</span></div>
     <div className="duration-options">{([15, 30, 60] as const).map(value => <button key={value} className={minutes === value ? "selected" : ""} onClick={() => { setMinutes(value); setReviewQuote(null); setError(""); }}><strong>{value}</strong><span>min</span></button>)}</div>
-    <div className="price-lines"><div><span>Base game time · {minutes} min</span><strong>{rupees(basePaise, 2)}</strong></div><div><span>Demand adjustment</span><strong>{rupees(estimatedPaise - basePaise, 2)}</strong></div><div><span>Platform fee</span><strong>₹0</strong></div><div className="price-total"><span>Due now</span><strong>{rupees(estimatedPaise, 2)}</strong></div></div>
+    <div className="price-lines"><div><span>Base game time · {minutes} min</span><strong>{coinOnly ? `${coinDisplay(Math.ceil(basePaise * coinScale / 100))} coins` : rupees(basePaise, 2)}</strong></div><div><span>Demand adjustment</span><strong>{coinOnly ? `${coinDisplay(Math.ceil((estimatedPaise - basePaise) * coinScale / 100))} coins` : rupees(estimatedPaise - basePaise, 2)}</strong></div><div><span>Platform fee</span><strong>{coinOnly ? "0 coins" : "₹0"}</strong></div><div className="price-total"><span>{coinOnly ? "Total in coins" : "Due now"}</span><strong>{coinOnly ? `${coinDisplay(coinCostUnits)} coins` : rupees(estimatedPaise, 2)}</strong></div></div>
     {error && <div className="inline-error" role="alert">{error}</div>}
-      <button className="button button-primary full checkout-pay" onClick={() => void play()} disabled={busy}>{busy ? "Starting your session…" : game.personalOnly && !game.sharedFree ? "Play from my PC" : game.isDemoFree ? "Start free session" : "Pay & play"}<ArrowRight size={19}/></button>
-      {!game.isDemoFree && !game.personalOnly && <button className="button button-outline full" onClick={() => void playWithCoins()} disabled={busy || coinBalanceUnits === null || coinBalanceUnits < coinCost} title={coinBalanceUnits === null ? "Wallet balance unavailable" : undefined}><Coins size={17}/>{busy ? "Starting your session…" : coinBalanceUnits === null ? "Wallet unavailable" : coinBalanceUnits < coinCost ? `Need ${coinCost / 100} coins · balance ${(coinBalanceUnits / 100).toLocaleString()}` : `Use ${(coinCost / 100).toLocaleString()} coins`}</button>}
-      {!game.isDemoFree && !game.personalOnly && <small className="field-hint" style={{ display: "block", textAlign: "center" }}>Coin option reserves {coinCost / 100} coins from your wallet. Final charge is based on play time; unused coins are refunded.</small>}
-      <p className="checkout-note"><ShieldCheck size={15}/>{game.personalOnly && !game.sharedFree ? "Only your account can launch this game. No payment details needed." : game.isDemoFree ? "Free session. Sign in to play; no payment details needed." : "Coin sessions reserve the quoted amount and settle against actual play time; any unused coins are returned to your wallet. Other payment options appear when enabled."}</p>
+      {paymentOptions.showPlay && <button className="button button-primary full checkout-pay" onClick={() => void play()} disabled={busy}>{busy ? "Starting your session…" : game.personalOnly && !game.sharedFree ? "Play from my PC" : "Start free session"}<ArrowRight size={19}/></button>}
+      {paymentOptions.showCash && <button className={`button ${paymentOptions.primary === "cash" ? "button-primary" : "button-outline"} full checkout-pay`} onClick={() => void play()} disabled={busy}>{busy ? "Starting your session…" : "Pay & play"}<ArrowRight size={19}/></button>}
+      {paymentOptions.showCoins && <button className={`button ${paymentOptions.primary === "coins" ? "button-primary" : "button-outline"} full checkout-pay`} onClick={() => void playWithCoins()} disabled={busy || coinBalanceUnits === null || coinBalanceUnits < coinCostUnits} title={coinBalanceUnits === null ? "Wallet balance unavailable" : undefined}><Coins size={17}/>{busy ? "Starting your session…" : coinBalanceUnits === null ? "Wallet unavailable" : coinBalanceUnits < coinCostUnits ? `Need ${coinDisplay(coinCostUnits)} coins · balance ${coinDisplay(coinBalanceUnits)}` : `Use ${coinDisplay(coinCostUnits)} coins`}<ArrowRight size={19}/></button>}
+      {paymentOptions.paidPublic && !platformConfig && <div className={paymentConfigError ? "inline-error" : "picker-summary"} role={paymentConfigError ? "alert" : "status"}>{paymentConfigLoading ? "Checking available payment options…" : paymentConfigError ? <>Payment options could not be checked. Paid play is paused. <button className="button button-outline" type="button" onClick={() => void paymentConfigRetry()} disabled={paymentConfigLoading}>Retry</button></> : "Checking available payment options…"}</div>}
+      {paymentOptions.paidPublic && platformConfig && !paymentOptions.showCash && !paymentOptions.showCoins && <div className="picker-summary" role="status">Paid checkout is not enabled for this game right now.</div>}
+      {paymentOptions.showCoins && <small className="field-hint" style={{ display: "block", textAlign: "center" }}>{paymentOptions.showCash ? "Coin option" : "Coin checkout"} reserves {coinDisplay(coinCostUnits)} coins from your wallet. Final charge is based on play time; unused coins are returned.</small>}
+      {paymentOptions.showPlay && <p className="checkout-note"><ShieldCheck size={15}/>{game.personalOnly && !game.sharedFree ? "Only your account can launch this game. No payment details needed." : "Free session. Sign in to play; no payment details needed."}</p>}
+      {paymentOptions.paidPublic && paymentOptions.showCash && <p className="checkout-note"><ShieldCheck size={15}/>{paymentOptions.showCoins ? "Cash checkout is enabled. Coin sessions reserve the quoted amount and return unused coins after play." : "Cash checkout is enabled for this session."}</p>}
   </section></div>;
 }
 
