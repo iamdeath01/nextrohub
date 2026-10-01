@@ -10,6 +10,7 @@ import { Fmp4Parser, type Fmp4Unit } from "@/lib/fmp4";
 import { VirtualGamepad } from "@/components/VirtualGamepad";
 import { bindingOptions } from "@/lib/touchProfile";
 import { elapsedSessionSeconds } from "@/lib/sessionTimer";
+import { sessionEndMessage } from "@/lib/sessionEndMessage";
 
 type Signal = { type: string; sessionId: string; payload?: Record<string, unknown> };
 export type PlayMode = "phone" | "pc";
@@ -84,6 +85,8 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   const [reportCopyFailed, setReportCopyFailed] = useState(false);
   const [inputQueueWarning, setInputQueueWarning] = useState("");
   const [audioBlocked, setAudioBlocked] = useState(false);
+  const [pointerLocked, setPointerLocked] = useState(false);
+  const [pointerLockNotice, setPointerLockNotice] = useState("");
   const [showExitConfirm, setShowExitConfirm] = useState(false);
   const videoRef = useRef<HTMLVideoElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -117,6 +120,23 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   const touchGesture = useRef<{ id: number; startX: number; startY: number; x: number; y: number; moved: boolean; holding: boolean } | null>(null);
   const touchHoldTimer = useRef<number | null>(null);
   const touchReleaseTimer = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (playMode !== "pc") return;
+    const onLockChange = () => setPointerLocked(document.pointerLockElement === videoRef.current);
+    const onLockError = () => {
+      setPointerLocked(false);
+      setPointerLockNotice("Mouse capture was blocked. Click the game picture to aim without capture.");
+    };
+    document.addEventListener("pointerlockchange", onLockChange);
+    document.addEventListener("pointerlockerror", onLockError);
+    onLockChange();
+    return () => {
+      document.removeEventListener("pointerlockchange", onLockChange);
+      document.removeEventListener("pointerlockerror", onLockError);
+      if (document.pointerLockElement === videoRef.current) document.exitPointerLock?.();
+    };
+  }, [playMode]);
 
   useEffect(() => {
     let alive = true;
@@ -397,6 +417,13 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
     stopRef.current = false;
     offerSentRef.current = false;
     const sessionId = session.id;
+    const finishFromServer = (reason: unknown) => {
+      const alreadyStopping = stopRef.current;
+      stopRef.current = true;
+      if (!alreadyStopping) releaseAllInputs();
+      setEnded(true);
+      if (reason !== "player_end" || !alreadyStopping) setError(sessionEndMessage(reason));
+    };
     const signal = (type: string, payload: Record<string, unknown>) => {
       if (wsRef.current?.readyState !== WebSocket.OPEN) return false;
       try { wsRef.current.send(JSON.stringify({ type, sessionId, payload })); return true; }
@@ -582,18 +609,18 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
           const status = message.payload?.status;
           if (typeof status === "string") {
             setSession(current => ({ ...current, ...message.payload, status }));
-            if (terminalStatuses.has(status.toUpperCase())) setEnded(true);
+            if (terminalStatuses.has(status.toUpperCase())) finishFromServer(message.payload?.reason);
           }
         }
-        if (message.type === "stop") { setEnded(true); setError("The host ended this session."); }
+        if (message.type === "stop") finishFromServer(message.payload?.reason);
       };
       socket.onclose = () => {
         if (alive && !stopRef.current) { setControlReady(false); setConnection("failed"); setError("The video relay disconnected. Please retry the session."); }
       };
-      socket.onerror = () => { if (alive) setError("The video relay could not connect."); };
+      socket.onerror = () => { if (alive && !stopRef.current) setError("The video relay could not connect."); };
     }
     function fallbackToRelay(reason: string) {
-      if (!alive || transportType === "relay") return;
+      if (!alive || stopRef.current || transportType === "relay") return;
       connectRelay(reason);
     }
 
@@ -730,16 +757,10 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
             if (nextStatus) {
               setSession(current => ({ ...current, ...payload, status: nextStatus }));
               if (["GAME_LAUNCHED", "PLAYER_CONNECTED", "ACTIVE"].includes(nextStatus.toUpperCase())) void sendOffer();
-              if (terminalStatuses.has(nextStatus.toUpperCase())) setEnded(true);
+              if (terminalStatuses.has(nextStatus.toUpperCase())) finishFromServer(payload.reason);
             }
           }
-          if (message.type === "stop") {
-            setEnded(true);
-            setConnection("failed");
-            if (!stopRef.current && message.payload?.reason !== "player_end") {
-              setError("The host ended this session.");
-            }
-          }
+          if (message.type === "stop") finishFromServer(message.payload?.reason);
         };
         ws.onerror = () => { if (alive) fallbackToRelay("Direct signalling is unavailable; trying relay."); };
         ws.onclose = event => {
@@ -817,11 +838,17 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
           const channel = relayRef.current?.readyState === WebSocket.OPEN ? relayRef.current : wsRef.current;
           if (channel?.readyState === WebSocket.OPEN) channel.send(JSON.stringify({ type: "playback_ready", sessionId: session.id, payload: {} }));
         }
-        if (terminalStatuses.has(result.session.status.toUpperCase())) setEnded(true);
+        if (terminalStatuses.has(result.session.status.toUpperCase())) {
+          const alreadyStopping = stopRef.current;
+          stopRef.current = true;
+          if (!alreadyStopping) releaseAllInputs();
+          setEnded(true);
+          if (result.session.reason !== "player_end" || !alreadyStopping) setError(sessionEndMessage(result.session.reason));
+        }
       } catch { /* WebSocket remains the primary status source. */ }
     }, 5000);
     return () => window.clearInterval(interval);
-  }, [session.id]);
+  }, [session.id, releaseAllInputs]);
 
   useEffect(() => {
     const endOnPageHide = () => {
@@ -992,7 +1019,8 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
     const isUiTarget = (target: EventTarget | null) => target instanceof HTMLElement &&
       Boolean(target.closest("button, a, input, textarea, select, [role='button'], [contenteditable='true']"));
     const down = (event: KeyboardEvent) => {
-      if (playMode !== "pc" || event.repeat || event.code === "Escape" || showExitConfirm || isUiTarget(event.target)) return;
+      if (playMode !== "pc" || event.repeat || showExitConfirm || isUiTarget(event.target)) return;
+      if (event.code === "Escape" && (document.pointerLockElement === videoRef.current || Boolean(document.fullscreenElement))) return;
       event.preventDefault();
       if (!keysDown.current.has(event.code)) { keysDown.current.add(event.code); sendInput({ type: "key", code: event.code, down: true }, "pc-keyboard"); }
     };
@@ -1042,6 +1070,24 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         { left: 0, top: 0, width: 0, height: 0 }, 0, 0, videoFit,
       ), videoFit);
       if (point) sendInput({ type: "pointer", dx: 0, dy: 0, ...point }, "pc-pointer");
+    }
+  }
+
+  function toggleMouseCapture() {
+    const video = videoRef.current;
+    if (!video) return;
+    if (document.pointerLockElement === video) {
+      document.exitPointerLock?.();
+      return;
+    }
+    video.focus({ preventScroll: true });
+    setPointerLockNotice("");
+    try {
+      void Promise.resolve(video.requestPointerLock?.()).catch(() => {
+        setPointerLockNotice("Mouse capture was blocked. Click the game picture to aim without capture.");
+      });
+    } catch {
+      setPointerLockNotice("Mouse capture was blocked. Click the game picture to aim without capture.");
     }
   }
 
@@ -1133,8 +1179,8 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   return createPortal(<div className={`player-shell ${playMode === "phone" ? "is-phone-mode" : "is-pc-mode"}`} ref={stageRef}>
     <div ref={safeAreaRef} className="safe-area-probe" aria-hidden="true" />
     <div className="player-video-wrap">
-      <video ref={videoRef} autoPlay playsInline className="player-video" style={{ objectFit: videoFit }} onMouseMove={mouseMove}
-        onPointerDown={event => { if (ended || connection !== "connected") return; event.preventDefault();
+      <video ref={videoRef} autoPlay playsInline tabIndex={playMode === "pc" ? 0 : undefined} className="player-video" style={{ objectFit: videoFit }} onMouseMove={mouseMove}
+        onPointerDown={event => { if (ended || connection !== "connected") return; event.preventDefault(); if (playMode === "pc") event.currentTarget.focus({ preventScroll: true });
           if (event.pointerType === "touch") {
             if (playMode !== "phone") return;
             if (touchGesture.current) return;
@@ -1243,7 +1289,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
 
     {!ended && <div className="player-bottom-bar">
       <div className="player-device-status"><Gamepad2 size={17}/>{gamepadName ? <span>{gamepadName}</span> : <span>{playMode === "phone" ? "Tap or drag the picture · touch controls are on" : "Keyboard and mouse are active"}</span>}</div>
-      <div className="player-bottom-actions">{playMode === "phone" && <button onClick={() => setTouchShown(current => !current)}><Settings2 size={16}/> Touch controls</button>}{playMode === "pc" && <button onClick={() => void videoRef.current?.requestPointerLock?.()}><MousePointer2 size={16}/> Capture mouse</button>}</div>
+      <div className="player-bottom-actions">{playMode === "phone" && <button onClick={() => setTouchShown(current => !current)}><Settings2 size={16}/> Touch controls</button>}{playMode === "pc" && <><button onClick={toggleMouseCapture}><MousePointer2 size={16}/> {pointerLocked ? "Release mouse" : "Capture mouse"}</button>{pointerLockNotice && <span role="status">{pointerLockNotice}</span>}</>}</div>
     </div>}
 
     {details && <div className="player-details surface">
