@@ -1,0 +1,191 @@
+[CmdletBinding()]
+param(
+    [switch]$SkipBuild
+)
+
+$ErrorActionPreference = 'Stop'
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$hostManifest = Join-Path $repoRoot 'apps/host/Cargo.toml'
+$downloadDir = Join-Path $repoRoot 'apps/web/public/downloads'
+$cargo = Get-Command cargo -ErrorAction SilentlyContinue
+if (-not $cargo) { throw 'Rust Cargo is required. Install the stable Rust toolchain, then reopen PowerShell.' }
+
+$manifestText = Get-Content -LiteralPath $hostManifest -Raw
+if ($manifestText -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'Could not read the host version from Cargo.toml.' }
+$appVersion = $Matches[1]
+if ($appVersion -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') { throw "Host version '$appVersion' is not a release version." }
+
+$sourceFiles = @(
+    (Join-Path $repoRoot 'apps/host/Cargo.toml'),
+    (Join-Path $repoRoot 'apps/host/Cargo.lock'),
+    (Join-Path $repoRoot 'apps/host/build.rs')
+) + @(Get-ChildItem (Join-Path $repoRoot 'apps/host/src') -File -Recurse | Sort-Object FullName | ForEach-Object FullName)
+$sourceManifest = $sourceFiles | ForEach-Object {
+    if (-not (Test-Path -LiteralPath $_ -PathType Leaf)) { throw "Missing host source file: $_" }
+    $relativePath = $_.Substring($repoRoot.Length).TrimStart('\','/')
+    "$relativePath=$((Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant())"
+}
+$hasher = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $sourceInput = [System.Text.Encoding]::UTF8.GetBytes(($sourceManifest -join "`n"))
+    $sourceDigest = ([BitConverter]::ToString($hasher.ComputeHash($sourceInput))).Replace('-', '').ToLowerInvariant().Substring(0, 16)
+}
+finally { $hasher.Dispose() }
+
+$gitCommit = (& git -C $repoRoot rev-parse --verify HEAD 2>$null)
+if ($LASTEXITCODE -eq 0 -and $gitCommit) { $commitId = $gitCommit.Trim() }
+else { $commitId = 'no-git' }
+$buildId = "$commitId-$sourceDigest"
+$previousBuildId = $env:P2PLAY_BUILD_ID
+$previousTargetDir = $env:CARGO_TARGET_DIR
+# Keep a reusable cache inside this checkout. Separate worktrees naturally get
+# separate caches, and the release build ID plus source digest are still rebuilt
+# and verified on every package run.
+$buildTargetDir = Join-Path $repoRoot 'target/p2playr-host-release'
+try {
+    $env:P2PLAY_BUILD_ID = $buildId
+    $env:CARGO_TARGET_DIR = $buildTargetDir
+    if (-not $SkipBuild) {
+        & cargo build --release --manifest-path $hostManifest
+        if ($LASTEXITCODE -ne 0) { throw 'Host build failed.' }
+    }
+}
+finally {
+    if ($null -eq $previousBuildId) { Remove-Item Env:P2PLAY_BUILD_ID -ErrorAction SilentlyContinue }
+    else { $env:P2PLAY_BUILD_ID = $previousBuildId }
+    if ($null -eq $previousTargetDir) { Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue }
+    else { $env:CARGO_TARGET_DIR = $previousTargetDir }
+}
+
+$verifiedManifest = $sourceFiles | ForEach-Object {
+    if (-not (Test-Path -LiteralPath $_ -PathType Leaf)) { throw "Missing host source file: $_" }
+    $relativePath = $_.Substring($repoRoot.Length).TrimStart('\','/')
+    "$relativePath=$((Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant())"
+}
+$verifyHasher = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $verifiedDigest = ([BitConverter]::ToString($verifyHasher.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($verifiedManifest -join "`n"))))).Replace('-', '').ToLowerInvariant().Substring(0, 16)
+}
+finally { $verifyHasher.Dispose() }
+if ($verifiedDigest -ne $sourceDigest) { throw 'Host source changed while packaging. Rerun this script after the edits are complete.' }
+
+$builtExe = Join-Path $buildTargetDir 'release/p2play-host.exe'
+if (-not (Test-Path -LiteralPath $builtExe -PathType Leaf)) { throw "Host executable was not built: $builtExe" }
+$artifactTag = "v$appVersion-$sourceDigest"
+$hostExeName = "P2PlayrHost-$artifactTag.exe"
+$zipName = "P2PlayrHost-$artifactTag.zip"
+$setupName = "P2PlayrHost-$artifactTag-Setup.exe"
+$setupPath = Join-Path $downloadDir $setupName
+$packageDir = Join-Path $repoRoot "dist/p2playr-host-$artifactTag"
+New-Item -ItemType Directory -Force -Path $packageDir, $downloadDir | Out-Null
+Get-ChildItem -LiteralPath $packageDir -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+
+Copy-Item -LiteralPath $builtExe -Destination (Join-Path $packageDir $hostExeName)
+$readme = @"
+P2Playr Host for Windows ($appVersion)
+
+This package contains the Windows desktop host app and command-line tools. It
+does not include a game or FFmpeg. Use a dedicated standard Windows account
+with no personal files or signed-in personal apps.
+
+Requirements: Windows 11, a current NVIDIA driver and supported NVIDIA GPU,
+and FFmpeg with the gfxcapture filter, h264_nvenc encoder, and libopus encoder.
+
+1. Start $hostExeName. Sign in at p2playr.com, create a host machine, then copy
+   its machine ID and one-time token into the app. The token is encrypted for
+   this Windows account and cleared from the screen after pairing.
+2. Scan Steam and Epic to find installed titles, select the game, and choose its
+   actual .exe. Discovery is local and read-only. Leave Catalog ID blank to add
+   a private installation on this PC, or enter an approved catalog game ID.
+   Public lending requires the right to share that game.
+3. Choose Check PC setup for FFmpeg (gfxcapture, h264_nvenc, libopus). If it is
+   missing, click Install FFmpeg for a user-requested, per-user winget install;
+   the app checks the installed components before you continue.
+4. Test the selected game. A successful local capture test enables it for this PC.
+5. Choose Enable hosting. Keep the PC awake and
+   connected. STOP HOSTING ends active sessions and makes the PC unavailable.
+6. On a different Windows account, pair again; credentials use Windows DPAPI.
+
+The Host download does not bundle FFmpeg. The optional winget package is GPL-3.0.
+Install a compatible FFmpeg build or put ffmpeg.exe next to $hostExeName. If the
+app reports a missing filter, encoder, or NVIDIA device, use a Windows FFmpeg
+build containing all three required components and check again. Host
+logs are saved beside the per-user P2Playr Host configuration as host.log.
+
+The app best-effort sizes supported game windows to fit the host display. Some
+titles override this setting or require an in-game resolution change. Protected
+or anti-cheat games, exclusive fullscreen, remote use, and publishers' licensing
+may prevent use. VALORANT is not supported. The process job is not a security
+sandbox; do not host untrusted games on an account with personal data.
+
+Release source: $buildId
+"@
+Set-Content -LiteralPath (Join-Path $packageDir 'README.txt') -Value $readme -Encoding UTF8
+
+$packageExe = Join-Path $packageDir $hostExeName
+$exeHash = (Get-FileHash -LiteralPath $packageExe -Algorithm SHA256).Hash.ToLowerInvariant()
+$readmeHash = (Get-FileHash -LiteralPath (Join-Path $packageDir 'README.txt') -Algorithm SHA256).Hash.ToLowerInvariant()
+$zipPath = Join-Path $downloadDir $zipName
+Compress-Archive -Path (Join-Path $packageDir '*') -DestinationPath $zipPath -Force
+
+$isccCommand = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+$isccPath = if ($isccCommand) { $isccCommand.Source } else { $null }
+if (-not $isccPath) {
+    $programFilesX86 = [Environment]::GetFolderPath('ProgramFilesX86')
+    $candidate = Join-Path $programFilesX86 'Inno Setup 6/ISCC.exe'
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) { $isccPath = $candidate }
+}
+if (-not $isccPath) { throw 'Inno Setup 6 is required to build the real Windows installer. Install its free compiler and rerun this script.' }
+$installerScript = Join-Path $PSScriptRoot 'P2PlayrHost.iss'
+& $isccPath /Qp "/DProductVersion=$appVersion" "/DHostExe=$packageExe" "/DHostReadme=$(Join-Path $packageDir 'README.txt')" "/DOutputFolder=$downloadDir" "/DSetupFilename=$($setupName -replace '\.exe$','')" $installerScript
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $setupPath -PathType Leaf)) { throw 'Inno Setup could not compile the Host installer.' }
+$setupHash = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+
+$release = [ordered]@{
+    product = 'P2Playr Host'
+    version = $appVersion
+    release = $artifactTag
+    sourceCommit = $commitId
+    sourceDigest = $sourceDigest
+    buildId = $buildId
+    generatedAtUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    platform = 'windows-x64'
+    runtime = 'Windows 11; NVIDIA NVENC and compatible FFmpeg required'
+    artifacts = [ordered]@{
+        exe = [ordered]@{ file = 'P2PlayrHost.exe'; versionedFile = $hostExeName; sha256 = $exeHash }
+        zip = [ordered]@{ file = 'P2PlayrHost.zip'; versionedFile = $zipName; sha256 = $zipHash }
+        installer = [ordered]@{ file = 'P2PlayrHostSetup.exe'; versionedFile = $setupName; sha256 = $setupHash }
+        readme = [ordered]@{ file = 'P2PlayrHost-README.txt'; sha256 = $readmeHash }
+    }
+    signature = 'unsigned; verify SHA-256 against this release manifest'
+}
+$manifestPath = Join-Path $downloadDir 'P2PlayrHost-release.json'
+$release | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+
+# Stable URLs used by the host page are copies of the same versioned artifacts.
+Copy-Item -LiteralPath $packageExe -Destination (Join-Path $downloadDir $hostExeName) -Force
+Copy-Item -LiteralPath $packageExe -Destination (Join-Path $downloadDir 'P2PlayrHost.exe') -Force
+Copy-Item -LiteralPath $zipPath -Destination (Join-Path $downloadDir 'P2PlayrHost.zip') -Force
+Copy-Item -LiteralPath $setupPath -Destination (Join-Path $downloadDir 'P2PlayrHostSetup.exe') -Force
+Copy-Item -LiteralPath (Join-Path $packageDir 'README.txt') -Destination (Join-Path $downloadDir 'P2PlayrHost-README.txt') -Force
+
+Get-ChildItem -LiteralPath $downloadDir -File -Filter 'P2PlayrHost-*.exe' | Where-Object {
+    $_.Name -notin @($hostExeName, $setupName)
+} | Remove-Item -Force
+Get-ChildItem -LiteralPath $downloadDir -File -Filter 'P2PlayrHost-*.zip' | Where-Object {
+    $_.Name -ne $zipName
+} | Remove-Item -Force
+
+foreach ($obsoleteName in @(
+    'NextroHubHost.exe', 'NextroHubStarterGame.exe', 'NextroHubHost.zip',
+    'P2PlayHost.zip', 'P2PlayrStarterGame.exe'
+)) {
+    Remove-Item -LiteralPath (Join-Path $downloadDir $obsoleteName) -Force -ErrorAction SilentlyContinue
+}
+
+Write-Output "Release: $artifactTag"
+Write-Output "EXE: $((Join-Path $downloadDir $hostExeName))"
+Write-Output "ZIP: $zipPath"
+Write-Output "Installer: $setupPath"
+Write-Output "Manifest: $manifestPath"

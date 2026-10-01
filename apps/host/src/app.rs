@@ -1,0 +1,1184 @@
+use crate::config::{self, Config, Installation};
+use crate::game::GameProcess;
+use crate::media::{ffmpeg_executable, Media, StreamProfile};
+use crate::relay;
+use crate::rtc::{Envelope, IceServer, RtcSession};
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use futures_util::{SinkExt, StreamExt};
+use reqwest::Client;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+use url::Url;
+use webrtc::api::media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS};
+use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
+use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+const HOST_PROTOCOL_MAJOR: u32 = 1;
+const HOST_BUILD_ID: &str = match option_env!("P2PLAY_BUILD_ID") {
+    Some(value) => value,
+    None => "unknown",
+};
+
+fn host_build_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+fn protocol_mismatch_message(api_major: u64) -> Option<String> {
+    (api_major != HOST_PROTOCOL_MAJOR as u64).then(|| format!(
+        "Host protocol {} is incompatible with API protocol {api_major}. Update the host or service before starting a session.",
+        HOST_PROTOCOL_MAJOR
+    ))
+}
+
+#[derive(Parser)]
+#[command(name = "P2PlayrHost", version, about = "P2Playr Windows host agent")]
+struct Cli {
+    #[command(subcommand)]
+    command: CommandLine,
+}
+
+#[derive(Subcommand)]
+enum CommandLine {
+    /// Pair this PC with a machine created on the host dashboard.
+    Connect {
+        #[arg(long)]
+        api: String,
+        #[arg(long)]
+        machine_id: String,
+        #[arg(long)]
+        token: String,
+    },
+    /// Approve a local executable for a rights-cleared game listing.
+    AddGame {
+        #[arg(long)]
+        game_id: String,
+        #[arg(long)]
+        exe: PathBuf,
+        #[arg(long)]
+        title: Option<String>,
+        /// Repeat for each local launcher argument, e.g. --launch-arg=--launch-product=valorant.
+        #[arg(long = "launch-arg", action = clap::ArgAction::Append, allow_hyphen_values = true)]
+        launch_args: Vec<String>,
+        /// Optional game window process image for launchers that hand off to a separate process.
+        #[arg(long)]
+        window_process: Option<String>,
+    },
+    /// Start hosting until Ctrl+C or STOP HOSTING in the dashboard.
+    Serve,
+    /// Immediately make this host unavailable to new sessions.
+    Off,
+    /// Check local NVIDIA/FFmpeg prerequisites.
+    Doctor,
+    /// Test local game launch, game-window NVENC capture, and process-only audio.
+    TestGame {
+        #[arg(long)]
+        exe: PathBuf,
+        /// Repeat for each argument required by this game's launcher.
+        #[arg(long = "launch-arg", action = clap::ArgAction::Append, allow_hyphen_values = true)]
+        launch_args: Vec<String>,
+        /// Optional game window process image for launchers that hand off to a separate process.
+        #[arg(long)]
+        window_process: Option<String>,
+        /// Launch an owner-approved personal game with the signed-in Windows profile.
+        #[arg(long, default_value_t = false)]
+        trusted_profile: bool,
+        /// Select the local stream mode to exercise (phone or pc).
+        #[arg(long, default_value = "pc", value_parser = ["phone", "pc"])]
+        stream_profile: String,
+        /// Keep the actual game and encoders running for this many seconds.
+        #[arg(long, default_value_t = 15, value_parser = clap::value_parser!(u64).range(5..=600))]
+        duration_seconds: u64,
+    },
+    /// Show locally mapped installations (only on this PC).
+    List,
+    /// Exercise the real selected game's production WebRTC/input path in a loopback browser.
+    TestStream {
+        #[arg(long)]
+        exe: PathBuf,
+        #[arg(long = "launch-arg", action = clap::ArgAction::Append, allow_hyphen_values = true)]
+        launch_args: Vec<String>,
+        #[arg(long)]
+        window_process: Option<String>,
+        #[arg(long, default_value_t = false)]
+        trusted_profile: bool,
+        #[arg(long, default_value = "phone", value_parser = ["phone", "pc"])]
+        stream_profile: String,
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+        #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u64).range(30..=600))]
+        seconds: u64,
+        #[arg(long, default_value = "webrtc", value_parser = ["webrtc", "relay"])]
+        transport: String,
+    },
+}
+
+struct Active {
+    id: String,
+    game: GameProcess,
+    rtc: Option<RtcSession>,
+    relay: Option<tokio::task::JoinHandle<()>>,
+    ice_servers: Vec<IceServer>,
+    pending_ice: Vec<Value>,
+}
+
+pub async fn run() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        CommandLine::Connect {
+            api,
+            machine_id,
+            token,
+        } => connect(api, machine_id, token).await,
+        CommandLine::AddGame {
+            game_id,
+            exe,
+            title,
+            launch_args,
+            window_process,
+        } => add_game(game_id, exe, title, launch_args, window_process)
+            .await
+            .map(|_| ()),
+        CommandLine::Serve => serve().await,
+        CommandLine::Off => off().await,
+        CommandLine::Doctor => doctor(),
+        CommandLine::TestGame {
+            exe,
+            launch_args,
+            window_process,
+            trusted_profile,
+            stream_profile,
+            duration_seconds,
+        } => {
+            test_game_for(
+                exe,
+                launch_args,
+                window_process,
+                trusted_profile,
+                stream_profile,
+                duration_seconds,
+            )
+            .await
+        }
+        CommandLine::List => list(),
+        CommandLine::TestStream {
+            exe,
+            launch_args,
+            window_process,
+            trusted_profile,
+            stream_profile,
+            port,
+            seconds,
+            transport,
+        } => {
+            let window_process = validate_window_process(window_process)?;
+            crate::local_stream::run(
+                exe,
+                launch_args,
+                window_process,
+                trusted_profile,
+                stream_profile,
+                port,
+                seconds,
+                transport,
+            )
+            .await
+        }
+    }
+}
+
+fn api_url(api: &str, path: &str) -> Result<String> {
+    let base = Url::parse(api).context("API must be an http:// or https:// URL")?;
+    if !matches!(base.scheme(), "http" | "https")
+        || base.query().is_some()
+        || base.fragment().is_some()
+    {
+        bail!("API URL must be an http(s) base URL without query or fragment");
+    }
+    Ok(format!("{}{}", api.trim_end_matches('/'), path))
+}
+
+fn ws_url(config: &Config) -> Result<Url> {
+    let mut url = Url::parse(&api_url(&config.api_url, "/ws/host")?)?;
+    let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+    url.set_scheme(scheme)
+        .map_err(|_| anyhow::anyhow!("Could not create WebSocket URL"))?;
+    url.query_pairs_mut()
+        .append_pair("machineId", &config.machine_id);
+    Ok(url)
+}
+
+fn http_client() -> Result<Client> {
+    Ok(Client::builder().timeout(Duration::from_secs(15)).build()?)
+}
+
+pub(crate) async fn connect(api: String, machine_id: String, token: String) -> Result<()> {
+    if machine_id.trim().is_empty() || token.trim().is_empty() {
+        bail!("Machine ID and token are required");
+    }
+    let client = http_client()?;
+    let hardware = hardware();
+    let response = client
+        .patch(api_url(&api, &format!("/host/machines/{machine_id}"))?)
+        .bearer_auth(&token)
+        .json(&json!({
+            "gpu": hardware.gpu,
+            "cpu": hardware.cpu,
+            "ramGb": hardware.ram_gb,
+            "hostBuildVersion": host_build_version(),
+            "hostBuildId": HOST_BUILD_ID,
+            "protocolMajor": HOST_PROTOCOL_MAJOR,
+        }))
+        .send()
+        .await?
+        .error_for_status()
+        .context("Pairing failed. Check the machine ID, token, and API address.")?;
+    let _: Value = response.json().await?;
+    let prior = config::load().ok();
+    let installations = prior
+        .filter(|old| old.machine_id == machine_id)
+        .map(|old| old.installations)
+        .unwrap_or_default();
+    config::save(&Config {
+        api_url: api.trim_end_matches('/').into(),
+        machine_id,
+        agent_token: token,
+        installations,
+    })?;
+    println!("PC paired. Use `P2PlayrHost add-game`, then `P2PlayrHost serve`.");
+    Ok(())
+}
+
+pub(crate) async fn add_game(
+    game_id: String,
+    exe: PathBuf,
+    title: Option<String>,
+    launch_args: Vec<String>,
+    window_process: Option<String>,
+) -> Result<String> {
+    let executable = config::validate_executable(&exe)?;
+    let window_process = validate_window_process(window_process)?;
+    let mut config = config::load()?;
+    let title = title.unwrap_or_else(|| {
+        executable
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    });
+    let client = http_client()?;
+    let response: Value = client
+        .post(api_url(
+            &config.api_url,
+            &format!("/host/machines/{}/installations", config.machine_id),
+        )?)
+        .bearer_auth(&config.agent_token)
+        .json(&json!({
+            "gameId": game_id, "type": "executable", "controllerSupported": false,
+            "keyboardSupported": false, "mouseSupported": false, "enabled": false,
+        }))
+        .send()
+        .await?
+        .error_for_status()
+        .context("Game registration failed. The game must be rights-cleared and approved.")?
+        .json()
+        .await?;
+    let installation_id = response
+        .pointer("/installation/id")
+        .or_else(|| response.get("id"))
+        .and_then(Value::as_str)
+        .context("API did not return an installation ID")?;
+    config.installations.insert(
+        installation_id.to_owned(),
+        Installation {
+            executable,
+            title,
+            launch_args,
+            window_process,
+        },
+    );
+    config::save(&config)?;
+    println!("Game approved locally as installation {installation_id}.");
+    Ok(installation_id.to_owned())
+}
+
+/// Local paths never leave this PC. A discovered game starts as a disabled,
+/// private owner installation; capture must pass before it can be selected.
+pub(crate) async fn add_personal_game(
+    exe: PathBuf,
+    title: Option<String>,
+    launch_args: Vec<String>,
+    window_process: Option<String>,
+) -> Result<String> {
+    let executable = config::validate_executable(&exe)?;
+    let window_process = validate_window_process(window_process)?;
+    let title = title
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            executable
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        });
+    let mut config = config::load()?;
+    let response: Value = http_client()?
+        .post(api_url(
+            &config.api_url,
+            &format!("/host/machines/{}/personal-games", config.machine_id),
+        )?)
+        .bearer_auth(&config.agent_token)
+        .json(&json!({"title":title,"type":"executable"}))
+        .send()
+        .await?
+        .error_for_status()
+        .context("Private game import could not be registered")?
+        .json()
+        .await?;
+    let id = response
+        .pointer("/installation/id")
+        .and_then(Value::as_str)
+        .context("API did not return a private installation ID")?
+        .to_owned();
+    config.installations.insert(
+        id.clone(),
+        Installation {
+            executable,
+            title,
+            launch_args,
+            window_process,
+        },
+    );
+    config::save(&config)?;
+    Ok(id)
+}
+
+pub(crate) async fn enable_tested_game(installation_id: String) -> Result<()> {
+    let config = config::load()?;
+    anyhow::ensure!(
+        config.installations.contains_key(&installation_id),
+        "Tested game is not mapped on this PC"
+    );
+    http_client()?
+        .patch(api_url(
+            &config.api_url,
+            &format!("/host/installations/{installation_id}"),
+        )?)
+        .bearer_auth(&config.agent_token)
+        .json(
+            &json!({"enabled":true,"controllerSupported":vigem_client::Client::connect().is_ok(),
+            "keyboardSupported":true,"mouseSupported":true}),
+        )
+        .send()
+        .await?
+        .error_for_status()
+        .context("Game passed capture, but enabling its listing needs a connection to P2Playr")?;
+    Ok(())
+}
+
+pub(crate) async fn test_installation(installation_id: String) -> Result<()> {
+    let config = config::load()?;
+    let game = config
+        .installations
+        .get(&installation_id)
+        .context("Game is not mapped on this PC")?
+        .clone();
+    let metadata: Value = http_client()?
+        .get(api_url(
+            &config.api_url,
+            &format!("/host/installations/{installation_id}"),
+        )?)
+        .bearer_auth(&config.agent_token)
+        .send()
+        .await?
+        .error_for_status()
+        .context("Cannot confirm this installation's private/public launch permissions")?
+        .json()
+        .await?;
+    let trusted = metadata
+        .pointer("/installation/game/personalOnly")
+        .and_then(Value::as_bool)
+        .context("API did not confirm the game's launch permissions")?;
+    test_game(
+        game.executable,
+        game.launch_args,
+        game.window_process,
+        trusted,
+        "pc".into(),
+    )
+    .await?;
+    enable_tested_game(installation_id).await
+}
+
+pub(crate) async fn off() -> Result<()> {
+    let config = config::load()?;
+    let client = http_client()?;
+    set_hosting(&client, &config, false).await?;
+    println!("Hosting disabled. Any active session will stop.");
+    Ok(())
+}
+
+fn list() -> Result<()> {
+    let config = config::load()?;
+    println!("Machine {}", config.machine_id);
+    for (id, installation) in config.installations {
+        println!(
+            "{}  {}  {}",
+            id,
+            installation.title,
+            installation.executable.display()
+        );
+    }
+    Ok(())
+}
+
+fn validate_window_process(process: Option<String>) -> Result<Option<String>> {
+    let Some(process) = process else {
+        return Ok(None);
+    };
+    let leaf = PathBuf::from(process.trim())
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .context(
+            "Window process must be an executable name, such as VALORANT-Win64-Shipping.exe",
+        )?;
+    if !leaf.to_ascii_lowercase().ends_with(".exe")
+        || leaf
+            .chars()
+            .any(|ch| ch == '/' || ch == '\\' || ch.is_control())
+    {
+        bail!("Window process must be a Windows .exe name, such as VALORANT-Win64-Shipping.exe");
+    }
+    Ok(Some(leaf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{protocol_mismatch_message, validate_window_process, HOST_PROTOCOL_MAJOR};
+
+    #[test]
+    fn protocol_major_one_is_compatible_and_mismatch_is_readable() {
+        assert_eq!(protocol_mismatch_message(HOST_PROTOCOL_MAJOR as u64), None);
+        assert!(protocol_mismatch_message(2)
+            .unwrap()
+            .contains("Update the host or service"));
+    }
+
+    #[test]
+    fn window_process_accepts_exe_names_and_paths() {
+        assert_eq!(
+            validate_window_process(Some("VALORANT-Win64-Shipping.exe".into())).unwrap(),
+            Some("VALORANT-Win64-Shipping.exe".into())
+        );
+        assert_eq!(
+            validate_window_process(Some(r"C:\Games\Example\game.exe".into())).unwrap(),
+            Some("game.exe".into())
+        );
+        assert!(validate_window_process(Some("not-an-exe.txt".into())).is_err());
+    }
+}
+
+pub(crate) fn doctor() -> Result<()> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let hardware = hardware();
+    println!("GPU: {}", hardware.gpu);
+    println!("CPU: {}", hardware.cpu);
+    println!("Memory: {} GB", hardware.ram_gb);
+    let ffmpeg = ffmpeg_executable();
+    let filters = Command::new(&ffmpeg)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-hide_banner", "-filters"])
+        .output()
+        .with_context(|| format!("FFmpeg not found at {}. Install a Windows build with gfxcapture, h264_nvenc, and libopus.", ffmpeg.display()))?;
+    let filters = String::from_utf8_lossy(&filters.stdout);
+    if !filters
+        .lines()
+        .any(|line| line.split_whitespace().any(|part| part == "gfxcapture"))
+    {
+        bail!("FFmpeg is missing the gfxcapture Windows Graphics Capture filter. Install a compatible Windows FFmpeg build.");
+    }
+    println!("Window-scoped Windows Graphics Capture: ready");
+    let encoders = Command::new(&ffmpeg)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-hide_banner", "-encoders"])
+        .output()?;
+    anyhow::ensure!(String::from_utf8_lossy(&encoders.stdout).lines().any(|line|
+        line.split_whitespace().any(|part| part == "libopus")),
+        "FFmpeg is missing libopus. Install a Windows FFmpeg build with gfxcapture, h264_nvenc, and libopus.");
+    println!("Opus game audio: ready");
+    let status = Command::new(&ffmpeg)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=1280x720:r=1",
+            "-frames:v", "1", "-c:v", "h264_nvenc", "-f", "null", "-"])
+        .status()
+        .with_context(|| format!("FFmpeg not found at {}. Put ffmpeg.exe next to P2PlayrHost.exe or install an FFmpeg build with gfxcapture, h264_nvenc, and libopus.", ffmpeg.display()))?;
+    if !status.success() {
+        bail!("NVENC H.264 self-test failed. Use a Windows PC with NVIDIA GPU/driver and FFmpeg h264_nvenc.");
+    }
+    println!("NVENC H.264: ready");
+    match vigem_client::Client::connect() {
+        Ok(_) => println!("ViGEmBus virtual gamepad: ready"),
+        Err(_) => {
+            println!("ViGEmBus virtual gamepad: unavailable (limited keyboard fallback works)")
+        }
+    }
+    println!("Per-process audio and window capture are checked when a game launches.");
+    Ok(())
+}
+
+pub(crate) async fn test_game(
+    exe: PathBuf,
+    launch_args: Vec<String>,
+    window_process: Option<String>,
+    trusted_profile: bool,
+    stream_profile: String,
+) -> Result<()> {
+    test_game_for(
+        exe,
+        launch_args,
+        window_process,
+        trusted_profile,
+        stream_profile,
+        15,
+    )
+    .await
+}
+
+async fn test_game_for(
+    exe: PathBuf,
+    launch_args: Vec<String>,
+    window_process: Option<String>,
+    trusted_profile: bool,
+    stream_profile: String,
+    duration_seconds: u64,
+) -> Result<()> {
+    let exe = config::validate_executable(&exe)?;
+    let window_process = validate_window_process(window_process)?;
+    doctor()?;
+    let game = tokio::task::spawn_blocking(move || {
+        GameProcess::launch(
+            &exe,
+            &launch_args,
+            window_process.as_deref(),
+            "local-test",
+            trusted_profile,
+        )
+    })
+    .await??;
+    let (width, height) = game.client_size().unwrap_or_default();
+    println!(
+        "Launched PID {}, captured game PID {}, {:?}, HWND 0x{:x}, client area {}×{}",
+        game.launched_pid(),
+        game.window_process_id(),
+        game.window_title(),
+        game.hwnd as usize,
+        width,
+        height
+    );
+    let video_track = Arc::new(TrackLocalStaticRTP::new(
+        RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_H264.into(),
+            clock_rate: 90_000,
+            ..Default::default()
+        },
+        "test-video".into(),
+        "test".into(),
+    ));
+    let audio_track = Arc::new(TrackLocalStaticRTP::new(
+        RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_OPUS.into(),
+            clock_rate: 48_000,
+            channels: 2,
+            ..Default::default()
+        },
+        "test-audio".into(),
+        "test".into(),
+    ));
+    let profile = StreamProfile::from_wire(Some(&stream_profile));
+    let media = Media::start(
+        "local-test",
+        game.hwnd as usize,
+        game.pid(),
+        video_track,
+        audio_track,
+        profile,
+    )
+    .await?;
+    // Large games can expose their window several seconds before the first
+    // rendered frame. Wait for actual packets instead of failing at five seconds.
+    let minimum = tokio::time::Instant::now() + Duration::from_secs(duration_seconds);
+    let deadline = minimum + Duration::from_secs(25);
+    loop {
+        let (video, audio) = media.packet_counts();
+        if (video > 0 && audio > 0 && tokio::time::Instant::now() >= minimum)
+            || tokio::time::Instant::now() >= deadline
+            || !game.alive()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let (video, audio) = media.packet_counts();
+    drop(media);
+    drop(game);
+    println!(
+        "Captured {video} game-window H.264 RTP packets and {audio} process-only Opus RTP packets"
+    );
+    if video == 0 || audio == 0 {
+        bail!("Capture test failed: both video and audio must produce RTP");
+    }
+    Ok(())
+}
+
+struct Hardware {
+    gpu: String,
+    cpu: String,
+    ram_gb: u32,
+}
+
+fn hardware() -> Hardware {
+    use std::os::windows::process::CommandExt;
+
+    let gpu = Command::new("nvidia-smi")
+        .creation_flags(0x08000000)
+        .args(["--query-gpu=name", "--format=csv,noheader"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|text| text.lines().next().map(str::to_owned))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "NVIDIA GPU not detected".into());
+    let cpu = std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_else(|_| "Windows PC".into());
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    let ram_gb = if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+        (status.ullTotalPhys / (1024 * 1024 * 1024)).max(1) as u32
+    } else {
+        0
+    };
+    Hardware { gpu, cpu, ram_gb }
+}
+
+async fn set_hosting(client: &Client, config: &Config, enabled: bool) -> Result<()> {
+    let response = client
+        .patch(api_url(
+            &config.api_url,
+            &format!("/host/machines/{}", config.machine_id),
+        )?)
+        .bearer_auth(&config.agent_token)
+        .json(&json!({"hostingEnabled": enabled,
+            "hostBuildVersion": host_build_version(), "hostBuildId": HOST_BUILD_ID,
+            "protocolMajor": HOST_PROTOCOL_MAJOR}))
+        .send()
+        .await?;
+    checked_api_response(response).await?;
+    Ok(())
+}
+
+struct HeartbeatStatus {
+    signaling_connected: bool,
+    session_active: Option<bool>,
+}
+
+async fn heartbeat(
+    client: &Client,
+    config: &Config,
+    session_id: Option<&str>,
+) -> Result<HeartbeatStatus> {
+    let response = client
+        .post(api_url(
+            &config.api_url,
+            &format!("/host/machines/{}/heartbeat", config.machine_id),
+        )?)
+        .bearer_auth(&config.agent_token)
+        .json(&json!({"sessionId": session_id,
+            "hostBuildVersion": host_build_version(), "hostBuildId": HOST_BUILD_ID,
+            "protocolMajor": HOST_PROTOCOL_MAJOR}))
+        .send()
+        .await?;
+    let response: Value = checked_api_response(response).await?.json().await?;
+    if let Some(api_major) = response.get("protocolMajor").and_then(Value::as_u64) {
+        if let Some(message) = protocol_mismatch_message(api_major) {
+            bail!("{message}");
+        }
+    }
+    Ok(HeartbeatStatus {
+        signaling_connected: response
+            .get("signalingConnected")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        session_active: response.get("sessionActive").and_then(Value::as_bool),
+    })
+}
+
+async fn checked_api_response(response: reqwest::Response) -> Result<reqwest::Response> {
+    if response.status() == reqwest::StatusCode::CONFLICT {
+        let body = response.json::<Value>().await.unwrap_or(Value::Null);
+        let message = body
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Host and API protocol versions are incompatible. Update P2PlayrHost.");
+        bail!("{message}");
+    }
+    Ok(response.error_for_status()?)
+}
+
+async fn hosting_enabled(client: &Client, config: &Config) -> Result<bool> {
+    let response: Value = client
+        .get(api_url(
+            &config.api_url,
+            &format!("/host/machines/{}/agent-status", config.machine_id),
+        )?)
+        .bearer_auth(&config.agent_token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    response
+        .get("hostingEnabled")
+        .and_then(Value::as_bool)
+        .context("API did not return the host availability state")
+}
+
+fn permanent_api_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<reqwest::Error>()
+        .and_then(reqwest::Error::status)
+        .is_some_and(|status| status.is_client_error() && status.as_u16() != 429)
+}
+
+async fn retry_or_stop(delay: &mut u64) -> bool {
+    let stopped = tokio::select! {
+        _ = tokio::signal::ctrl_c() => true,
+        _ = tokio::time::sleep(Duration::from_secs(*delay)) => false,
+    };
+    *delay = (*delay * 2).min(30);
+    stopped
+}
+
+enum ServeExit {
+    Stopped,
+    Disconnected,
+}
+
+pub(crate) async fn serve() -> Result<()> {
+    let config = config::load()?;
+    if config.installations.is_empty() {
+        bail!("No approved local game. Use `add-game` before serving.");
+    }
+    for (id, game) in &config.installations {
+        config::validate_executable(&game.executable)
+            .with_context(|| format!("Installation {id} is missing"))?;
+    }
+    doctor()?;
+    println!(
+        "Host version {} · build {} · protocol {}",
+        host_build_version(),
+        HOST_BUILD_ID,
+        HOST_PROTOCOL_MAJOR
+    );
+    let client = http_client()?;
+    let mut delay = 2;
+    loop {
+        match set_hosting(&client, &config, true).await {
+            Ok(()) => break,
+            Err(error) if permanent_api_error(&error) => return Err(error),
+            Err(error) => eprintln!("Could not enable hosting yet: {error:#}"),
+        }
+        if retry_or_stop(&mut delay).await {
+            return Ok(());
+        }
+    }
+    println!("Hosting enabled. Press Ctrl+C or use STOP HOSTING in the dashboard.");
+    delay = 2;
+    loop {
+        match serve_connected(&client, &config).await {
+            Ok(ServeExit::Stopped) => break,
+            Ok(ServeExit::Disconnected) => {
+                eprintln!("Host connection interrupted; checking availability before reconnecting")
+            }
+            Err(error) => eprintln!("Host connection failed: {error:#}"),
+        }
+        match hosting_enabled(&client, &config).await {
+            Ok(false) => {
+                println!("Hosting was disabled in the dashboard.");
+                break;
+            }
+            Ok(true) => {}
+            Err(error) if permanent_api_error(&error) => return Err(error),
+            Err(error) => eprintln!("Could not check host availability yet: {error:#}"),
+        }
+        if retry_or_stop(&mut delay).await {
+            break;
+        }
+    }
+    if let Err(error) = set_hosting(&client, &config, false).await {
+        eprintln!("Could not confirm hosting is disabled: {error:#}");
+    }
+    Ok(())
+}
+
+async fn serve_connected(client: &Client, config: &Config) -> Result<ServeExit> {
+    let url = ws_url(config)?;
+    let mut request = url.as_str().into_client_request()?;
+    request.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", config.agent_token).parse()?,
+    );
+    let (websocket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .context("Could not connect host signalling")?;
+    let (mut write, mut read) = websocket.split();
+    let (outgoing, mut outgoing_rx) = mpsc::unbounded_channel::<Envelope>();
+    let writer = tokio::spawn(async move {
+        while let Some(message) = outgoing_rx.recv().await {
+            if let Ok(text) = serde_json::to_string(&message) {
+                if write.send(Message::Text(text.into())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let (stop_tx, mut stop_rx) = mpsc::unbounded_channel::<String>();
+    let mut active: Option<Active> = None;
+    let mut beat = tokio::time::interval(Duration::from_secs(5));
+    let mut missed_heartbeats = 0u8;
+    let mut missing_signaling_heartbeats = 0u8;
+    let exit = loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                if active.is_some() { finish_session(client, config, &outgoing, &mut active, "host_stop").await; }
+                break ServeExit::Stopped;
+            }
+            Some(reason) = stop_rx.recv() => {
+                if reason == "stop_hosting" { break ServeExit::Stopped; }
+                finish_session(client, config, &outgoing, &mut active, &reason).await;
+            }
+            _ = beat.tick() => {
+                match heartbeat(client, config, active.as_ref().map(|session| session.id.as_str())).await {
+                    Ok(status) => {
+                        missed_heartbeats = 0;
+                        if status.session_active == Some(false) && active.is_some() {
+                            finish_session(client, config, &outgoing, &mut active, "completed").await;
+                        }
+                        if status.signaling_connected {
+                            missing_signaling_heartbeats = 0;
+                        } else {
+                            missing_signaling_heartbeats = missing_signaling_heartbeats.saturating_add(1);
+                            if missing_signaling_heartbeats >= 2 && active.is_none() {
+                                eprintln!("Signaling moved to another server instance; reconnecting");
+                                break ServeExit::Disconnected;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        missed_heartbeats = missed_heartbeats.saturating_add(1);
+                        eprintln!("Heartbeat failed ({missed_heartbeats}/3): {error:#}");
+                        if missed_heartbeats >= 3 {
+                            fail_active_session(client, config, &outgoing, &mut active, "heartbeat_timeout",
+                                &format!("three consecutive heartbeat failures; last error: {error:#}")).await;
+                            break ServeExit::Disconnected;
+                        }
+                    }
+                }
+                if let Some((id, exit_code)) = active.as_ref().and_then(|session| {
+                    (!session.game.alive()).then(|| (session.id.clone(), session.game.exit_code()))
+                }) {
+                    eprintln!("Session {id} failure_code=game_process_exited process_exit_code={exit_code:?}");
+                    finish_session(client, config, &outgoing, &mut active, "host_fault").await;
+                }
+            }
+            received = read.next() => {
+                match received {
+                    Some(Ok(Message::Text(text))) => {
+                        match serde_json::from_str::<Envelope>(&text) {
+                            Ok(message) => handle_message(client, config, message, &outgoing, &stop_tx, &mut active).await,
+                            Err(error) => eprintln!("Invalid signalling message: {error}"),
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                        fail_active_session(client, config, &outgoing, &mut active, "signaling_closed",
+                            "host signaling WebSocket closed or failed").await;
+                        break ServeExit::Disconnected;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+    writer.abort();
+    Ok(exit)
+}
+
+async fn handle_message(
+    client: &Client,
+    config: &Config,
+    message: Envelope,
+    outgoing: &mpsc::UnboundedSender<Envelope>,
+    stop_tx: &mpsc::UnboundedSender<String>,
+    active: &mut Option<Active>,
+) {
+    match message.kind.as_str() {
+        "session_start" => {
+            let Some(id) = message.session_id else { return };
+            if let Some(api_major) = message
+                .payload
+                .get("apiProtocolMajor")
+                .and_then(Value::as_u64)
+            {
+                if let Some(reason) = protocol_mismatch_message(api_major) {
+                    eprintln!("Rejecting session {id}: {reason}");
+                    let _ = outgoing.send(Envelope::stop(&id, "connection_failed"));
+                    let _ = end_http(client, config, &id, "connection_failed").await;
+                    return;
+                }
+            }
+            if active.is_some() {
+                eprintln!("Session {id} failure_code=session_already_active");
+                let _ = outgoing.send(Envelope::stop(&id, "host_fault"));
+                return;
+            }
+            let Some(installation_id) = message
+                .payload
+                .get("installationId")
+                .and_then(Value::as_str)
+            else {
+                eprintln!("Session {id} failure_code=missing_installation_id");
+                let _ = outgoing.send(Envelope::stop(&id, "host_fault"));
+                return;
+            };
+            let Some(installation) = config.installations.get(installation_id) else {
+                eprintln!("Session {id} failure_code=unknown_installation installation_id={installation_id}");
+                let _ = outgoing.send(Envelope::stop(&id, "host_fault"));
+                return;
+            };
+            let _ = outgoing.send(Envelope::status(&id, "host_connected"));
+            let executable = installation.executable.clone();
+            let launch_args = installation.launch_args.clone();
+            let window_process = installation.window_process.clone();
+            let game_id = id.clone();
+            let trusted_profile = message
+                .payload
+                .get("personalOnly")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let launched = tokio::task::spawn_blocking(move || {
+                GameProcess::launch(
+                    &executable,
+                    &launch_args,
+                    window_process.as_deref(),
+                    &game_id,
+                    trusted_profile,
+                )
+            })
+            .await;
+            match launched {
+                Ok(Ok(game)) => {
+                    let ice_servers = message
+                        .payload
+                        .get("iceServers")
+                        .and_then(|value| {
+                            serde_json::from_value::<Vec<IceServer>>(value.clone()).ok()
+                        })
+                        .unwrap_or_default();
+                    println!("Game {} started for session {}", installation.title, id);
+                    *active = Some(Active {
+                        id: id.clone(),
+                        game,
+                        rtc: None,
+                        relay: None,
+                        ice_servers,
+                        pending_ice: Vec::new(),
+                    });
+                    let _ = outgoing.send(Envelope::status(&id, "game_launched"));
+                }
+                Ok(Err(error)) => {
+                    eprintln!("Session {id} failure_code=game_launch_failed error={error:#}");
+                    let _ = outgoing.send(Envelope::stop(&id, "host_fault"));
+                    let _ = end_http(client, config, &id, "host_fault").await;
+                }
+                Err(error) => {
+                    eprintln!("Session {id} failure_code=game_launch_task_failed error={error}");
+                    let _ = outgoing.send(Envelope::stop(&id, "host_fault"));
+                    let _ = end_http(client, config, &id, "host_fault").await;
+                }
+            }
+        }
+        "offer" => {
+            let Some(session) = active.as_mut() else {
+                return;
+            };
+            if message.session_id.as_deref() != Some(&session.id)
+                || session.rtc.is_some()
+                || session.relay.is_some()
+            {
+                return;
+            }
+            let Some(sdp) = message.payload.get("sdp").and_then(Value::as_str) else {
+                return;
+            };
+            let profile = StreamProfile::from_wire(
+                message.payload.get("streamProfile").and_then(Value::as_str),
+            );
+            let result = RtcSession::answer(
+                &session.id,
+                sdp.to_owned(),
+                &session.ice_servers,
+                session.game.pid(),
+                session.game.hwnd,
+                profile,
+                outgoing.clone(),
+                stop_tx.clone(),
+                false,
+            )
+            .await;
+            match result {
+                Ok((peer, answer)) => {
+                    let _ =
+                        outgoing.send(Envelope::new("answer", &session.id, json!({"sdp": answer})));
+                    for candidate in session.pending_ice.drain(..) {
+                        let _ = peer.add_ice(&candidate).await;
+                    }
+                    session.rtc = Some(peer);
+                }
+                Err(error) => {
+                    eprintln!("WebRTC/capture setup failed: {error:#}");
+                    let _ = outgoing.send(Envelope::new(
+                        "transport_failed",
+                        &session.id,
+                        json!({"reason": "rtc_setup_failed"}),
+                    ));
+                }
+            }
+        }
+        "relay_start" => {
+            let Some(session) = active.as_mut() else {
+                return;
+            };
+            if message.session_id.as_deref() != Some(&session.id) || session.relay.is_some() {
+                return;
+            }
+            if let Some(peer) = session.rtc.take() {
+                peer.stop().await;
+            }
+            let config = config.clone();
+            let id = session.id.clone();
+            let pid = session.game.pid();
+            let hwnd = session.game.hwnd as usize;
+            let profile = StreamProfile::from_wire(
+                message.payload.get("streamProfile").and_then(Value::as_str),
+            );
+            let outgoing = outgoing.clone();
+            let stop = stop_tx.clone();
+            session.relay = Some(tokio::spawn(async move {
+                if let Err(error) = relay::stream(
+                    config,
+                    id.clone(),
+                    pid,
+                    hwnd,
+                    profile,
+                    outgoing,
+                    stop.clone(),
+                )
+                .await
+                {
+                    eprintln!("Session {id} failure_code=relay_stream_failed error={error:#}");
+                    let _ = stop.send("host_fault".into());
+                }
+            }));
+        }
+        "ice" => {
+            let Some(session) = active.as_mut() else {
+                return;
+            };
+            if message.session_id.as_deref() != Some(&session.id) {
+                return;
+            }
+            if let Some(peer) = &session.rtc {
+                if let Err(error) = peer.add_ice(&message.payload).await {
+                    eprintln!("WebRTC {}: remote ICE rejected: {error:#}", session.id);
+                }
+            } else if session.pending_ice.len() < 64 {
+                session.pending_ice.push(message.payload);
+            }
+        }
+        "stop" => {
+            if let Some(session) = active.as_ref() {
+                if message.session_id.as_deref() == Some(&session.id) {
+                    finish_session(client, config, outgoing, active, "completed").await;
+                }
+            }
+        }
+        "stop_hosting" => {
+            if active.is_some() {
+                finish_session(client, config, outgoing, active, "host_stop").await;
+            }
+            // The current receive loop will exit after a local stop flag. The
+            // control plane has already disabled reservations for this PC.
+            let _ = stop_tx.send("stop_hosting".into());
+        }
+        _ => {}
+    }
+}
+
+async fn finish_session(
+    client: &Client,
+    config: &Config,
+    outgoing: &mpsc::UnboundedSender<Envelope>,
+    active: &mut Option<Active>,
+    reason: &str,
+) {
+    if let Some(mut session) = active.take() {
+        if let Some(relay) = session.relay.take() {
+            relay.abort();
+        }
+        if let Some(peer) = session.rtc.take() {
+            peer.stop().await;
+        }
+        drop(session.game); // closes job object and kills the entire process tree
+        let _ = outgoing.send(Envelope::stop(&session.id, reason));
+        let _ = end_http(client, config, &session.id, reason).await;
+        println!("Session {} ended ({reason})", session.id);
+    }
+}
+
+async fn fail_active_session(
+    client: &Client,
+    config: &Config,
+    outgoing: &mpsc::UnboundedSender<Envelope>,
+    active: &mut Option<Active>,
+    failure_code: &str,
+    details: &str,
+) {
+    let Some(id) = active.as_ref().map(|session| session.id.clone()) else {
+        eprintln!("Host failure_code={failure_code} details={details}");
+        return;
+    };
+    eprintln!("Session {id} failure_code={failure_code} details={details}");
+    // Keep the public session reason stable so refunds and billing retain their
+    // established behavior; the specific cause stays in the host timeline.
+    finish_session(client, config, outgoing, active, "host_fault").await;
+}
+
+async fn end_http(client: &Client, config: &Config, id: &str, reason: &str) -> Result<()> {
+    client
+        .post(api_url(&config.api_url, &format!("/sessions/{id}/end"))?)
+        .bearer_auth(&config.agent_token)
+        .json(&json!({"reason": reason}))
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
+}

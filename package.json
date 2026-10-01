@@ -1,0 +1,14 @@
+{
+  "name": "p2play",
+  "private": true,
+  "packageManager": "pnpm@11.19.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev:api": "pnpm --dir apps/api dev",
+    "dev:web": "pnpm --dir apps/web dev",
+    "build": "pnpm --dir apps/api build && pnpm --dir apps/web build",
+    "test": "pnpm --dir apps/api test && pnpm --dir apps/web test"
+  }
+}

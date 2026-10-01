@@ -1,0 +1,1845 @@
+# P2P Cloud Gaming Platform
+## Product Requirements & UX Manuscript
+
+## 1. The Aim
+
+We are building a peer-to-peer cloud gaming marketplace where people with gaming PCs can make their idle machines available to other people, and players can instantly play those games from a browser.
+
+The player should not need a gaming PC.
+
+The player should not need to install a client.
+
+They should be able to open the website on:
+
+- Android
+- iPhone
+- Windows laptop
+- MacBook
+- Chromebook
+- low-end PC
+
+choose a game, choose an available host, press **Play**, and begin streaming the game.
+
+The person lending the gaming PC installs a lightweight Windows application called the **Host Agent**.
+
+The Host Agent:
+
+- detects or imports installed games
+- allows custom `.exe` games
+- exposes only games approved by the host
+- creates a restricted game session
+- launches the game
+- captures video/audio
+- encodes it using the GPU
+- streams it directly to the player
+- receives controller/keyboard/mouse input
+- measures session time
+- shuts everything down safely afterward
+
+The platform itself handles:
+
+- users
+- hosts
+- machines
+- games
+- matchmaking
+- pricing
+- sessions
+- latency testing
+- payments
+- reputation
+- signalling
+
+The expensive computation happens on users' PCs.
+
+The expensive video traffic should travel directly between the host and the player wherever possible.
+
+---
+
+# 2. The One-Sentence Product
+
+> Rent idle gaming PCs by the hour and play their games instantly from your browser.
+
+Alternative internal description:
+
+> A decentralized-ish GeForce NOW marketplace powered by people's own gaming PCs.
+
+---
+
+# 3. What Problem Are We Solving?
+
+A lot of people have:
+
+- phones
+- ordinary laptops
+- MacBooks
+- university laptops
+- weak integrated graphics
+
+but cannot justify buying an expensive gaming PC.
+
+At the same time, millions of gaming PCs spend most of their life:
+
+- idle
+- switched on overnight
+- sitting unused while their owners are in class
+- unused while owners are working
+- under-utilized
+
+We connect those two groups.
+
+Instead of:
+
+```text
+Player buys ₹80,000 gaming PC
+```
+
+they can potentially do:
+
+```text
+Open website
+↓
+Pay ₹25
+↓
+Use RTX gaming PC for an hour
+↓
+Leave
+```
+
+Meanwhile:
+
+```text
+Host owns RTX gaming PC
+↓
+PC would otherwise be idle
+↓
+Makes it available
+↓
+Someone plays
+↓
+Host earns money
+```
+
+---
+
+# 4. Product Philosophy
+
+Everything follows five rules.
+
+## Rule 1 — Play should take seconds, not setup
+
+Player experience:
+
+```text
+OPEN
+↓
+SEARCH
+↓
+PLAY
+```
+
+We should avoid:
+
+```text
+Download launcher
+Install launcher
+Create folders
+Configure ports
+Install drivers
+Restart
+Pair machine
+Enter IP
+Configure codec
+```
+
+The player should need almost none of that.
+
+---
+
+## Rule 2 — Latency matters more than graphics
+
+Our priority is:
+
+```text
+1. Latency
+2. Stability
+3. Frame rate
+4. Resolution
+5. Graphics fidelity
+```
+
+A responsive 720p/900p game is better than a beautiful 1080p game with 300ms of delay.
+
+---
+
+## Rule 3 — The host machine must remain safe
+
+A remote player should never have unrestricted access to the host PC.
+
+The player gets control over:
+
+```text
+approved game
+```
+
+not:
+
+```text
+host's Windows desktop
+files
+browser
+documents
+passwords
+other applications
+```
+
+---
+
+## Rule 4 — Hardware owners control their machines
+
+The host controls:
+
+- which games are available
+- when their machine is available
+- pricing
+- whether hosting is enabled
+- who is currently using it
+- immediate session termination
+
+At any moment:
+
+```text
+[ STOP HOSTING ]
+```
+
+must work.
+
+---
+
+## Rule 5 — Complexity stays behind the UI
+
+Users should not need to understand:
+
+- WebRTC
+- H.264
+- NVENC
+- NAT
+- TURN
+- bitrate
+- jitter
+- packet loss
+- ICE candidates
+
+They see:
+
+```text
+Connection
+Excellent
+```
+
+not:
+
+```text
+RTT = 18.3 ms
+jitter = 2.3 ms
+packet_loss = .7%
+```
+
+Advanced information can exist behind a details panel.
+
+---
+
+# 5. The Two Users
+
+## Player
+
+Someone who wants to play a PC game.
+
+They require only:
+
+```text
+Browser
+Internet connection
+```
+
+Optionally:
+
+```text
+Bluetooth controller
+keyboard/mouse
+```
+
+---
+
+## Host
+
+Someone who owns a gaming PC and wants to lend its computation.
+
+They install:
+
+```text
+P2Play Host
+```
+
+Initially we optimize strongly around:
+
+```text
+Windows 10/11
+NVIDIA GPU
+NVENC
+```
+
+Later:
+
+```text
+AMD
+Intel
+Linux
+```
+
+---
+
+# 6. Player Experience
+
+The homepage should almost immediately show games.
+
+Not marketing copy.
+
+Not fifteen explanations.
+
+Something like:
+
+```text
+What do you want to play?
+
+[ Search games... ]
+
+Trending
+─────────────────
+
+Resident Evil
+From ₹22/hr
+
+GTA V
+From ₹18/hr
+
+Forza Horizon
+From ₹20/hr
+
+Minecraft
+From ₹12/hr
+```
+
+Tap a game.
+
+---
+
+# 7. Game Page
+
+Example:
+
+```text
+RESIDENT EVIL
+
+Available now
+
+──────────────────────────
+
+⚡ BEST CONNECTION
+
+RTX 4060
+900p · 60 FPS
+
+12 ms
+Excellent connection
+
+₹25/hour
+
+★★★★★ 4.9
+98% reliability
+
+[ PLAY NOW ]
+
+──────────────────────────
+
+RTX 3060
+
+19 ms
+Good connection
+
+₹18/hour
+
+[ PLAY ]
+```
+
+The system should automatically put the best suitable host first.
+
+Users can manually explore others if they want.
+
+---
+
+# 8. Host Ranking
+
+Host selection should consider:
+
+```text
+latency
+jitter
+packet loss
+GPU
+available bandwidth
+host reliability
+price
+game compatibility
+current load
+```
+
+Connection quality should usually matter more than having the most powerful GPU.
+
+Example:
+
+```text
+RTX 3060
+12ms
+
+should often rank above:
+
+RTX 4090
+95ms
+```
+
+for interactive gaming.
+
+---
+
+# 9. Player Checkout
+
+Keep it extremely small.
+
+```text
+Resident Evil
+
+RTX 4060
+900p · 60 FPS
+14ms
+
+₹25/hour
+
+Billing:
+by usage
+
+[ PAY & PLAY ]
+```
+
+Later:
+
+```text
+UPI
+Wallet
+Credits
+```
+
+The system should support usage-based billing rather than requiring a full-hour commitment.
+
+Example:
+
+```text
+Played 37 minutes
+
+₹15.42
+```
+
+Internally we can settle using smaller billing units.
+
+The UI can continue advertising:
+
+```text
+₹25/hour
+```
+
+because people understand it instantly.
+
+---
+
+# 10. Entering the Game
+
+After payment/reservation:
+
+```text
+Connecting to gaming PC...
+
+Testing route
+✓
+
+Starting game
+✓
+
+Preparing stream
+✓
+```
+
+Then:
+
+```text
+GAME
+```
+
+No additional page navigation.
+
+---
+
+# 11. Mobile Gaming UX
+
+On phones, game video occupies almost the entire screen.
+
+Controls appear over the game.
+
+Example:
+
+```text
+┌───────────────────────────────┐
+│                               │
+│                               │
+│          GAME VIDEO           │
+│                               │
+│                               │
+│                       Y       │
+│     ◯               X   B     │
+│                       A       │
+│                               │
+│      joystick                 │
+└───────────────────────────────┘
+```
+
+Controls must support:
+
+- configurable size
+- configurable opacity
+- repositioning
+- left/right sticks
+- ABXY
+- triggers
+- bumpers
+- D-pad
+- Start
+- Select
+- touchpad-style mouse input
+
+---
+
+# 12. Bluetooth Controller
+
+A Bluetooth controller should feel first-class.
+
+The player connects the controller to their phone.
+
+Browser detects it.
+
+Then:
+
+```text
+Controller
+↓
+Browser Gamepad API
+↓
+WebRTC input channel
+↓
+Host
+↓
+Virtual gamepad
+↓
+Game
+```
+
+When detected:
+
+```text
+Controller connected ✓
+
+Xbox Wireless Controller
+```
+
+Touch controls should automatically become less prominent.
+
+---
+
+# 13. Desktop Browser
+
+Desktop players should get:
+
+```text
+keyboard
+mouse
+gamepad
+```
+
+The browser player should support:
+
+- fullscreen-style game view
+- pointer lock
+- relative mouse movement
+- keyboard input
+- controller input
+
+---
+
+# 14. Streaming Targets
+
+The system should adapt automatically.
+
+## Competitive
+
+```text
+720p60
+low graphics
+minimum buffering
+aggressive bitrate adaptation
+```
+
+## Balanced
+
+Default.
+
+```text
+900p60
+low-medium/medium graphics
+approximately 5–10 Mbps
+```
+
+## Quality
+
+```text
+1080p60
+medium graphics
+approximately 8–15 Mbps
+```
+
+Only show modes the network can realistically support.
+
+---
+
+# 15. Adaptive Streaming
+
+The player browser continuously reports:
+
+```text
+RTT
+packet loss
+jitter
+decode delay
+dropped frames
+available bandwidth
+```
+
+The host automatically adjusts.
+
+Example:
+
+```text
+900p60
+8 Mbps
+     ↓
+network congestion
+     ↓
+900p60
+6 Mbps
+     ↓
+720p60
+5 Mbps
+     ↓
+720p45
+4 Mbps
+```
+
+We reduce quality before allowing latency to accumulate.
+
+The application should never intentionally build a several-frame video queue just to preserve visual quality.
+
+---
+
+# 16. NVIDIA Strategy
+
+Initial MVP:
+
+```text
+NVIDIA hosts only
+```
+
+Use:
+
+```text
+NVENC
+H.264
+hardware encoding
+ultra-low-latency configuration
+```
+
+Target:
+
+```text
+Game
+↓
+GPU framebuffer
+↓
+NVENC
+↓
+WebRTC
+↓
+Browser
+```
+
+Avoid CPU video encoding.
+
+Later:
+
+```text
+AMD AMF
+Intel Quick Sync
+AV1
+```
+
+---
+
+# 17. Host Agent
+
+The Host Agent lives in the Windows tray.
+
+Example:
+
+```text
+P2PLAY HOST
+
+● ONLINE
+
+RTX 4060
+Connection: Excellent
+
+Available games: 7
+
+Current session:
+None
+
+Rate
+₹25/hour
+
+Hosting
+[ ON ]
+
+[ Open dashboard ]
+```
+
+The user should almost never need to interact with it after setup.
+
+---
+
+# 18. First Host Setup
+
+Installation should be:
+
+```text
+Install
+↓
+Sign in
+↓
+Detect hardware
+↓
+Detect games
+↓
+Choose games
+↓
+Set price
+↓
+Enable hosting
+```
+
+Under five meaningful decisions.
+
+---
+
+# 19. Steam Games
+
+Host Agent scans installed Steam libraries.
+
+It presents:
+
+```text
+Steam games detected
+
+☑ Game A
+☑ Game B
+☐ Game C
+☐ Game D
+
+[ Make selected games available ]
+```
+
+Internally we associate:
+
+```text
+Steam App ID
+local installation
+host installation ID
+```
+
+The backend never needs the user's actual local path.
+
+---
+
+# 20. Custom EXE Games
+
+Host can select:
+
+```text
+[ Add custom game ]
+```
+
+Then:
+
+```text
+Name
+[ My Game ]
+
+Executable
+[ Browse... ]
+
+Streaming preset
+[ Balanced ]
+
+Internet
+[x] Allow
+
+[ TEST ]
+```
+
+Test should verify:
+
+```text
+launch           ✓
+capture          ✓
+audio            ✓
+NVENC            ✓
+controller       ✓
+sandbox          ✓
+```
+
+Only then:
+
+```text
+[ Publish ]
+```
+
+---
+
+# 21. Sandbox Requirement
+
+Remote players must not gain general filesystem access.
+
+For arbitrary executables:
+
+```text
+Game directory
+        ↓
+allowed
+
+Temporary session data
+        ↓
+allowed
+
+Everything else
+        ↓
+denied
+```
+
+Games will still need controlled access to Windows runtime components, drivers, graphics APIs and required system resources.
+
+The objective is:
+
+```text
+remote compromise
+       ↓
+compromises disposable game session
+       ↓
+does NOT compromise host's personal environment
+```
+
+---
+
+# 22. Sandbox Components
+
+Initial Windows sandboxing architecture should use concepts such as:
+
+```text
+restricted process identity
+filesystem permissions
+job object
+temporary user/session directory
+restricted registry/profile
+network restrictions
+process tree control
+```
+
+The Host Agent remains outside the game sandbox.
+
+Architecture:
+
+```text
+UNTRUSTED
+
+game.exe
+launcher helper
+game child processes
+
+──────── SECURITY BOUNDARY ────────
+
+TRUSTED
+
+Host Agent
+capture
+NVENC
+WebRTC
+session manager
+```
+
+---
+
+# 23. Steam Security Model
+
+Do not expose someone's entire Steam environment to a player.
+
+The remote player should request:
+
+```text
+START installation_842
+```
+
+not:
+
+```text
+Open Steam desktop
+```
+
+The Host Agent resolves the approved installation locally.
+
+The remote user never selects:
+
+```text
+.exe path
+command line
+filesystem location
+```
+
+---
+
+# 24. Process Control
+
+Each session creates a controlled process tree.
+
+Example:
+
+```text
+game.exe
+├ launcher.exe
+├ helper.exe
+└ crashhandler.exe
+```
+
+When session terminates:
+
+```text
+kill entire job/process tree
+↓
+disconnect remote input
+↓
+destroy temporary files
+↓
+destroy session credentials
+↓
+host returns AVAILABLE
+```
+
+---
+
+# 25. Remote Input Security
+
+Player commands should be high-level.
+
+Allowed:
+
+```text
+A button
+left stick
+W key
+mouse movement
+START_GAME
+STOP_SESSION
+```
+
+Not allowed:
+
+```text
+run cmd.exe
+open arbitrary path
+execute arbitrary PowerShell
+launch arbitrary process
+```
+
+---
+
+# 26. Host Dashboard
+
+On the website:
+
+```text
+MY PC
+
+Gaming PC
+● Online
+
+RTX 4060
+
+Hosting
+ON
+
+Rate
+₹25/hour
+
+Available
+11 PM – 8 AM
+
+Games
+7
+
+This month
+31.4 hours hosted
+₹785 earned
+```
+
+And:
+
+```text
+[ STOP HOSTING ]
+```
+
+must be extremely obvious.
+
+---
+
+# 27. Host Session Screen
+
+During use:
+
+```text
+CURRENT SESSION
+
+Resident Evil
+
+Player #2841
+
+Started
+11:43 PM
+
+Duration
+43m
+
+Current rate
+₹25/hour
+
+Connection
+Excellent
+
+[ END SESSION ]
+```
+
+The host always has ultimate control.
+
+---
+
+# 28. Marketplace Pricing
+
+Initial recommended tiers:
+
+```text
+Budget
+₹15/hour
+
+Mainstream RTX
+₹20–₹30/hour
+
+RTX 4070 class
+₹30–₹40/hour
+
+High-end
+₹40–₹50/hour
+```
+
+Our default psychological anchor:
+
+```text
+₹25/hour
+```
+
+Hosts eventually get some pricing freedom, but we should recommend a range rather than creating a chaotic marketplace.
+
+---
+
+# 29. Payments
+
+For the MVP, the UX matters more than sophisticated financial architecture.
+
+Player:
+
+```text
+Play
+↓
+UPI
+↓
+session starts
+```
+
+Host:
+
+```text
+session
+↓
+verified usage
+↓
+earnings recorded
+```
+
+Initially:
+
+```text
+platform fee = 0%
+```
+
+Later:
+
+```text
+payment provider fees
+platform commission
+refund logic
+withdrawal rules
+```
+
+can evolve.
+
+---
+
+# 30. Session Metering
+
+Backend is authoritative.
+
+Lifecycle:
+
+```text
+CREATED
+↓
+RESERVED
+↓
+PAYMENT_CONFIRMED
+↓
+HOST_CONNECTED
+↓
+GAME_LAUNCHED
+↓
+PLAYER_CONNECTED
+↓
+ACTIVE
+↓
+ENDED
+↓
+USAGE_FINALIZED
+↓
+SETTLED
+```
+
+Neither player nor host independently decides the bill.
+
+---
+
+# 31. Networking
+
+Try:
+
+```text
+player ↔ host
+```
+
+direct WebRTC first.
+
+Use:
+
+```text
+STUN
+```
+
+for NAT traversal.
+
+Fallback:
+
+```text
+player ↔ TURN ↔ host
+```
+
+when direct connection fails.
+
+The backend handles signalling but should not normally carry the video.
+
+---
+
+# 32. Control Plane vs Data Plane
+
+## Control Plane
+
+Centralized.
+
+```text
+accounts
+games
+hosts
+pricing
+sessions
+payments
+reputation
+matchmaking
+signalling
+```
+
+## Data Plane
+
+Decentralized where possible.
+
+```text
+Host ═════════ Player
+      WebRTC
+```
+
+This is why the platform is decentralized-ish rather than fully decentralized.
+
+---
+
+# 33. Reliability
+
+Every host gets a reliability profile.
+
+Measure:
+
+```text
+successful session starts
+host disconnects
+unexpected crashes
+average latency
+packet loss
+player complaints
+session completion rate
+```
+
+Don't make users think about all of it.
+
+Display:
+
+```text
+98% reliable
+```
+
+---
+
+# 34. The Main UX Principle
+
+The marketplace must feel more like:
+
+```text
+Uber
+Airbnb
+Spotify
+Netflix
+```
+
+than:
+
+```text
+AWS
+Parsec settings
+router configuration
+developer dashboard
+```
+
+The technology is extremely complicated.
+
+The interface should be almost insultingly simple.
+
+---
+
+# 35. Home Screen
+
+Ideal:
+
+```text
+P2PLAY
+
+Play PC games instantly.
+
+[ Search a game... ]
+
+Available now
+────────────────────────
+
+Resident Evil
+from ₹22/hr
+
+Forza Horizon
+from ₹18/hr
+
+GTA V
+from ₹16/hr
+```
+
+That's enough.
+
+---
+
+# 36. Don't Expose Hardware Nerd Stuff First
+
+Bad:
+
+```text
+NVENC preset P1
+H264 constrained baseline
+TURN relay status
+VBV 16ms
+ICE candidate pair
+```
+
+Good:
+
+```text
+Connection
+⚡ Excellent
+
+Expected quality
+900p · 60 FPS
+```
+
+Then:
+
+```text
+Advanced details >
+```
+
+for nerds.
+
+---
+
+# 37. Game Start UX
+
+We should make connection startup feel intentional.
+
+Something like:
+
+```text
+Connecting...
+
+Finding fastest route        ✓
+Preparing gaming PC          ✓
+Starting Resident Evil       ✓
+Optimizing stream            ●
+```
+
+Then fade directly into the game.
+
+This creates trust without exposing networking complexity.
+
+---
+
+# 38. Connection Problems
+
+Do not show:
+
+```text
+ICE_CONNECTION_FAILED 701
+```
+
+Show:
+
+```text
+Connection became unstable.
+
+Reducing stream quality to keep gameplay responsive.
+```
+
+If impossible:
+
+```text
+This host's connection isn't good enough right now.
+
+[ Switch Host ]
+```
+
+One tap.
+
+---
+
+# 39. Switching Hosts
+
+Eventually a failed host should be recoverable.
+
+```text
+Host disconnected.
+
+Finding another machine...
+
+RTX 4060
+18ms
+₹24/hr
+
+[ CONTINUE ]
+```
+
+Save migration will depend heavily on individual games, so actual seamless game-state migration is not an MVP requirement.
+
+---
+
+# 40. What We Are NOT Building Initially
+
+Do not spend MVP time on:
+
+- custom cryptocurrency
+- blockchain
+- complicated wallets
+- social feeds
+- achievements
+- tournaments
+- publisher marketplace
+- perfect Steam account isolation
+- every GPU vendor
+- Linux hosts
+- game recommendations AI
+- automatic save migration
+- multiple simultaneous sessions per consumer GPU
+- 4K streaming
+- 120 FPS
+- advanced AV1 stack
+- custom codec
+- native player application
+
+We need one thing to work beautifully:
+
+> A game running on one Windows gaming PC can be controlled interactively from another person's phone browser.
+
+---
+
+# 41. MVP Definition
+
+The MVP is complete when this works:
+
+## Host
+
+```text
+Install Host Agent
+↓
+Select Game.exe
+↓
+Enable Hosting
+```
+
+## Player
+
+```text
+Open website on phone
+↓
+See game
+↓
+Press Play
+↓
+Game appears
+↓
+Touch/controller input works
+↓
+Audio works
+↓
+Session can end cleanly
+```
+
+Required MVP capabilities:
+
+```text
+✓ Windows host
+✓ NVIDIA NVENC
+✓ H.264
+✓ WebRTC
+✓ browser playback
+✓ touch controller
+✓ Bluetooth controller
+✓ keyboard input
+✓ basic mouse support
+✓ generic EXE launch
+✓ host availability
+✓ host reservation
+✓ basic latency measurement
+✓ direct connection
+✓ TURN fallback
+✓ session termination
+✓ sandbox prototype
+```
+
+Steam auto-import can immediately follow this.
+
+---
+
+# 42. MVP Architecture
+
+```text
+                         BACKEND
+                    ┌──────────────┐
+                    │ Auth         │
+                    │ Machines     │
+                    │ Games        │
+                    │ Sessions     │
+                    │ Signalling   │
+                    └──────┬───────┘
+                           │
+               ┌───────────┴───────────┐
+               │                       │
+               ▼                       ▼
+        P2PlayHost.exe            Player browser
+               │                       │
+               │                       │
+               └══════ WebRTC ═════════┘
+```
+
+---
+
+# 43. Suggested Technical Stack
+
+## Web
+
+```text
+Next.js
+React
+TypeScript
+```
+
+## Backend
+
+```text
+TypeScript / Node
+WebSockets
+PostgreSQL
+Redis later if needed
+```
+
+## Host
+
+Preferred:
+
+```text
+Rust + native Windows APIs
+```
+
+or:
+
+```text
+C++ if implementation speed proves better
+```
+
+Host responsibilities:
+
+```text
+Windows capture
+NVENC
+WebRTC
+virtual input
+game launch
+sandbox management
+hardware/network telemetry
+```
+
+## Infrastructure
+
+```text
+PostgreSQL
+WebSocket signalling
+STUN/TURN
+HTTPS
+```
+
+---
+
+# 44. Repository
+
+```text
+p2play/
+
+apps/
+├── web/
+│   ├── marketplace
+│   ├── player
+│   ├── host dashboard
+│   └── authentication
+│
+├── api/
+│   ├── users
+│   ├── machines
+│   ├── games
+│   ├── sessions
+│   ├── matchmaking
+│   └── signalling
+│
+└── host/
+    ├── game launcher
+    ├── capture
+    ├── nvenc
+    ├── webrtc
+    ├── input
+    ├── sandbox
+    └── telemetry
+
+packages/
+├── protocol/
+└── shared-types/
+
+infra/
+├── postgres/
+└── coturn/
+```
+
+---
+
+# 45. Key Data Models
+
+## User
+
+```text
+id
+name
+email
+role
+rating
+created_at
+```
+
+## Machine
+
+```text
+id
+owner_id
+name
+gpu
+cpu
+ram
+network_type
+online
+hosting_enabled
+price_per_hour
+reliability
+last_seen
+```
+
+## Game
+
+```text
+id
+name
+image
+metadata
+```
+
+## Installation
+
+```text
+id
+machine_id
+game_id
+
+type
+steam | executable
+
+local_reference
+
+controller_supported
+keyboard_supported
+mouse_supported
+
+sandbox_profile
+
+enabled
+```
+
+Local paths stay only on the host.
+
+---
+
+## Session
+
+```text
+id
+player_id
+machine_id
+installation_id
+
+status
+
+started_at
+ended_at
+
+rate
+
+duration
+amount
+
+latency
+packet_loss
+relay_used
+```
+
+---
+
+# 46. Matchmaking
+
+Input:
+
+```text
+Player wants Game X
+```
+
+Find hosts where:
+
+```text
+online = true
+hosting_enabled = true
+game installed = true
+not occupied
+compatible
+```
+
+Then test/rank by:
+
+```text
+network latency
+jitter
+loss
+price
+GPU
+reliability
+```
+
+Return the best choices.
+
+---
+
+# 47. Success Metric for Version One
+
+Not revenue.
+
+Not number of accounts.
+
+Not games listed.
+
+The first metric is:
+
+> Can someone tap Play on a phone and forget that the game is running on somebody else's PC?
+
+Supporting technical targets:
+
+```text
+fast session startup
+responsive controls
+stable stream
+minimal buffering
+high session completion rate
+```
+
+---
+
+# 48. Product Magic Moment
+
+The moment we're building for:
+
+A student has an ordinary phone.
+
+They open the site.
+
+They see:
+
+```text
+Resident Evil
+
+RTX 4060
+14ms
+
+₹25/hour
+
+[ PLAY ]
+```
+
+They press it.
+
+A few seconds later:
+
+```text
+Resident Evil is running
+```
+
+on their phone.
+
+They press a virtual joystick.
+
+The character moves.
+
+The actual PC may be sitting kilometers away in someone else's room.
+
+That's the product.
+
+---
+
+# 49. Host Magic Moment
+
+The host wakes up.
+
+Opens the dashboard.
+
+Sees:
+
+```text
+While you were away
+
+PC used
+3h 42m
+
+Earned
+₹92.50
+```
+
+Their PC generated money while they weren't using it.
+
+That's the second half of the product.
+
+---
+
+# 50. Ultimate Vision
+
+Eventually:
+
+```text
+Anyone with compute
+        ↓
+becomes cloud infrastructure
+
+Anyone with a screen
+        ↓
+gets access to that compute
+```
+
+Gaming is the first application because:
+
+- demand is obvious
+- GPUs already exist
+- remote interaction has clear value
+- people understand hourly gaming
+- unused gaming PCs represent enormous idle capacity
+
+The long-term platform is therefore bigger than merely “game lending.”
+
+But the first product should remain brutally simple:
+
+> **Your gaming PC earns while you're not using it. Anyone else can play from a browser.**

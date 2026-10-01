@@ -1,0 +1,26 @@
+<!doctype html>
+<html><head><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>P2Playr actual game relay check</title><style>__CSS__
+#audit {position:fixed;z-index:2147483646;top:6px;left:6px;background:#000a;color:white;font:11px monospace;padding:6px;pointer-events:none}
+#sound {position:fixed;z-index:2147483647;top:6px;right:6px}</style></head>
+<body class="player-open"><div class="player-shell is-phone-mode"><div class="player-video-wrap"><video class="player-video" autoplay playsinline muted></video></div></div><pre id="audit">Connecting actual game relay…</pre><button id="sound">Enable audio</button>
+<script>
+// Explicit loopback QA page; the encoder/packetizer/input are the host's
+// production implementations. No generated game or hidden remote endpoint.
+const video=document.querySelector('video'), panel=document.querySelector('#audit');
+const MediaSourceClass=window.ManagedMediaSource||window.MediaSource;
+video.disableRemotePlayback=true;
+const source=new MediaSourceClass(), mime='video/mp4; codecs="avc1.42C020, mp4a.40.2"';
+video.src=URL.createObjectURL(source);
+let buffer, queue=[], bytes=0, dropped=0, inputSent=0, sequence=0;
+const ws=new WebSocket('ws://127.0.0.1:__WS_PORT__/signal/__NONCE__');ws.binaryType='arraybuffer';
+function flush(){if(!buffer||buffer.updating||!queue.length)return;const unit=queue.shift();bytes-=unit.length;try{buffer.appendBuffer(unit)}catch(e){panel.textContent=String(e)}}
+source.addEventListener('sourceopen',()=>{buffer=source.addSourceBuffer(mime);buffer.addEventListener('updateend',()=>{if(buffer.buffered.length){const edge=buffer.buffered.end(buffer.buffered.length-1);if(edge-video.currentTime>0.6)video.currentTime=Math.max(buffer.buffered.start(buffer.buffered.length-1),edge-0.15);if(video.paused)video.play().catch(()=>{});const trim=video.currentTime-2;if(trim>0.5&&!buffer.updating&&buffer.buffered.start(0)<trim-0.2){buffer.remove(0,trim);return}}flush()});flush()});
+ws.onmessage=e=>{if(!(e.data instanceof ArrayBuffer))return;const wire=new Uint8Array(e.data);if(wire.length<7||wire[0]!==80||wire[1]!==50||wire[2]!==82||wire[3]!==77)return;const unit=wire.slice(6);if(wire[5]===1&&bytes>256*1024){dropped+=queue.length;queue=[];bytes=0}queue.push(unit);bytes+=unit.length;flush()};
+function send(event){if(ws.readyState===1&&ws.bufferedAmount<16000){ws.send(JSON.stringify({...event,sequence:++sequence}));inputSent++}}
+function point(e){const r=video.getBoundingClientRect(),s=Math.min(r.width/video.videoWidth,r.height/video.videoHeight),w=video.videoWidth*s,h=video.videoHeight*s,l=r.left+(r.width-w)/2,t=r.top+(r.height-h)/2;if(!w||!h||e.clientX<l||e.clientX>l+w||e.clientY<t||e.clientY>t+h)return null;return{x:(e.clientX-l)/w,y:(e.clientY-t)/h}}
+video.onpointerdown=e=>{const p=point(e);if(!p)return;video.setPointerCapture(e.pointerId);send({type:'mouse',dx:0,dy:0,...p,buttons:e.button===2?2:1})};
+video.onpointermove=e=>{const p=point(e);if(p)send({type:'pointer',dx:0,dy:0,...p})};video.onpointerup=video.onpointercancel=()=>send({type:'mouse',dx:0,dy:0,buttons:0});video.oncontextmenu=e=>e.preventDefault();
+document.onkeydown=e=>{e.preventDefault();if(!e.repeat)send({type:'key',code:e.code,down:true})};document.onkeyup=e=>{e.preventDefault();send({type:'key',code:e.code,down:false})};window.onblur=()=>send({type:'release_all'});
+document.querySelector('#sound').onclick=()=>{video.muted=false;video.play()};
+setInterval(()=>{const q=video.getVideoPlaybackQuality();panel.textContent=JSON.stringify({transport:'loopback relay',videoWidth:video.videoWidth,videoHeight:video.videoHeight,currentTime:video.currentTime,decoded:q.totalVideoFrames,droppedFrames:q.droppedVideoFrames,bufferAhead:buffer?.buffered.length?buffer.buffered.end(buffer.buffered.length-1)-video.currentTime:0,queueBytes:bytes,skippedUnits:dropped,inputSent,muted:video.muted},null,2)},1000);
+</script></body></html>

@@ -6,7 +6,7 @@ services:
     region: singapore
     domains:
       - p2playr.com
-    buildCommand: if [ -f source.tar.gz ]; then tar -xzf source.tar.gz; fi && if [ -f source-patch.tar.gz ]; then tar -xzf source-patch.tar.gz; fi && rm -f apps/web/public/downloads/NextroHubHost.exe apps/web/public/downloads/NextroHubStarterGame.exe apps/web/public/downloads/NextroHubHost.zip apps/web/public/downloads/P2PlayHost.zip apps/web/public/downloads/P2PlayrHost.exe apps/web/public/downloads/P2PlayrHost.zip && rm -rf apps/web/.next apps/web/out && corepack enable && pnpm install --frozen-lockfile --prod=false && P2PLAY_STATIC_EXPORT=true NEXT_PUBLIC_API_URL=/ NEXT_PUBLIC_P2PLAY_BUILD_ID=${RENDER_GIT_COMMIT:-unknown} pnpm --dir apps/web build
+    buildCommand: corepack enable && pnpm install --frozen-lockfile --prod=false && pnpm --dir apps/api build && P2PLAY_STATIC_EXPORT=true NEXT_PUBLIC_API_URL=/ NEXT_PUBLIC_P2PLAY_BUILD_ID=${RENDER_GIT_COMMIT:-unknown} pnpm --dir apps/web build
     startCommand: pnpm --dir apps/api migrate && pnpm --dir apps/api start
     healthCheckPath: /ready
     envVars:
@@ -29,6 +29,6 @@ services:
       - key: ADMIN_TOKEN
         sync: false
       - key: TURN_URLS
-        value: "turn:staticauth.openrelay.metered.ca:80?transport=udp,turn:staticauth.openrelay.metered.ca:80?transport=tcp,turns:staticauth.openrelay.metered.ca:443?transport=tcp"
+        sync: false
       - key: TURN_SHARED_SECRET
-        value: "openrelayprojectsecret"
+        sync: false
