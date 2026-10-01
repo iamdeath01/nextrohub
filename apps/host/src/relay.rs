@@ -13,8 +13,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::os::windows::io::{FromRawHandle, IntoRawHandle};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use tokio::io::AsyncReadExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 use url::Url;
 use windows_sys::Win32::Foundation::HWND;
@@ -22,6 +23,7 @@ use windows_sys::Win32::Foundation::HWND;
 const RELAY_PACKET_MAGIC: [u8; 4] = *b"P2RM";
 const MAX_MP4_BOX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RELAY_UNIT_BYTES: usize = 240 * 1024;
+const RELAY_UPLOAD_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Mp4Unit {
@@ -121,6 +123,55 @@ pub(crate) fn wire_unit(unit: Mp4Unit) -> Vec<u8> {
     packet.extend_from_slice(&[1, unit.kind]);
     packet.extend_from_slice(&unit.bytes);
     packet
+}
+
+#[derive(Default)]
+struct PendingRelayUnits {
+    init: Option<Mp4Unit>,
+    media: Option<Mp4Unit>,
+    skipped: u64,
+}
+
+impl PendingRelayUnits {
+    fn push(&mut self, unit: Mp4Unit) -> u64 {
+        if unit.kind == 0 {
+            self.init = Some(unit);
+        } else {
+            // Every muxed media unit starts at a video keyframe. Preserve the
+            // complete unit and its timestamps; replace only unsent fragments.
+            if self.media.replace(unit).is_some() {
+                self.skipped += 1;
+            }
+        }
+        self.skipped
+    }
+
+    fn pop(&mut self) -> Option<Mp4Unit> {
+        self.init.take().or_else(|| self.media.take())
+    }
+}
+
+#[derive(Default)]
+struct RelayUploadQueue {
+    pending: Mutex<PendingRelayUnits>,
+    ready: Notify,
+}
+
+impl RelayUploadQueue {
+    fn push(&self, unit: Mp4Unit) -> u64 {
+        let skipped = self.pending.lock().unwrap().push(unit);
+        self.ready.notify_one();
+        skipped
+    }
+
+    async fn next(&self) -> Mp4Unit {
+        loop {
+            if let Some(unit) = self.pending.lock().unwrap().pop() {
+                return unit;
+            }
+            self.ready.notified().await;
+        }
+    }
 }
 
 /// Owns both the game-only PCM capture and muxer. Kill first to unblock a
@@ -309,22 +360,50 @@ pub async fn stream(
     .await??;
     let mut buffer = [0u8; 16 * 1024];
     let mut packetizer = FragmentedMp4Packetizer::default();
-    let mut started = false;
+    let upload = Arc::new(RelayUploadQueue::default());
+    let writer_queue = upload.clone();
+    let writer_id = session_id.clone();
+    let writer_outgoing = outgoing.clone();
+    // A JoinSet aborts the writer when the owning stream is cancelled. The
+    // encoder is still owned below and kills its process on every exit path.
+    let mut writer = tokio::task::JoinSet::<Result<()>>::new();
+    writer.spawn(async move {
+        let mut started = false;
+        loop {
+            let unit = writer_queue.next().await;
+            let is_media = unit.kind == 1;
+            tokio::time::timeout(
+                RELAY_UPLOAD_GRACE,
+                sender.send(Message::Binary(wire_unit(unit).into())),
+            )
+            .await
+            .context("Relay upload stalled for five seconds")?
+            .context("Game relay video connection closed")?;
+            if is_media && !started {
+                started = true;
+                let _ = writer_outgoing.send(Envelope::status(&writer_id, "player_connected"));
+                eprintln!("HTTPS relay {writer_id}: keyframe-aligned video started");
+            }
+        }
+    });
+    let mut logged_skips = 0;
     loop {
         tokio::select! {
             read = encoder.output.read(&mut buffer) => {
                 let size = read.context("Game relay capture read failed")?;
                 if size == 0 { bail!("Game relay capture ended"); }
                 for unit in packetizer.push(&buffer[..size])? {
-                    let is_media = unit.kind == 1;
-                    tokio::time::timeout(std::time::Duration::from_secs(1), sender.send(Message::Binary(wire_unit(unit).into()))).await
-                        .context("Relay upload cannot keep up with the stream")?.context("Game relay video connection closed")?;
-                    if is_media && !started {
-                        started = true;
-                        let _ = outgoing.send(Envelope::status(&session_id, "player_connected"));
-                        eprintln!("HTTPS relay {session_id}: keyframe-aligned video started");
+                    let skipped = upload.push(unit);
+                    if skipped > logged_skips && (logged_skips == 0 || skipped >= logged_skips + 25) {
+                        eprintln!("HTTPS relay {session_id}: skipped {skipped} unsent complete fragments to retain live video");
+                        logged_skips = skipped;
                     }
                 }
+            }
+            result = writer.join_next() => {
+                result.context("Relay upload task disappeared")?
+                    .context("Relay upload task panicked")??;
+                bail!("Relay upload task ended");
             }
             message = receiver.next() => {
                 let Some(Ok(message)) = message else { bail!("Game relay input connection closed"); };
@@ -352,7 +431,9 @@ pub async fn stream(
 
 #[cfg(test)]
 mod tests {
-    use super::{FragmentedMp4Packetizer, Mp4Unit};
+    use super::{
+        FragmentedMp4Packetizer, Mp4Unit, PendingRelayUnits, RelayUploadQueue, MAX_RELAY_UNIT_BYTES,
+    };
 
     fn box_bytes(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut result = Vec::with_capacity(8 + body.len());
@@ -410,5 +491,59 @@ mod tests {
             bytes: vec![0, 0, 0, 8, b'm', b'o', b'o', b'f'],
         };
         assert_eq!(super::wire_unit(unit)[..6], [b'P', b'2', b'R', b'M', 1, 1]);
+    }
+
+    #[test]
+    fn stalled_upload_retains_init_and_newest_complete_fragment_with_bounded_bytes() {
+        let mut pending = PendingRelayUnits::default();
+        pending.push(Mp4Unit {
+            kind: 0,
+            bytes: vec![0; MAX_RELAY_UNIT_BYTES],
+        });
+        for index in 1..=100 {
+            pending.push(Mp4Unit {
+                kind: 1,
+                bytes: vec![index; MAX_RELAY_UNIT_BYTES],
+            });
+        }
+        let queued_bytes = pending.init.as_ref().unwrap().bytes.len()
+            + pending.media.as_ref().unwrap().bytes.len();
+        assert_eq!(queued_bytes, 2 * MAX_RELAY_UNIT_BYTES);
+        assert_eq!(pending.skipped, 99);
+        assert_eq!(pending.pop().unwrap().kind, 0);
+        assert_eq!(
+            pending.pop().unwrap().bytes,
+            vec![100; MAX_RELAY_UNIT_BYTES]
+        );
+        assert!(pending.pop().is_none());
+    }
+
+    #[tokio::test]
+    async fn relay_upload_wakes_after_empty_queue_and_resumes_at_newest_fragment() {
+        let queue = std::sync::Arc::new(RelayUploadQueue::default());
+        let consumer_queue = queue.clone();
+        let consumer = tokio::spawn(async move { consumer_queue.next().await });
+        tokio::task::yield_now().await;
+        queue.push(Mp4Unit {
+            kind: 0,
+            bytes: vec![1],
+        });
+        let init = tokio::time::timeout(std::time::Duration::from_secs(1), consumer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(init.kind, 0);
+        // While the writer is busy transmitting its current unit, the reader
+        // continues draining the encoder rather than creating seconds of lag.
+        queue.push(Mp4Unit {
+            kind: 1,
+            bytes: vec![2, 2, 2],
+        });
+        queue.push(Mp4Unit {
+            kind: 1,
+            bytes: vec![3, 3, 3],
+        });
+        assert_eq!(queue.next().await.bytes, vec![3, 3, 3]);
+        assert_eq!(queue.pending.lock().unwrap().skipped, 1);
     }
 }
