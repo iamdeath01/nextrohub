@@ -1,17 +1,17 @@
 # P2Playr launch status
 
-Last checked: 2026-10-01 (Asia/Kolkata). Read-only live checks were performed for this revision; the current source revision is not yet deployed.
+Last checked: 2026-10-01 (Asia/Kolkata). Live checks confirmed release commit `db65138` is deployed.
 
 ## Live service
 
-- The live build endpoint reports version `47febf4`; `https://p2playr.com/ready` returned `{"ok":true}`.
-- The public catalog contains Resident Evil Requiem with **zero available hosts** in the 2026-10-01 snapshot. This is the baseline; no root production host agent is running or available yet.
+- The live build endpoint reports version `db65138`; `https://p2playr.com/ready` returned `{"ok":true}`. `/platform/config` reports coins enabled and cash checkout disabled. Real-money checkout remains gated until gateway onboarding and required payment flows are verified.
+- The public catalog snapshot on 2026-10-01 listed Resident Evil Requiem with **zero available hosts**. This is a point-in-time observation; production RE9 playback is not verified here.
 - Supabase Postgres project `iqsnbohctkkrjyjebtpf` stores P2Playr users, sessions, machines, installations, bookings, payments, and session state. The API owns the sign-in session cookie; it is not Supabase Auth. Deployment credentials stay outside Git.
-- No root production host agent is running. Local host binaries and media tests do not make a PC available to the live catalog.
+- Host availability changes over time. This report does not certify a production game session; local host binaries and loopback media tests do not establish one.
 - Render's free service can sleep when idle. `render.yaml` requires operator-provided `TURN_URLS` and `TURN_SHARED_SECRET` as unsynchronized secrets; no shared public TURN fallback is configured. Dedicated TURN/NAT paths have not been certified from real external networks. Direct WebRTC is attempted first; the browser can fall back to the relay.
 - The Windows Host app now has a desktop GUI for pairing and local Steam/Epic discovery. It scans installed titles, then asks the host to select the exact executable. Discovery is read-only and does not establish ownership, create a public listing, or grant streaming rights. A private catalog entry is created separately; sharing requires rights clearance.
 - The coin wallet supports balance, ledger history, transfers, and coin-funded session settlement. Coin-funded hosts earn coins; fiat sessions use the separate fiat earnings path. There is no coin purchase/top-up, cash conversion, or withdrawal endpoint.
-- The checked-in Windows package is release `v0.1.0-b998377a443907e8`; its portable EXE, ZIP, installer, README, and SHA-256 manifest were built from the audited host source digest. The installer is unsigned. Render builds the web app from the checked-in repository using `pnpm install --frozen-lockfile`; downloads are served from `apps/web/public/downloads`, not fetched from source archives.
+- The checked-in Windows package is release `v0.1.0-b998377a443907e8`; its portable EXE, ZIP, per-user installer, README, and SHA-256 manifest match the audited host build. Windows installer first install, upgrade, uninstall, and reinstall passed; upgrade preserved the existing DPAPI-protected host configuration. At 125% display scaling the GUI labels fit, PC diagnostics report keyboard/mouse ready and the optional virtual gamepad accurately, and diagnostic subprocesses open no console window. The installer is unsigned. Render builds the web app from the checked-in repository using `pnpm install --frozen-lockfile`; downloads are served from `apps/web/public/downloads`, not fetched from source archives.
 
 ## Phone and PC player
 
@@ -39,7 +39,7 @@ Last checked: 2026-10-01 (Asia/Kolkata). Read-only live checks were performed fo
 
 ## Release and remaining limits
 
-- Local checks passed on the current source revision: web typecheck, 21 web tests, production static-export build, API build, API isolated-database tests (23/23, zero skips), Rust host tests (25/25), Windows host checks, and the loopback RE9 measurements above. Isolated PostgreSQL tests confirmed Supabase `anon` and `authenticated` roles have no application-table privileges. The current source revision is awaiting final package generation and deployment.
+- Release commit `db65138` is live. Verification passed: web typecheck, 25 web tests, production static-export build, API build and 23 standalone API tests, API isolated-database suite 25/25, and Rust host tests 27/27. Isolated PostgreSQL tests confirmed Supabase `anon` and `authenticated` roles have no application-table privileges. The Windows installer passed first install, upgrade, uninstall, and reinstall; the upgrade preserved DPAPI-protected configuration. The host GUI was checked at 125% scaling, and CLI `--version`, `--help`, and `doctor` output was captured successfully. These checks do not establish production RE9 playback, real-device behavior, public-network connectivity, publisher rights, payment-provider readiness, or game isolation. The RE9 results above remain loopback tests only.
 - The production-only pnpm audit against `https://registry.npmjs.org` initially found eight advisories (three high, five moderate) in `postcss@8.4.31` and `@fastify/static@8.3.0`. The workspace now pins PostCSS to `8.5.28` and updates `@fastify/static` to `10.1.5`; the refreshed lockfile audit reports **no known vulnerabilities**. API and web builds, tests, and the static export were rerun after the dependency update.
 - Before calling phone support verified, test on a physical iPhone Safari and Android browser over Wi-Fi and mobile data. Compare touch-to-visible response on the same host/network before and after; RTT alone does not establish stream latency. Validate direct WebRTC and forced relay separately under controlled bandwidth, jitter, and loss.
 - Phone controls emulate keyboard/mouse/gamepad input; there is no universal PC-game-to-mobile emulator. The game's own input support and anti-cheat restrictions still apply. Exclusive-fullscreen and protected games may not work.

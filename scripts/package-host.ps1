@@ -161,7 +161,9 @@ $release = [ordered]@{
     signature = 'unsigned; verify SHA-256 against this release manifest'
 }
 $manifestPath = Join-Path $downloadDir 'P2PlayrHost-release.json'
-$release | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+$manifestJson = $release | ConvertTo-Json -Depth 8
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+[System.IO.File]::WriteAllText($manifestPath, $manifestJson, $utf8NoBom)
 
 # Stable URLs used by the host page are copies of the same versioned artifacts.
 Copy-Item -LiteralPath $packageExe -Destination (Join-Path $downloadDir $hostExeName) -Force
