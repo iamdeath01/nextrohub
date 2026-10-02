@@ -10,12 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, SetLastError, FILETIME, HANDLE, HWND, LPARAM, RECT,
-};
-use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -32,10 +27,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, EnumWindows, GetClientRect, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
-    SetWindowLongW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOZORDER, WM_CLOSE, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    EnumWindows, GetClientRect, GetWindow, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, GW_OWNER, WM_CLOSE,
 };
 
 fn wide(s: &OsStr) -> Vec<u16> {
@@ -327,7 +320,7 @@ impl GameProcess {
                 std::io::Error::last_os_error()
             );
         }
-        let mut game = Self {
+        let game = Self {
             job: None,
             process,
             root_pid: pid,
@@ -338,7 +331,7 @@ impl GameProcess {
             disposable_profile: None,
             display_profile,
         };
-        game.prepare_captured_window()?;
+        game.report_native_capture_size();
         Ok(game)
     }
 
@@ -508,42 +501,7 @@ impl GameProcess {
                     self.window_process_created = process_creation_time(handle);
                     self.window_process = Some(handle);
                 }
-                let mut requested_size = None;
-                for attempt in 0..3 {
-                    if attempt > 0 {
-                        std::thread::sleep(Duration::from_millis(350));
-                    }
-                    match prepare_window_for_capture(hwnd) {
-                        Ok(size) => {
-                            requested_size = Some(size);
-                            if self.client_size() == Some(size) {
-                                if attempt == 0 {
-                                    std::thread::sleep(Duration::from_millis(450));
-                                    if self.client_size() == Some(size) {
-                                        break;
-                                    }
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            if attempt == 2 {
-                                eprintln!("Could not set game to a bordered capture resolution: {error:#}");
-                            }
-                        }
-                    }
-                }
-                if let Some(size) = requested_size {
-                    if self.client_size() != Some(size) {
-                        eprintln!("Game changed its window size during startup; requested {}x{}, actual {:?}", size.0, size.1, self.client_size());
-                    } else {
-                        eprintln!(
-                            "Game window prepared as a bordered {}x{} client",
-                            size.0, size.1
-                        );
-                    }
-                }
+                self.report_native_capture_size();
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -557,44 +515,29 @@ impl GameProcess {
         )
     }
 
-    fn prepare_captured_window(&mut self) -> Result<()> {
-        let mut requested_size = None;
-        for attempt in 0..3 {
-            if attempt > 0 {
-                std::thread::sleep(Duration::from_millis(350));
+    fn report_native_capture_size(&self) {
+        let mut previous = self.client_size();
+        let mut stable = None;
+        for delay in [450, 350, 350] {
+            std::thread::sleep(Duration::from_millis(delay));
+            let current = self.client_size();
+            if current.is_some() && current == previous {
+                stable = current;
+                break;
             }
-            match prepare_window_for_capture(self.hwnd) {
-                Ok(size) => {
-                    requested_size = Some(size);
-                    if self.client_size() == Some(size) {
-                        std::thread::sleep(Duration::from_millis(450));
-                        if self.client_size() == Some(size) {
-                            break;
-                        }
-                    }
-                }
-                Err(error) if attempt == 2 => {
-                    eprintln!("Could not set game to a bordered capture resolution: {error:#}");
-                }
-                Err(_) => {}
-            }
+            previous = current;
         }
-        if let Some(size) = requested_size {
-            if self.client_size() != Some(size) {
-                eprintln!(
-                    "Game changed its window size during startup; requested {}x{}, actual {:?}",
-                    size.0,
-                    size.1,
-                    self.client_size()
-                );
-            } else {
-                eprintln!(
-                    "Game window prepared as a bordered {}x{} client",
-                    size.0, size.1
-                );
-            }
+        match (stable, self.client_size()) {
+            (Some((width, height)), _) => eprintln!(
+                "Game window ready at native {width}x{height} client size; capture will fit this size without changing the game display mode"
+            ),
+            (None, Some((width, height))) => eprintln!(
+                "Game window client size is still changing; current native size is {width}x{height}"
+            ),
+            (None, None) => eprintln!(
+                "Game window client size is not available yet; capture will read it again before starting"
+            ),
         }
-        Ok(())
     }
 }
 
@@ -826,128 +769,8 @@ fn close_new_matching_processes(
     }
 }
 
-/// Give captured games a standard bordered 16:9 client size that fits the
-/// monitor, up to 1920x1080. Some games reassert fullscreen after startup.
-fn prepare_window_for_capture(hwnd: HWND) -> Result<(i32, i32)> {
-    let monitor = monitor_bounds(hwnd);
-    let (max_width, max_height) = monitor
-        .map(|bounds| (bounds.right - bounds.left, bounds.bottom - bounds.top))
-        .unwrap_or((1920, 1080));
-    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 };
-    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 };
-    let windowed_style = (style | WS_OVERLAPPEDWINDOW) & !WS_POPUP;
-    let mut border = RECT::default();
-    if unsafe { AdjustWindowRectEx(&mut border, windowed_style, 0, ex_style) } == 0 {
-        bail!("Could not calculate game-window borders");
-    }
-    let (target_width, target_height) = capture_dimensions(
-        max_width - (border.right - border.left),
-        max_height - (border.bottom - border.top),
-    );
-    let mut frame = RECT {
-        left: 0,
-        top: 0,
-        right: target_width,
-        bottom: target_height,
-    };
-    if unsafe { AdjustWindowRectEx(&mut frame, windowed_style, 0, ex_style) } == 0 {
-        bail!(
-            "Could not calculate the bordered game window size: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    let (frame_width, frame_height) = (frame.right - frame.left, frame.bottom - frame.top);
-    let (x, y) = if let Some(bounds) = monitor {
-        (
-            bounds.left + ((bounds.right - bounds.left) - frame_width) / 2,
-            bounds.top + ((bounds.bottom - bounds.top) - frame_height) / 2,
-        )
-    } else {
-        let mut current = RECT::default();
-        if unsafe { GetWindowRect(hwnd, &mut current) } != 0 {
-            (current.left, current.top)
-        } else {
-            (0, 0)
-        }
-    };
-    unsafe {
-        SetLastError(0);
-    }
-    let prior_style = unsafe { SetWindowLongW(hwnd, GWL_STYLE, windowed_style as i32) };
-    if prior_style == 0 && unsafe { GetLastError() } != 0 {
-        bail!(
-            "Could not apply the standard window border: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    let mut width = frame_width;
-    let mut height = frame_height;
-    for _ in 0..3 {
-        if unsafe {
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                x,
-                y,
-                width,
-                height,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            )
-        } == 0
-        {
-            bail!(
-                "Could not resize game window: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        let mut client = RECT::default();
-        if unsafe { GetClientRect(hwnd, &mut client) } == 0 {
-            break;
-        }
-        let delta_width = target_width - (client.right - client.left);
-        let delta_height = target_height - (client.bottom - client.top);
-        if delta_width == 0 && delta_height == 0 {
-            break;
-        }
-        width += delta_width;
-        height += delta_height;
-    }
-    let mut client = RECT::default();
-    if unsafe { GetClientRect(hwnd, &mut client) } == 0 {
-        bail!(
-            "Could not verify the game window size: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    let actual = (client.right - client.left, client.bottom - client.top);
-    if actual != (target_width, target_height) {
-        bail!(
-            "Game window accepted {}x{} but reports {}x{}",
-            target_width,
-            target_height,
-            actual.0,
-            actual.1
-        );
-    }
-    Ok((target_width, target_height))
-}
-
-fn monitor_bounds(hwnd: HWND) -> Option<RECT> {
-    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    if monitor.is_null() {
-        return None;
-    }
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
-        None
-    } else {
-        Some(info.rcWork)
-    }
-}
-
+/// Choose an even 16:9 display resolution for the identified RE9 profile.
+/// Generic games keep their native client size and are fitted by the capture path.
 pub(crate) fn capture_dimensions(max_width: i32, max_height: i32) -> (i32, i32) {
     const COMMON_SIZES: [(i32, i32); 6] = [
         (1920, 1080),
@@ -1199,7 +1022,7 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn capture_size_uses_a_standard_resolution_that_fits_the_monitor() {
+    fn re9_display_profile_uses_a_standard_resolution_that_fits_the_display() {
         assert_eq!(capture_dimensions(2560, 1440), (1920, 1080));
         assert_eq!(capture_dimensions(1920, 1080), (1920, 1080));
         assert_eq!(capture_dimensions(1366, 768), (1280, 720));
@@ -1207,7 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn unusual_monitor_size_keeps_a_bounded_even_16_by_9_client() {
+    fn re9_display_profile_bounds_unusual_display_size_to_even_16_by_9() {
         let (width, height) = capture_dimensions(1137, 641);
         assert!(width <= 1137 && height <= 641);
         assert_eq!(width % 2, 0);

@@ -1123,6 +1123,15 @@ pub(crate) async fn serve() -> Result<()> {
             return Ok(());
         }
     }
+    let _idle_sleep_prevention = match crate::power::SystemSleepRequest::acquire() {
+        Ok(request) => Some(request),
+        Err(error) => {
+            eprintln!(
+                "Could not request Windows to keep this PC awake while hosting: {error:#}. Hosting will continue; check Windows power-request support."
+            );
+            None
+        }
+    };
     println!("Hosting enabled. Press Ctrl+C or use STOP HOSTING in the dashboard.");
     delay = 2;
     loop {

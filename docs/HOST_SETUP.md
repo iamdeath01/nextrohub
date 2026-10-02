@@ -10,6 +10,8 @@ This guide describes the current Host app workflow from the source. It is not ev
 - For a public host PC, an operator-managed dedicated standard Windows account. A game process runs with that account's file and network access; process cleanup is not a Windows security sandbox. The app does not verify that the Windows account is dedicated.
 - ViGEmBus is optional for virtual Xbox controller input. Keyboard and mouse input can work without it.
 
+While hosting is enabled, Host asks Windows to keep the PC running through idle sleep timeouts. The request ends when hosting stops. Keep a laptop plugged in: Windows battery policies, closing the lid, and deliberately choosing Sleep can still suspend the PC. Host does not change the system's power settings or force the display to stay on.
+
 ## Connect and add a game
 
 1. **Create and open.** Sign in on the P2Playr website, choose **Add a gaming PC**, and give the PC a name. Download and open P2Playr Host on that PC.
@@ -22,7 +24,7 @@ Steam/Epic discovery reads local installation information; it does not install a
 
 The Host app checks for a new game window, capture, audio, and NVENC when **Test selected game** runs. A store launcher can open successfully while the game itself remains unlaunched. For example, if Warframe stops at its own launcher **Play** button, Host cannot stream or click through that launcher screen; the PC owner must complete the vendor step locally, then retry the game-window test. Do not treat a launcher window as a successful game test.
 
-Window sizing is best-effort. The Host chooses a supported 16:9 window size that fits the current display, up to 1920×1080; a game may ignore the request, reassert exclusive fullscreen, or require its own graphics settings to change. A narrow local profile recognizes `re9.exe` and adjusts its known `config.ini` display fields when they are present, saving a local backup and restoring values it still owns at session end. That profile does not generalize to other titles and cannot make every game capturable.
+The stream automatically fits the game's actual client dimensions into the selected Phone or PC encoding profile while preserving its aspect ratio. For an unrecognized game, Host preserves its native display mode and window size: resizing a fullscreen game's Windows rectangle does not change its render resolution and can clip the game. Choose Windowed or Borderless in the game's own graphics settings if its fullscreen mode cannot be captured correctly, then run **Test selected game** again. A narrow local profile recognizes `re9.exe` and adjusts its known `config.ini` display fields to a display-compatible window size, saving a local backup and restoring values it still owns at session end. That profile does not generalize to other titles and cannot make every game capturable.
 
 Steam and Epic store-launch methods are restricted to the owner's private sessions. That gate does not verify rights clearance or the Windows account setup. Public rental requires rights clearance for the game and an operator-managed dedicated standard Windows account. A personal game license alone does not grant commercial streaming rights. Custom executable selection does not bypass rights review or anti-cheat restrictions.
 

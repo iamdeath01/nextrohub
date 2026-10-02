@@ -469,6 +469,18 @@ mod profile_tests {
     }
 
     #[test]
+    fn native_2048_by_1280_game_fits_capture_without_changing_its_aspect() {
+        assert_eq!(
+            fit_capture_canvas(2048, 1280, 1920, 1080).unwrap(),
+            (1728, 1080)
+        );
+        let filter = build_gfxcapture_filter(42, (2048, 1280), 1920, 1080).unwrap();
+        assert!(filter.contains(":width=1728:height=1080:"));
+        assert!(filter.contains(":resize_mode=scale_aspect:"));
+        assert!(!filter.contains("crop"));
+    }
+
+    #[test]
     fn capture_canvas_bounds_odd_ultrawide_and_portrait_clients() {
         let (wide_width, wide_height) = fit_capture_canvas(2561, 1081, 1920, 1080).unwrap();
         assert_eq!((wide_width, wide_height), (1920, 810));

@@ -21,6 +21,8 @@ mod local_stream;
 #[cfg(windows)]
 mod media;
 #[cfg(windows)]
+mod power;
+#[cfg(windows)]
 mod relay;
 #[cfg(windows)]
 mod rtc;
