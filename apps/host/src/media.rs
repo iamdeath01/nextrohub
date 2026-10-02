@@ -2,6 +2,7 @@ use crate::audio::AudioCapture;
 use crate::game::window_belongs_to;
 use anyhow::{bail, Context, Result};
 use std::io::{BufRead, BufReader};
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -122,6 +123,7 @@ impl Media {
         // misses; never capture a monitor or the desktop.
         let video_url = format!("rtp://127.0.0.1:{video_port}?pkt_size=1200");
         let mut video = Command::new(&ffmpeg)
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW: capture runs in the background.
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -133,6 +135,10 @@ impl Media {
                 &capture_filter,
                 "-vf",
                 &scale_filter,
+                // Send fresh captured frames with their original timing rather
+                // than generating a backlog of duplicate frames after a stall.
+                "-fps_mode:v",
+                "passthrough",
                 "-c:v",
                 "h264_nvenc",
                 "-preset",
@@ -153,6 +159,8 @@ impl Media {
                 &vbv_buffer,
                 "-g",
                 &gop,
+                "-force_key_frames:v",
+                "expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+1))",
                 "-bf",
                 "0",
                 "-rc-lookahead",
@@ -191,6 +199,7 @@ impl Media {
 
         let audio_url = format!("rtp://127.0.0.1:{audio_port}?pkt_size=1200");
         let audio_result = Command::new(&ffmpeg)
+            .creation_flags(0x08000000)
             .args([
                 "-hide_banner",
                 "-loglevel",

@@ -20,6 +20,7 @@ import { iceServers } from "./rtc.js";
 import { isCapturedPayment } from "./payments.js";
 import { isInitMediaSegment, isKeyframeMediaSegment } from "./relay-media.js";
 import { COIN_DISPLAY_SCALE, validCoinUnits } from "./coins.js";
+import { PAID_COIN_DEMAND_PREDICATE } from "./demand.js";
 import { API_VERSION, PROTOCOL_MAJOR, apiBuildId, isCompatibleProtocolMajor, protocolMismatchMessage } from "./build-info.js";
 import { safeErrorMetadata } from "./safe-error.js";
 
@@ -440,7 +441,7 @@ export async function buildServer(config: Config) {
       [LIVE_STATUSES, "00000000-0000-4000-8000-000000000001"]);
     const demand = await pool.query(`SELECT s.game_id,count(*)::integer AS n FROM sessions s
       JOIN payment_orders o ON o.session_id=s.id WHERE s.created_at>now()-interval '15 minutes'
-      AND o.provider='coins' AND s.status<>'failed' GROUP BY s.game_id`);
+      AND o.provider='coins' AND ${PAID_COIN_DEMAND_PREDICATE} GROUP BY s.game_id`);
     const demandByGame = new Map<string, number>(demand.rows.map((row) => [row.game_id, row.n]));
     return { games: result.rows.map((row) => {
       const base = row.base_rate_coin_units_per_hour === null ? null : Number(row.base_rate_coin_units_per_hour);
@@ -521,7 +522,7 @@ export async function buildServer(config: Config) {
     if (ownerOnly && user?.id !== game.rows[0].created_by) throw new AppError(404, "Game not found");
     const demand = await pool.query(`SELECT count(*)::integer AS n FROM sessions s
       JOIN payment_orders o ON o.session_id=s.id WHERE s.game_id=$1
-      AND s.created_at>now()-interval '15 minutes' AND o.provider='coins' AND s.status<>'failed'`, [gameId]);
+      AND s.created_at>now()-interval '15 minutes' AND o.provider='coins' AND ${PAID_COIN_DEMAND_PREDICATE}`, [gameId]);
     const found = await pool.query(`SELECT m.*,i.id AS installation_id FROM installations i
       JOIN machines m ON m.id=i.machine_id WHERE i.game_id=$1 AND i.enabled AND m.hosting_enabled
       AND ($3::uuid IS NULL AND NOT m.personal_only OR m.owner_id=$3)
@@ -595,9 +596,9 @@ export async function buildServer(config: Config) {
       const market = await pool.query(`SELECT i.machine_id,g.id AS game_id,g.is_demo_free,
         g.reference_price_coin_units,
         (SELECT count(*)::integer FROM sessions sx WHERE sx.game_id=g.id AND sx.status='active') AS active_players,
-        (SELECT count(*)::integer FROM sessions sd JOIN payment_orders so ON so.session_id=sd.id
-          WHERE sd.game_id=g.id AND sd.created_at>now()-interval '15 minutes'
-          AND so.provider='coins' AND sd.status<>'failed') AS recent_demand
+        (SELECT count(*)::integer FROM sessions s JOIN payment_orders o ON o.session_id=s.id
+          WHERE s.game_id=g.id AND s.created_at>now()-interval '15 minutes'
+          AND o.provider='coins' AND ${PAID_COIN_DEMAND_PREDICATE}) AS recent_demand
         FROM installations i JOIN games g ON g.id=i.game_id
         WHERE i.machine_id=ANY($1::uuid[]) AND i.enabled AND g.rights_status='cleared' AND NOT g.personal_only`, [ids]);
       const byId = new Map<string, Record<string, any>>(rows.rows.map((row) => [row.id, row]));

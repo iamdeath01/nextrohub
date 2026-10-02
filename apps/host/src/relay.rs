@@ -12,6 +12,7 @@ use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::os::windows::io::{FromRawHandle, IntoRawHandle};
+use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncReadExt;
@@ -24,6 +25,10 @@ const RELAY_PACKET_MAGIC: [u8; 4] = *b"P2RM";
 const MAX_MP4_BOX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RELAY_UNIT_BYTES: usize = 240 * 1024;
 const RELAY_UPLOAD_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+// gfxcapture provides variable-rate frames: a 12-frame GOP can last much
+// longer than 200 ms in a menu or a game rendering below 60 fps. Cut only on
+// video IDRs, but request those by media time as well as by frame count.
+const RELAY_KEYFRAME_EXPRESSION: &str = "expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+0.2))";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Mp4Unit {
@@ -99,7 +104,11 @@ impl FragmentedMp4Packetizer {
                 self.fragment.extend_from_slice(&box_bytes);
                 if kind == *b"mdat" {
                     if self.fragment.len() > MAX_RELAY_UNIT_BYTES {
-                        bail!("MP4 media fragment exceeds relay limit");
+                        bail!(
+                            "MP4 media fragment exceeds relay limit: {} bytes (limit {})",
+                            self.fragment.len(),
+                            MAX_RELAY_UNIT_BYTES
+                        );
                     }
                     units.push(Mp4Unit {
                         kind: 1,
@@ -203,6 +212,7 @@ impl RelayEncoder {
         let bitrate = format!("{bitrate_mbps}M");
         let vbv = format!("{}k", bitrate_mbps * 100);
         let mut child = Command::new(ffmpeg_executable())
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW: no encoder console over the game.
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -234,6 +244,10 @@ impl RelayEncoder {
                 "1:a:0",
                 "-vf",
                 &filter,
+                // Preserve capture timestamps. CFR duplication can enqueue old
+                // frames after a game stalls; it also hides its real frame rate.
+                "-fps_mode:v",
+                "passthrough",
                 "-c:v",
                 "h264_nvenc",
                 "-preset",
@@ -254,6 +268,8 @@ impl RelayEncoder {
                 &vbv,
                 "-g",
                 &gop.to_string(),
+                "-force_key_frames:v",
+                RELAY_KEYFRAME_EXPRESSION,
                 "-bf",
                 "0",
                 "-rc-lookahead",
@@ -387,12 +403,23 @@ pub async fn stream(
         }
     });
     let mut logged_skips = 0;
+    let mut media_units = 0u64;
+    let mut largest_unit_bytes = 0usize;
+    let mut last_unit_report = std::time::Instant::now();
     loop {
         tokio::select! {
             read = encoder.output.read(&mut buffer) => {
                 let size = read.context("Game relay capture read failed")?;
                 if size == 0 { bail!("Game relay capture ended"); }
                 for unit in packetizer.push(&buffer[..size])? {
+                    if unit.kind == 1 {
+                        media_units += 1;
+                        largest_unit_bytes = largest_unit_bytes.max(unit.bytes.len());
+                        if media_units == 1 || last_unit_report.elapsed().as_secs() >= 30 {
+                            eprintln!("HTTPS relay {session_id}: {media_units} complete fragments; largest={largest_unit_bytes} bytes; limit={MAX_RELAY_UNIT_BYTES}");
+                            last_unit_report = std::time::Instant::now();
+                        }
+                    }
                     let skipped = upload.push(unit);
                     if skipped > logged_skips && (logged_skips == 0 || skipped >= logged_skips + 25) {
                         eprintln!("HTTPS relay {session_id}: skipped {skipped} unsent complete fragments to retain live video");
@@ -482,6 +509,24 @@ mod tests {
         let mut input = large.to_vec();
         input.extend_from_slice(b"free");
         assert!(packetizer.push(&input).is_err());
+    }
+
+    #[test]
+    fn oversized_complete_fragment_is_rejected_without_emitting_partial_media() {
+        let mut packetizer = FragmentedMp4Packetizer::default();
+        let mut init = box_bytes(b"ftyp", &[0; 4]);
+        init.extend(box_bytes(b"moov", &[1, 2]));
+        init.extend(box_bytes(b"moof", &[3]));
+        let units = packetizer.push(&init).unwrap();
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].kind, 0);
+        let body = vec![0; MAX_RELAY_UNIT_BYTES];
+        let oversized = box_bytes(b"mdat", &body);
+        // A split read may contain part of a box, but must never turn that
+        // partial encoded data into a recoverable/keyframe media unit.
+        assert!(packetizer.push(&oversized[..100]).unwrap().is_empty());
+        let error = packetizer.push(&oversized[100..]).unwrap_err();
+        assert!(error.to_string().contains("245777 bytes (limit 245760)"));
     }
 
     #[test]

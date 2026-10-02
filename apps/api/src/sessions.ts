@@ -9,6 +9,7 @@ import {
 import { Razorpay, paymentConfirmationDecision } from "./payments.js";
 import { reservationBlock } from "./reservations.js";
 import { validCoinUnits } from "./coins.js";
+import { PAID_COIN_DEMAND_PREDICATE } from "./demand.js";
 import type { Config } from "./config.js";
 
 export class AppError extends Error {
@@ -130,7 +131,7 @@ export class SessionService {
       if (blocked) throw new AppError(/cleared|access denied|reserved for personal/.test(blocked) ? 403 : 409, blocked);
       const demand = await client.query(`SELECT count(*)::integer AS n FROM sessions s
         JOIN payment_orders o ON o.session_id=s.id WHERE s.game_id=$1 AND s.created_at > now() - interval '15 minutes'
-        AND o.provider='coins' AND s.status<>'failed'`, [installation.game_id]);
+        AND o.provider='coins' AND ${PAID_COIN_DEMAND_PREDICATE}`, [installation.game_id]);
       const ownComputer = installation.owner_id === playerId;
       const referencePrice = installation.reference_price_coin_units === null ? null : Number(installation.reference_price_coin_units);
       const measuredDemand = ownComputer ? 0 : Number(demand.rows[0].n);

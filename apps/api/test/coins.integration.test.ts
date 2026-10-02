@@ -197,6 +197,9 @@ integration("coin grants, transfers, reservation spending and usage settlement a
     const paid = await app.inject({ method: "POST", url: `/sessions/${sessionId}/payment/coins`, headers: playerCookie, payload: {} });
     assert.equal(paid.statusCode, 200, paid.body);
     assert.equal(paid.json().session.status, "payment_confirmed");
+    const activePaidCatalog = await app.inject({ method: "GET", url: "/games" });
+    const activePaidGame = activePaidCatalog.json().games.find((item: any) => item.id === gameId);
+    assert.equal(activePaidGame.demandReservations15m, 1, "an active paid coin reservation counts as demand");
     const replay = await app.inject({ method: "POST", url: `/sessions/${sessionId}/payment/coins`, headers: playerCookie, payload: {} });
     assert.equal(replay.statusCode, 200, replay.body);
     const insufficient = await app.inject({ method: "POST", url: "/coins/transfer", headers: playerCookie,
@@ -274,6 +277,67 @@ integration("coin grants, transfers, reservation spending and usage settlement a
     const afterRefundReconciliation = await app.inject({ method: "GET", url: "/admin/coins/reconciliation", headers: { "x-admin-token": adminToken } });
     assert.equal(afterRefundReconciliation.json().treasuryBalanceCoinUnits, treasuryBeforeStartupFault);
     assert.equal(afterRefundReconciliation.json().reconciles, true);
+
+    // A paid reservation that is canceled before playback is fully refunded and
+    // must not be counted as market demand. The earlier 30-second charged session
+    // remains the one positive-demand event for this game.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const noPlayReserve = await app.inject({ method: "POST", url: "/sessions/reserve", headers: playerCookie,
+        payload: { installationId: installation.json().installation.id, minutes: 15 } });
+      assert.equal(noPlayReserve.statusCode, 201, noPlayReserve.body);
+      assert.equal(noPlayReserve.json().quote.demandReservations15m, 1,
+        "fully refunded startup failures do not inflate demand");
+      const noPlayId = noPlayReserve.json().session.id as string;
+      const noPlayHeld = noPlayReserve.json().quote.amountCoinUnits as number;
+      const noPlayPayment = await app.inject({ method: "POST", url: `/sessions/${noPlayId}/payment/coins`, headers: playerCookie, payload: {} });
+      assert.equal(noPlayPayment.statusCode, 200, noPlayPayment.body);
+      const noPlayEnd = await app.inject({ method: "POST", url: `/sessions/${noPlayId}/end`, headers: playerCookie, payload: {} });
+      assert.equal(noPlayEnd.statusCode, 200, noPlayEnd.body);
+      assert.equal(noPlayEnd.json().session.status, "settled");
+      assert.equal(noPlayEnd.json().session.chargeCoinUnits, 0);
+      assert.equal(noPlayEnd.json().session.refundCoinUnits, noPlayHeld);
+    }
+
+    const publicDemand = await app.inject({ method: "GET", url: "/games" });
+    const publicDemandGame = publicDemand.json().games.find((game: any) => game.id === gameId);
+    assert.equal(publicDemandGame.demandReservations15m, 1);
+    assert.equal(publicDemandGame.demandMultiplierBps, 10_500);
+    const hostDemand = await app.inject({ method: "GET", url: `/games/${gameId}/hosts` });
+    const hostDemandRow = hostDemand.json().hosts.find((host: any) => host.machineId === machineId);
+    assert.equal(hostDemandRow.demandReservations15m, 1);
+    assert.equal(hostDemandRow.demandMultiplierBps, 10_500);
+    const hostMachines = await app.inject({ method: "GET", url: "/host/machines", headers: hostCookie });
+    const demandMachine = hostMachines.json().machines.find((item: any) => item.id === machineId);
+    assert.equal(demandMachine.potentialHostEarningsCoinUnitsPerHour, Math.floor(2_625 * 0.9));
+
+    // A failed row must be excluded even if it carries a positive historical
+    // charge; this is a guarded fixture mutation of the successful row above.
+    await pool.query("UPDATE sessions SET status='failed' WHERE id=$1", [sessionId]);
+    const failedCatalog = await app.inject({ method: "GET", url: "/games" });
+    const failedCatalogGame = failedCatalog.json().games.find((item: any) => item.id === gameId);
+    assert.equal(failedCatalogGame.demandReservations15m, 0);
+    assert.equal(failedCatalogGame.demandMultiplierBps, 10_000);
+    const failedHosts = await app.inject({ method: "GET", url: `/games/${gameId}/hosts` });
+    const failedHost = failedHosts.json().hosts.find((item: any) => item.machineId === machineId);
+    assert.equal(failedHost.demandReservations15m, 0);
+    assert.equal(failedHost.demandMultiplierBps, 10_000);
+    const failedMachineList = await app.inject({ method: "GET", url: "/host/machines", headers: hostCookie });
+    const failedMachine = failedMachineList.json().machines.find((item: any) => item.id === machineId);
+    assert.equal(failedMachine.potentialHostEarningsCoinUnitsPerHour, Math.floor(2_500 * 0.9));
+    const failedDemandProbe = await app.inject({ method: "POST", url: "/sessions/reserve", headers: playerCookie,
+      payload: { installationId: installation.json().installation.id, minutes: 15 } });
+    assert.equal(failedDemandProbe.statusCode, 201, failedDemandProbe.body);
+    assert.equal(failedDemandProbe.json().quote.demandReservations15m, 0);
+    assert.equal(failedDemandProbe.json().quote.demandMultiplierBps, 10_000);
+    assert.equal((await app.inject({ method: "POST", url: `/sessions/${failedDemandProbe.json().session.id}/end`, headers: playerCookie, payload: {} })).statusCode, 200);
+    await pool.query("UPDATE sessions SET status='settled' WHERE id=$1", [sessionId]);
+
+    const demandProbe = await app.inject({ method: "POST", url: "/sessions/reserve", headers: playerCookie,
+      payload: { installationId: installation.json().installation.id, minutes: 15 } });
+    assert.equal(demandProbe.statusCode, 201, demandProbe.body);
+    assert.equal(demandProbe.json().quote.demandReservations15m, 1);
+    assert.equal(demandProbe.json().quote.demandMultiplierBps, 10_500);
+    assert.equal((await app.inject({ method: "POST", url: `/sessions/${demandProbe.json().session.id}/end`, headers: playerCookie, payload: {} })).statusCode, 200);
 
     const emptyPoolGrant = await app.inject({ method: "POST", url: "/admin/coins/grant", headers: { "x-admin-token": adminToken },
       payload: { userId: recipient.id, amountCoinUnits: treasuryBeforeStartupFault,

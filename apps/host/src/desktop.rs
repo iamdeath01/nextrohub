@@ -1234,6 +1234,13 @@ unsafe fn test_selected_game() {
 }
 
 unsafe fn test_game(game: LocalGame) {
+    let launch_wait = match &game.launch_strategy.method {
+        config::LaunchMethod::SteamApp { .. } | config::LaunchMethod::EpicApp { .. } =>
+            "Steam or Epic may take up to 3 minutes to open the game. Sign in, finish updates, or click Play on this PC if the launcher asks; launcher screens are not streamed. The capture and audio test takes about 15–40 seconds after the game opens.",
+        config::LaunchMethod::CustomExe =>
+            "The selected game may take up to 60 seconds to open. The capture and audio test takes about 15–40 seconds after it opens.",
+    };
+    let status_message = format!("Testing {}. {launch_wait}", game.title);
     let Some(state) = state_mut() else {
         return;
     };
@@ -1261,7 +1268,7 @@ unsafe fn test_game(game: LocalGame) {
             .unwrap_or_else(|error| format!("Local capture test needs attention: {error:#}"));
         let _ = tx.send(Completion::TestDone(message));
     });
-    set_status("Testing the selected game. It may open a game window for a few seconds…");
+    set_status(&status_message);
 }
 
 unsafe fn enable_hosting() {
