@@ -6,7 +6,7 @@ import { AlertCircle, ArrowLeft, Check, Coins, Gamepad2, Info, LoaderCircle, Max
 import { api, post, wsUrl, API_URL, type Session } from "@/lib/api";
 import { connectionLabel, formatDuration, gamepadMessage, InputArbiter, type InputMessage } from "@/lib/input";
 import { pointToVideo, videoGeometry, type VideoFit, type VideoGeometry } from "@/lib/videoGeometry";
-import { Fmp4Parser, type Fmp4Unit } from "@/lib/fmp4";
+import { Fmp4Parser, RelayMediaQueue, type Fmp4Unit } from "@/lib/fmp4";
 import { VirtualGamepad } from "@/components/VirtualGamepad";
 import { bindingOptions } from "@/lib/touchProfile";
 import { elapsedSessionSeconds } from "@/lib/sessionTimer";
@@ -35,6 +35,18 @@ type Metrics = {
   fps?: number;
 };
 type RouteEvent = { at: string; message: string };
+type RelayMediaSourceState = {
+  generation: number;
+  source: MediaSource;
+  objectUrl: string;
+  buffer: SourceBuffer | null;
+  sourceOpenHandler: (() => void) | null;
+  updateEndHandler: (() => void) | null;
+  disposed: boolean;
+  objectUrlRevoked: boolean;
+  initAppended: boolean;
+  playbackConfirmed: boolean;
+};
 type CandidatePairSummary = { state: string; selected: boolean; nominated: boolean; localType: string; remoteType: string; rttMs?: number };
 type InboundVideoSummary = { packetsReceived: number; bytesReceived: number; framesDecoded: number; packetsLost: number };
 type RouteStatsSample = { at: string; peer: string; ice: string; selectedPath: string | null; candidatePairs: CandidatePairSummary[]; inboundVideo: InboundVideoSummary | null };
@@ -423,7 +435,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   useEffect(() => {
     let alive = true;
     let transportType: "webrtc" | "relay" | null = null;
-    let relayObjectUrl: string | null = null;
+    let cleanupRelayMedia: (() => void) | null = null;
     let playbackCheck: number | null = null;
     let probeInterval: number | null = null;
     let rtcFallbackTimer: number | null = null;
@@ -513,46 +525,74 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
       const video = videoRef.current;
       if (!video) { setConnection("failed"); setError("Video player is unavailable."); return; }
       video.disableRemotePlayback = true;
-      const source = new MediaSourceClass!();
-      relayObjectUrl = URL.createObjectURL(source);
-      video.onloadeddata = null;
-      video.onplaying = null;
-      video.ontimeupdate = null;
-      video.srcObject = null;
-      video.src = relayObjectUrl;
       const parser = new Fmp4Parser();
-      const queue: Array<{ unit: Fmp4Unit; queuedAt: number }> = [];
-      let queueBytes = 0;
-      let droppedSegments = 0;
-      let initAppended = false;
-      let buffer: SourceBuffer | null = null;
-      let playbackConfirmed = false;
-      const updateRelayMetrics = () => {
+      const mediaQueue = new RelayMediaQueue();
+      let activeSource: RelayMediaSourceState | null = null;
+      const isActiveSource = (state: RelayMediaSourceState) =>
+        alive && !state.disposed && activeSource === state && mediaQueue.isCurrent(state.generation);
+      const updateRelayMetrics = (state: RelayMediaSourceState) => {
+        if (!isActiveSource(state)) return;
         const end = video.buffered.length ? video.buffered.end(video.buffered.length - 1) : null;
-        const oldest = queue.find(item => item.unit.kind === "media");
+        const queued = mediaQueue.snapshot(state.generation, performance.now());
         setMetrics(current => ({ ...current,
-          relayBufferMs: end === null ? current.relayBufferMs : Math.max(0, Math.round((end - video.currentTime) * 1000)),
-          relayQueueBytes: queueBytes,
-          relayQueueAgeMs: oldest ? Math.max(0, Math.round(performance.now() - oldest.queuedAt)) : 0,
+          relayBufferMs: end === null ? 0 : Math.max(0, Math.round((end - video.currentTime) * 1000)),
+          relayQueueBytes: queued.queueBytes,
+          relayQueueAgeMs: queued.queueAgeMs,
+          relayDroppedSegments: queued.droppedSegments,
         }));
       };
-      const confirmPlayback = () => {
-        if (!alive || video.readyState < 2) return;
-        if (!playbackConfirmed) {
-          playbackConfirmed = true;
+      const detachVideoSource = () => {
+        video.onloadeddata = null;
+        video.onplaying = null;
+        video.ontimeupdate = null;
+        video.pause();
+        video.srcObject = null;
+        video.removeAttribute("src");
+        video.load();
+      };
+      const disposeSource = (state: RelayMediaSourceState) => {
+        if (state.disposed) return;
+        state.disposed = true;
+        if (state.sourceOpenHandler) state.source.removeEventListener("sourceopen", state.sourceOpenHandler);
+        if (state.buffer && state.updateEndHandler) state.buffer.removeEventListener("updateend", state.updateEndHandler);
+        if (activeSource === state) {
+          mediaQueue.clear(state.generation);
+          activeSource = null;
+          detachVideoSource();
+        }
+        if (state.buffer?.updating) {
+          try { state.buffer.abort(); } catch { /* The source may already be detached. */ }
+        }
+        if (!state.objectUrlRevoked) {
+          state.objectUrlRevoked = true;
+          URL.revokeObjectURL(state.objectUrl);
+        }
+      };
+      const confirmPlayback = (state: RelayMediaSourceState) => {
+        if (!isActiveSource(state) || video.readyState < 2) return;
+        if (!state.playbackConfirmed) {
+          state.playbackConfirmed = true;
           setConnection("connected");
           setError("");
-          void video.play().catch(() => setAudioBlocked(true));
+          void video.play().then(() => {
+            if (isActiveSource(state)) setAudioBlocked(false);
+          }).catch(() => {
+            if (isActiveSource(state)) setAudioBlocked(true);
+          });
         }
-        updateRelayMetrics();
+        if (!video.paused && video.currentTime > 0) setControlReady(true);
+        updateRelayMetrics(state);
         if (!playbackReadySent && !video.paused && video.currentTime > 0) {
           playbackReadySent = sendPlaybackReady();
         }
       };
-      const flush = () => {
-        if (!alive || !buffer || buffer.updating || !queue.length) return;
+      const flush = (state: RelayMediaSourceState) => {
+        const buffer = state.buffer;
+        if (!isActiveSource(state) || !buffer || buffer.updating) return;
+        const queuedState = mediaQueue.snapshot(state.generation, performance.now());
+        if (!queuedState.queueBytes) return;
         try {
-          if (!video.paused && video.currentTime > 0) confirmPlayback();
+          if (!video.paused && video.currentTime > 0) confirmPlayback(state);
           if (video.buffered.length) {
             const end = video.buffered.end(video.buffered.length - 1);
             if (end - video.currentTime > 0.3) video.currentTime = Math.max(0, end - 0.1);
@@ -560,57 +600,78 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
               buffer.remove(0, end - 2.5); return;
             }
           }
-          const queued = queue.shift()!;
-          queueBytes -= queued.unit.bytes.byteLength;
-          if (queued.unit.kind === "media" && !initAppended) throw new Error("Media arrived before the initialization segment");
+          const queued = mediaQueue.take(state.generation);
+          if (!queued) return;
+          if (queued.unit.kind === "media" && !state.initAppended) throw new Error("Media arrived before the initialization segment");
           const appendBytes = new ArrayBuffer(queued.unit.bytes.byteLength);
           new Uint8Array(appendBytes).set(queued.unit.bytes);
           buffer.appendBuffer(appendBytes);
-          if (queued.unit.kind === "init") initAppended = true;
-          setMetrics(current => ({ ...current, relayQueueBytes: queueBytes }));
-        } catch { setError("The video stream could not be decoded on this browser."); setConnection("failed"); }
-      };
-      const enqueue = (unit: Fmp4Unit) => {
-        if (unit.kind === "init") {
-          const oldInit = queue.findIndex(item => item.unit.kind === "init");
-          if (oldInit >= 0) { queueBytes -= queue[oldInit].unit.bytes.byteLength; queue.splice(oldInit, 1); }
-          queue.unshift({ unit, queuedAt: performance.now() });
-          queueBytes += unit.bytes.byteLength;
-        } else {
-          queue.push({ unit, queuedAt: performance.now() });
-          queueBytes += unit.bytes.byteLength;
-        }
-        const oldest = queue.find(item => item.unit.kind === "media");
-        if (queueBytes > 256 * 1024 || (oldest && performance.now() - oldest.queuedAt > 500)) {
-          let latestKeyframe = -1;
-          for (let index = 0; index < queue.length; index += 1) {
-            if (queue[index].unit.kind === "media" && queue[index].unit.keyframe) latestKeyframe = index;
+          if (queued.unit.kind === "init") {
+            state.initAppended = true;
+            mediaQueue.markInitAppended(state.generation);
           }
-          if (latestKeyframe >= 0) {
-            const retainedInit = !initAppended ? queue.filter(item => item.unit.kind === "init") : [];
-            const tail = queue.slice(latestKeyframe).filter(item => item.unit.kind === "media");
-            droppedSegments += queue.filter(item => item.unit.kind === "media").length - tail.length;
-            queue.splice(0, queue.length, ...retainedInit, ...tail);
-            queueBytes = queue.reduce((sum, item) => sum + item.unit.bytes.byteLength, 0);
-            if (droppedSegments) setMetrics(current => ({ ...current, relayDroppedSegments: droppedSegments }));
-          }
+          updateRelayMetrics(state);
+        } catch {
+          if (isActiveSource(state)) { setError("The video stream could not be decoded on this browser."); setConnection("failed"); setControlReady(false); }
         }
-        if (queueBytes > 2 * 1024 * 1024) {
-          socket.close(1013, "Relay video backlog exceeded safe recovery limit");
-          return;
-        }
-        updateRelayMetrics();
-        flush();
       };
-      source.addEventListener("sourceopen", () => {
-        if (!alive || source.readyState !== "open") return;
-        try { buffer = source.addSourceBuffer(mime); buffer.mode = "segments"; buffer.addEventListener("updateend", flush); flush(); }
-        catch { setError("This browser cannot play the game video."); setConnection("failed"); }
-      });
-      video.onloadeddata = confirmPlayback;
-      video.onplaying = confirmPlayback;
-      video.ontimeupdate = confirmPlayback;
-      playbackCheck = window.setInterval(confirmPlayback, 250);
+      const beginSource = (unit: Fmp4Unit) => {
+        const previous = activeSource;
+        if (previous) releaseAllInputs();
+        const generation = mediaQueue.begin(unit, performance.now());
+        if (previous) disposeSource(previous);
+        else detachVideoSource();
+        setControlReady(false);
+        setConnection("reconnecting");
+        setError("");
+        setMetrics(current => ({ ...current, relayBufferMs: 0, relayQueueBytes: unit.bytes.byteLength,
+          relayQueueAgeMs: 0, relayDroppedSegments: 0, resolution: undefined, fps: undefined }));
+        recordRouteEvent("Relay video source was reinitialized; waiting for its new frame.");
+        const source = new MediaSourceClass!();
+        const state: RelayMediaSourceState = {
+          generation, source, objectUrl: URL.createObjectURL(source), buffer: null,
+          sourceOpenHandler: null, updateEndHandler: null, disposed: false,
+          objectUrlRevoked: false, initAppended: false, playbackConfirmed: false,
+        };
+        activeSource = state;
+        const onSourceOpen = () => {
+          if (!isActiveSource(state) || source.readyState !== "open" || state.buffer) return;
+          try {
+            const buffer = source.addSourceBuffer(mime);
+            state.buffer = buffer;
+            buffer.mode = "segments";
+            const onUpdateEnd = () => flush(state);
+            state.updateEndHandler = onUpdateEnd;
+            buffer.addEventListener("updateend", onUpdateEnd);
+            flush(state);
+          } catch {
+            if (isActiveSource(state)) { setError("This browser cannot play the game video."); setConnection("failed"); setControlReady(false); }
+          }
+        };
+        state.sourceOpenHandler = onSourceOpen;
+        source.addEventListener("sourceopen", onSourceOpen, { once: true });
+        video.onloadeddata = () => confirmPlayback(state);
+        video.onplaying = () => confirmPlayback(state);
+        video.ontimeupdate = () => confirmPlayback(state);
+        video.src = state.objectUrl;
+        cleanupRelayMedia = () => {
+          const current = activeSource;
+          if (current) disposeSource(current);
+        };
+        updateRelayMetrics(state);
+      };
+      const enqueueMedia = (unit: Fmp4Unit) => {
+        const state = activeSource;
+        if (!state || !isActiveSource(state) || unit.kind !== "media") return;
+        const result = mediaQueue.enqueue(state.generation, unit, performance.now());
+        if (!result.accepted) return;
+        if (result.shouldClose) { socket.close(1013, "Relay video backlog exceeded safe recovery limit"); return; }
+        updateRelayMetrics(state);
+        flush(state);
+      };
+      playbackCheck = window.setInterval(() => {
+        if (activeSource) confirmPlayback(activeSource);
+      }, 250);
       const socket = new WebSocket(wsUrl(`/ws/relay/player?sessionId=${encodeURIComponent(sessionId)}&profile=${playMode}`));
       socket.binaryType = "arraybuffer";
       relayRef.current = socket;
@@ -623,8 +684,13 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
       socket.onmessage = event => {
         if (!alive) return;
         if (event.data instanceof ArrayBuffer) {
-          try { for (const unit of parser.push(new Uint8Array(event.data))) enqueue(unit); }
-          catch { socket.close(1003, "Invalid fragmented MP4 stream"); setError("The relay sent an incomplete game video segment."); setConnection("failed"); }
+          try {
+            for (const unit of parser.push(new Uint8Array(event.data))) {
+              if (unit.kind === "init") beginSource(unit);
+              else enqueueMedia(unit);
+            }
+          }
+          catch { socket.close(1003, "Invalid fragmented MP4 stream"); setError("The relay sent an incomplete game video segment."); setConnection("failed"); setControlReady(false); }
           return;
         }
         let message: Signal;
@@ -850,6 +916,8 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
       peerRef.current?.close();
       wsRef.current?.close();
       relayRef.current?.close();
+      cleanupRelayMedia?.();
+      cleanupRelayMedia = null;
       if (videoRef.current) {
         videoRef.current.onloadeddata = null;
         videoRef.current.onplaying = null;
@@ -858,7 +926,6 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
       if (playbackCheck !== null) window.clearInterval(playbackCheck);
       if (probeInterval !== null) window.clearInterval(probeInterval);
       pendingProbes.current.clear();
-      if (relayObjectUrl) URL.revokeObjectURL(relayObjectUrl);
       mediaRef.current.getTracks().forEach(track => track.stop());
       mediaRef.current = new MediaStream();
     };
@@ -1353,7 +1420,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         <h2>{connection === "failed" ? "Connection interrupted" : "Your game is getting ready"}</h2>
         <p>{error || stageText(session.status)}</p>
         {connection !== "failed" && <div className="loading-steps">
-          <span><Check size={15}/> Payment confirmed</span>
+          <span><Check size={15}/> Session reserved</span>
           <span><Radio size={15}/> Connecting to gaming PC</span>
           <span><Gamepad2 size={15}/> Preparing controls</span>
         </div>}

@@ -145,8 +145,15 @@ impl RtcSession {
             .await?,
         );
         eprintln!(
-            "WebRTC {session_id}: peer created with {} ICE server entries",
-            ice_servers.len()
+            "WebRTC {session_id}: peer created with {} ICE server entries; TURN entries={}",
+            ice_servers.len(),
+            ice_servers
+                .iter()
+                .filter(|server| server
+                    .urls
+                    .iter()
+                    .any(|url| url.starts_with("turn:") || url.starts_with("turns:")))
+                .count()
         );
 
         let video_track = Arc::new(TrackLocalStaticRTP::new(
@@ -159,11 +166,17 @@ impl RtcSession {
             "game-audio".into(),
             "p2play-game".into(),
         ));
+        let mut diagnostic_transport = None;
         for track in [
             video_track.clone() as Arc<dyn TrackLocal + Send + Sync>,
             audio_track.clone() as Arc<dyn TrackLocal + Send + Sync>,
         ] {
             let sender = peer.add_track(track).await?;
+            // Read the transport state without replacing its internal state
+            // callback, which the peer uses to complete its own lifecycle.
+            if diagnostic_transport.is_none() {
+                diagnostic_transport = Some(sender.transport());
+            }
             tokio::spawn(async move {
                 let mut buffer = vec![0u8; 1500];
                 while sender.read(&mut buffer).await.is_ok() {}
@@ -269,20 +282,30 @@ impl RtcSession {
         }));
 
         let ice_id = session_id.to_owned();
+        let ice_dtls = diagnostic_transport.clone();
         peer.on_ice_connection_state_change(Box::new(move |state| {
             let id = ice_id.clone();
+            let dtls = ice_dtls.clone();
             Box::pin(async move {
-                eprintln!("WebRTC {id}: ICE state {state:?}");
+                eprintln!(
+                    "WebRTC {id}: ICE state {state:?}; DTLS state {:?}",
+                    dtls.as_ref().map(|transport| transport.state())
+                );
             })
         }));
 
         let id = session_id.to_owned();
         let state_outgoing = outgoing.clone();
+        let peer_dtls = diagnostic_transport;
         peer.on_peer_connection_state_change(Box::new(move |state| {
             let state_outgoing = state_outgoing.clone();
             let id = id.clone();
+            let dtls = peer_dtls.clone();
             Box::pin(async move {
-                eprintln!("WebRTC {id}: peer state {state:?}");
+                eprintln!(
+                    "WebRTC {id}: peer state {state:?}; DTLS state {:?}",
+                    dtls.as_ref().map(|transport| transport.state())
+                );
                 match state {
                     RTCPeerConnectionState::Connected => {
                         let _ = state_outgoing.send(Envelope::status(&id, "player_connected"));

@@ -111,6 +111,13 @@ export class Fmp4Parser {
       if (!box) break;
       const bytes = this.pending.slice(box.start, box.end);
       offset = box.end;
+      if (this.initialized && box.type === "ftyp") {
+        if (this.fragmentParts.length) throw new Error("New initialization segment arrived before the previous media fragment completed");
+        this.initialized = false;
+        this.initParts = [];
+        this.prefixParts = [];
+        this.fragmentParts = [];
+      }
       if (!this.initialized) {
         this.initParts.push(bytes);
         if (box.type === "moov") {
@@ -138,5 +145,80 @@ export class Fmp4Parser {
     }
     this.pending = this.pending.slice(offset);
     return units;
+  }
+}
+
+export type RelayQueuedUnit = { unit: Fmp4Unit; queuedAt: number };
+
+export class RelayMediaQueue {
+  private generation = 0;
+  private queue: RelayQueuedUnit[] = [];
+  private queueBytes = 0;
+  private initAppended = false;
+  private droppedSegments = 0;
+
+  begin(init: Fmp4Unit, queuedAt: number): number {
+    if (init.kind !== "init") throw new Error("A relay media generation must begin with an initialization segment");
+    this.generation += 1;
+    this.queue = [{ unit: init, queuedAt }];
+    this.queueBytes = init.bytes.byteLength;
+    this.initAppended = false;
+    this.droppedSegments = 0;
+    return this.generation;
+  }
+
+  isCurrent(generation: number): boolean {
+    return generation === this.generation;
+  }
+
+  enqueue(generation: number, unit: Fmp4Unit, queuedAt: number): { accepted: boolean; shouldClose: boolean } {
+    if (!this.isCurrent(generation) || unit.kind !== "media") return { accepted: false, shouldClose: false };
+    this.queue.push({ unit, queuedAt });
+    this.queueBytes += unit.bytes.byteLength;
+    const oldest = this.queue.find(item => item.unit.kind === "media");
+    if (this.queueBytes > 256 * 1024 || (oldest && queuedAt - oldest.queuedAt > 500)) {
+      let latestKeyframe = -1;
+      for (let index = 0; index < this.queue.length; index += 1) {
+        if (this.queue[index].unit.kind === "media" && this.queue[index].unit.keyframe) latestKeyframe = index;
+      }
+      if (latestKeyframe >= 0) {
+        const retainedInit = !this.initAppended ? this.queue.filter(item => item.unit.kind === "init") : [];
+        const tail = this.queue.slice(latestKeyframe).filter(item => item.unit.kind === "media");
+        this.droppedSegments += this.queue.filter(item => item.unit.kind === "media").length - tail.length;
+        this.queue = [...retainedInit, ...tail];
+        this.queueBytes = this.queue.reduce((sum, item) => sum + item.unit.bytes.byteLength, 0);
+      }
+    }
+    return { accepted: true, shouldClose: this.queueBytes > 2 * 1024 * 1024 };
+  }
+
+  take(generation: number): RelayQueuedUnit | null {
+    if (!this.isCurrent(generation)) return null;
+    const item = this.queue.shift() || null;
+    if (item) this.queueBytes -= item.unit.bytes.byteLength;
+    return item;
+  }
+
+  markInitAppended(generation: number): boolean {
+    if (!this.isCurrent(generation)) return false;
+    this.initAppended = true;
+    return true;
+  }
+
+  clear(generation: number): boolean {
+    if (!this.isCurrent(generation)) return false;
+    this.queue = [];
+    this.queueBytes = 0;
+    return true;
+  }
+
+  snapshot(generation: number, now: number): { queueBytes: number; queueAgeMs: number; droppedSegments: number } {
+    if (!this.isCurrent(generation)) return { queueBytes: 0, queueAgeMs: 0, droppedSegments: 0 };
+    const oldest = this.queue.find(item => item.unit.kind === "media");
+    return {
+      queueBytes: this.queueBytes,
+      queueAgeMs: oldest ? Math.max(0, Math.round(now - oldest.queuedAt)) : 0,
+      droppedSegments: this.droppedSegments,
+    };
   }
 }

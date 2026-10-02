@@ -354,7 +354,7 @@ pub(crate) fn current_client_size(hwnd: HWND) -> Result<(i32, i32)> {
     Ok((width, height))
 }
 
-fn fit_capture_canvas(
+pub(crate) fn fit_capture_canvas(
     client_width: i32,
     client_height: i32,
     max_width: u32,

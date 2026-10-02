@@ -41,6 +41,19 @@ function multiplier(basisPoints?: number) {
   return `${(basisPoints / 10000).toLocaleString(undefined, { maximumFractionDigits: 2 })}×`;
 }
 
+function newSessionErrorMessage(cause: unknown, isFree: boolean) {
+  const message = cause instanceof Error ? cause.message : "";
+  if (/cash checkout is disabled|different payment method is already selected/i.test(message)) {
+    return isFree
+      ? "This free session could not be confirmed. Choose the host again."
+      : "This coin reservation could not be confirmed. Review the quote and try again.";
+  }
+  if (/not enough coins|insufficient.*balance/i.test(message)) {
+    return "Not enough coins for this reservation. Open your wallet or choose a shorter play time.";
+  }
+  return message || "Could not start your session.";
+}
+
 function HostPicker({ game, onClose, onPlay, coinScale }: { game: Game; onClose: () => void; onPlay: (host: Host) => void; coinScale: number }) {
   const [hosts, setHosts] = useState<Host[]>([]);
   const [loading, setLoading] = useState(true);
@@ -54,7 +67,7 @@ function HostPicker({ game, onClose, onPlay, coinScale }: { game: Game; onClose:
 
   return <div className="modal-backdrop" onMouseDown={onClose}><section className="host-picker surface" role="dialog" aria-modal="true" aria-label={`${game.title} hosts`} onMouseDown={event => event.stopPropagation()}>
     <div className="picker-heading"><div><span className="eyebrow">{game.personalOnly && !game.sharedFree ? "YOUR GAMING PC" : "CHOOSE YOUR PC"}</span><h2>{game.title}</h2><p>{game.sharedFree ? "Play the game shared by this host." : game.personalOnly ? "Stream this private game from your own PC." : "Choose a host by connection and coin rate."}</p></div><button className="icon-button" onClick={onClose} aria-label="Close"><X size={22}/></button></div>
-    <div className="picker-summary"><span><span className="live-dot"/> {hosts.length} {hosts.length === 1 ? "PC" : "PCs"} available now · {game.activePlayers} playing</span><span><ShieldCheck size={15}/>{game.personalOnly && !game.sharedFree ? "Only your account can start this game" : "Host availability is checked live"}</span></div>
+    <div className="picker-summary"><span><span className="live-dot"/> {loading ? "Finding available PCs…" : error ? "PC availability couldn’t be checked" : `${hosts.length} ${hosts.length === 1 ? "PC" : "PCs"} available now · ${game.activePlayers} playing`}</span><span><ShieldCheck size={15}/>{game.personalOnly && !game.sharedFree ? "Only your account can start this game" : "Host availability is checked live"}</span></div>
     {loading ? <div className="picker-state"><div className="skeleton-row"/><div className="skeleton-row"/></div> : error ? <div className="picker-state"><CircleHelp size={30}/><h3>Couldn't load hosts</h3><p>{error}</p><button className="button button-secondary" onClick={() => void load()}>Try again</button></div> : hosts.length === 0 ? <div className="picker-state"><MonitorPlay size={34}/><h3>No PC online for this game yet</h3><p>Hosts choose when their gaming PCs are available. Check back shortly or explore another game.</p><button className="button button-secondary" onClick={onClose}>Explore games</button></div> : <div className="host-list">
       {hosts.map((host, index) => <div className={`host-option ${index === 0 ? "best-host" : ""}`} key={host.installationId}>
         <div className="host-rank"><div className="host-icon"><MonitorPlay size={21}/></div><div><span className="host-badge">{index === 0 ? <><Zap size={13}/> BEST CONNECTION</> : `OPTION ${index + 1}`}</span><h3>{host.gpu}</h3><span className="muted">Hosted by {host.hostDisplayName || "Community host"} · {host.name}{host.ramGb ? ` · ${host.ramGb} GB RAM` : ""}</span></div></div>
@@ -142,7 +155,7 @@ function Checkout({ game, host, onClose, onStarted, onOpenWallet, walletRevision
     } catch (cause) {
       if (sessionId) await post(`/sessions/${sessionId}/end`).catch(() => {});
       if (!isFree) void api<{ balanceCoinUnits: number; coinScale: number }>("/coins/wallet").then(wallet => { setCoinBalanceUnits(wallet.balanceCoinUnits); setWalletScale(wallet.coinScale); }).catch(() => {});
-      setError(cause instanceof Error ? cause.message : "Could not start your session.");
+      setError(newSessionErrorMessage(cause, isFree));
     } finally { setBusy(false); }
   }
 

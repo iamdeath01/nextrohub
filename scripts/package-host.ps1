@@ -157,10 +157,8 @@ requires streaming permission and a tested isolated host environment. The
 current process management is not a Windows security sandbox.
 On another Windows account, pair again; credentials use Windows DPAPI.
 
-RE9 has a backed-up, reversible display profile. Other games receive bounded
-window sizing when Windows and the game allow it. Games that force protected
-or exclusive fullscreen may require their own windowed setting. Fit preserves
-the whole picture; optional Fill crops its edges. Touch bindings are editable.
+RE9 has a backed-up, reversible display profile. Fit preserves the whole
+game picture; optional Fill crops its edges. Touch bindings are editable.
 
 The Host download does not bundle FFmpeg. The optional winget package is GPL-3.0.
 Install a compatible FFmpeg build or put ffmpeg.exe next to $hostExeName. If the
@@ -168,11 +166,9 @@ app reports a missing filter, encoder, or NVIDIA device, use a Windows FFmpeg
 build containing all three required components and check again. Host
 logs are saved beside the per-user P2Playr Host configuration as host.log.
 
-The app best-effort sizes supported game windows to fit the host display. Some
-titles override this setting or require an in-game resolution change. Protected
-or anti-cheat games, exclusive fullscreen, remote use, and publishers' licensing
-may prevent use. VALORANT is not supported. The process job is not a security
-sandbox; do not host untrusted games on an account with personal data.
+Protected or anti-cheat games, exclusive fullscreen, remote use, and publishers'
+licensing may prevent use. VALORANT is not supported. The process job is not a
+security sandbox; do not host untrusted games on an account with personal data.
 
 Release source: $buildId
 "@
@@ -228,12 +224,8 @@ Copy-Item -LiteralPath $zipPath -Destination (Join-Path $downloadDir 'P2PlayrHos
 Copy-Item -LiteralPath $setupPath -Destination (Join-Path $downloadDir 'P2PlayrHostSetup.exe') -Force
 Copy-Item -LiteralPath (Join-Path $packageDir 'README.txt') -Destination (Join-Path $downloadDir 'P2PlayrHost-README.txt') -Force
 
-Get-ChildItem -LiteralPath $downloadDir -File -Filter 'P2PlayrHost-*.exe' | Where-Object {
-    $_.Name -notin @($hostExeName, $setupName)
-} | Remove-Item -Force
-Get-ChildItem -LiteralPath $downloadDir -File -Filter 'P2PlayrHost-*.zip' | Where-Object {
-    $_.Name -ne $zipName
-} | Remove-Item -Force
+# Keep published versioned downloads available for cached pages and rollback.
+# Retiring an older release is a separate, deliberate release-management action.
 
 foreach ($obsoleteName in @(
     'NextroHubHost.exe', 'NextroHubStarterGame.exe', 'NextroHubHost.zip',
