@@ -33,10 +33,13 @@ export function defaultBindings(gameTitle: string): TouchBindings {
     leftUp: "KeyW", leftDown: "KeyS", leftLeft: "KeyA", leftRight: "KeyD",
     rightUp: "ArrowUp", rightDown: "ArrowDown", rightLeft: "ArrowLeft", rightRight: "ArrowRight",
     Up: "ArrowUp", Down: "ArrowDown", Left: "ArrowLeft", Right: "ArrowRight",
-    A: "Space", B: "Escape", X: "KeyR", Y: "KeyF",
+    A: "Space", B: "Escape", X: "KeyR", Y: "Enter",
     LB: "KeyQ", RB: "KeyE", LT: "MouseRight", RT: "MouseLeft",
     Select: "Tab", Start: "Enter",
   };
+  if (/resident evil requiem|\bre9\b/i.test(gameTitle)) {
+    bindings.Y = "KeyF";
+  }
   if (/valorant/i.test(gameTitle)) {
     bindings.B = "ControlLeft";
     bindings.X = "KeyR";

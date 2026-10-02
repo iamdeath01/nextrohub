@@ -103,6 +103,7 @@ struct GuiState {
     paired_config_stamp: Option<(SystemTime, u64)>,
     host_child: Option<Child>,
     stop_started: Option<Instant>,
+    stop_confirmed: Option<bool>,
     installing_ffmpeg: bool,
     pending_after_video_install: Option<PendingOperation>,
     pairing_poll_at: Instant,
@@ -148,6 +149,7 @@ pub fn run(runtime: Handle) -> Result<()> {
             paired_config_stamp: None,
             host_child: None,
             stop_started: None,
+            stop_confirmed: None,
             installing_ffmpeg: false,
             pending_after_video_install: None,
             pairing_poll_at: Instant::now(),
@@ -1413,6 +1415,7 @@ unsafe fn request_stop() {
         return;
     }
     state.stop_started = Some(Instant::now());
+    state.stop_confirmed = None;
     let tx = state.tx.clone();
     state.runtime.spawn(async move {
         let result = app::off().await.map_err(|error| format!("{error:#}"));
@@ -1526,15 +1529,47 @@ unsafe fn pump_completions() {
             }
             Completion::ServeStarted(Ok(())) => start_host_child(),
             Completion::Stopped(Ok(())) => {
-                set_status("Hosting disabled. Waiting for the host process to finish cleanly…");
+                let mut status = None;
+                let mut close_window = None;
                 if let Some(state) = state_mut() {
-                    state.stop_started = Some(Instant::now());
+                    state.stop_confirmed = Some(true);
+                    if state.host_child.is_some() {
+                        state.stop_started = Some(Instant::now());
+                        status = Some("Hosting disabled. Waiting for the host process to finish…");
+                    } else {
+                        state.stop_started = None;
+                        state.stop_confirmed = None;
+                        status = Some("Hosting disabled. Host agent stopped.");
+                        if state.close_after_stop {
+                            close_window = Some(state.hwnd);
+                        }
+                    }
+                }
+                if let Some(status) = status {
+                    set_status(status);
+                }
+                if let Some(hwnd) = close_window {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
             }
             Completion::Stopped(Err(error)) => {
-                set_status(&format!("Could not confirm STOP HOSTING: {error}. The host will retry shutdown; check the dashboard."));
+                let message = format!("Could not confirm STOP HOSTING: {error}. The host will retry shutdown; check the dashboard.");
+                let mut close_window = None;
                 if let Some(state) = state_mut() {
-                    state.stop_started = Some(Instant::now() - Duration::from_secs(10));
+                    state.stop_confirmed = Some(false);
+                    if state.host_child.is_some() {
+                        state.stop_started = Some(Instant::now() - Duration::from_secs(10));
+                    } else {
+                        state.stop_started = None;
+                        state.stop_confirmed = None;
+                        if state.close_after_stop {
+                            close_window = Some(state.hwnd);
+                        }
+                    }
+                }
+                set_status(&message);
+                if let Some(hwnd) = close_window {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
             }
         }
@@ -1610,32 +1645,70 @@ unsafe fn poll_host_process() {
     let Some(child) = state.host_child.as_mut() else {
         return;
     };
+    let mut exit_status: Option<String> = None;
+    let mut close_window = None;
     match child.try_wait() {
         Ok(Some(exit)) => {
             let was_stopping = state.stop_started.is_some();
+            let stop_confirmed = state.stop_confirmed;
             state.host_child = None;
-            state.stop_started = None;
-            set_status(if exit.success() {
-                "Host agent stopped."
+            let confirmation_pending = was_stopping && stop_confirmed.is_none();
+            if confirmation_pending {
+                // The child can exit before app::off() reports its API result.
+                // Keep the pending stop state so the completion can publish
+                // the final, confirmed status instead of racing this poll.
+                state.stop_started = Some(Instant::now());
             } else {
-                "Host agent exited unexpectedly. Check pairing, API reachability, and FFmpeg."
-            });
-            if was_stopping && state.close_after_stop {
-                PostMessageW(state.hwnd, WM_CLOSE, 0, 0);
+                state.stop_started = None;
+                state.stop_confirmed = None;
+            }
+            exit_status = Some(
+                host_exit_status_message(exit.success(), was_stopping, stop_confirmed).to_owned(),
+            );
+            if was_stopping && state.close_after_stop && !confirmation_pending {
+                close_window = Some(state.hwnd);
             }
         }
-        Err(error) => set_status(&format!("Could not check the host process: {error}")),
+        Err(error) => exit_status = Some(format!("Could not check the host process: {error}")),
         Ok(None) => {
             if let Some(started) = state.stop_started {
                 if started.elapsed() > Duration::from_secs(15) {
                     let _ = child.kill();
-                    set_status(
-                        "Host did not exit after Stop Hosting; closed the local agent process.",
+                    exit_status = Some(
+                        "Host did not exit after Stop Hosting; closed the local agent process."
+                            .to_owned(),
                     );
                     state.stop_started = Some(Instant::now());
                 }
             }
         }
+    }
+    if let Some(status) = exit_status {
+        set_status(&status);
+    }
+    if let Some(hwnd) = close_window {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+}
+
+fn host_exit_status_message(
+    exit_success: bool,
+    stop_requested: bool,
+    stop_confirmed: Option<bool>,
+) -> &'static str {
+    if stop_requested {
+        return match stop_confirmed {
+            Some(true) => "Hosting disabled. Host agent stopped.",
+            Some(false) => {
+                "Host agent stopped, but hosting was not confirmed. Check the dashboard."
+            }
+            None => "Host agent stopped. Confirming hosting is disabled…",
+        };
+    }
+    if exit_success {
+        "Host agent stopped."
+    } else {
+        "Host agent exited unexpectedly. Check pairing, API reachability, and FFmpeg."
     }
 }
 
@@ -1702,7 +1775,8 @@ unsafe fn selected_installed() -> Option<LocalGame> {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_legacy_starter_fixture, readable_title_from_executable, reset_custom_import_selection,
+        host_exit_status_message, is_legacy_starter_fixture, readable_title_from_executable,
+        reset_custom_import_selection,
     };
     use crate::config::{LaunchMethod, LaunchStrategy, LAUNCH_STRATEGY_VERSION};
     use std::path::Path;
@@ -1752,6 +1826,26 @@ mod tests {
         assert_eq!(
             readable_title_from_executable(Path::new("C:/Games/warframe.exe")),
             "Warframe"
+        );
+    }
+
+    #[test]
+    fn requested_host_stop_does_not_report_an_unexpected_exit() {
+        assert_eq!(
+            host_exit_status_message(false, true, Some(true)),
+            "Hosting disabled. Host agent stopped."
+        );
+        assert_eq!(
+            host_exit_status_message(false, true, None),
+            "Host agent stopped. Confirming hosting is disabled…"
+        );
+        assert_eq!(
+            host_exit_status_message(false, true, Some(false)),
+            "Host agent stopped, but hosting was not confirmed. Check the dashboard."
+        );
+        assert_eq!(
+            host_exit_status_message(false, false, None),
+            "Host agent exited unexpectedly. Check pairing, API reachability, and FFmpeg."
         );
     }
 }

@@ -100,3 +100,4 @@ body.player-open{overflow:hidden}.player-shell{position:fixed;z-index:70;inset:0
 .pad-settings-help{margin:7px 0;color:#b5c9b6;font-size:10px;line-height:1.45}
 .pad-settings-panel>label select{grid-column:1/-1;width:100%;margin-top:3px;padding:7px;border:1px solid #49604c;border-radius:6px;background:#0e1711;color:#eaffdf;font-size:11px}
 .input-queue-warning{position:absolute;z-index:18;top:calc(env(safe-area-inset-top) + 64px);left:50%;transform:translateX(-50%);width:min(520px,calc(100vw - 28px));padding:9px 12px;border:1px solid #d49e53;border-radius:9px;background:#382914e8;color:#fff0cf;text-align:center;font-size:12px;line-height:1.4;pointer-events:none;box-shadow:0 5px 22px #0008}
+.player-details dd{min-width:0;overflow-wrap:anywhere}

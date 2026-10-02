@@ -37,6 +37,18 @@ test("every touch button reaches an allowed key or mouse action", () => {
   assert.equal(mappedInput([], trigger, remapped, "mouse").mouseButtons, 2);
 });
 
+test("new generic game Y confirms menus while saved button mappings remain unchanged", () => {
+  const generic = defaultBindings("A Plague Tale: Requiem");
+  assert.equal(generic.Y, "Enter");
+  const yOnly = Array(17).fill(0);
+  yOnly[buttonIndex.Y] = 1;
+  assert.deepEqual([...mappedInput([], yOnly, generic, "mouse").keys], ["Enter"]);
+
+  const saved = normalizedBindings("A Plague Tale: Requiem", { Y: "KeyG", A: "KeyH" });
+  assert.equal(saved.Y, "KeyG");
+  assert.equal(saved.A, "KeyH");
+});
+
 test("Valorant starts with common touch bindings while RE9 defaults stay intact", () => {
   const valorant = defaultBindings("Valorant");
   assert.equal(valorant.leftUp, "KeyW");
@@ -45,7 +57,10 @@ test("Valorant starts with common touch bindings while RE9 defaults stay intact"
   assert.equal(valorant.RB, "KeyE");
   assert.equal(valorant.LT, "MouseRight");
   assert.equal(valorant.RT, "MouseLeft");
+  assert.equal(valorant.Y, "KeyF");
   assert.equal(defaultBindings("Resident Evil Requiem").B, "Escape");
+  assert.equal(defaultBindings("Resident Evil Requiem").Y, "KeyF");
+  assert.equal(defaultBindings("RE9").Y, "KeyF");
 });
 
 test("both sticks map movement without a virtual controller driver", () => {

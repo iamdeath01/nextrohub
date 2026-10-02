@@ -1,6 +1,6 @@
 # P2Playr coin pilot: operator guide
 
-This guide describes the coin pilot API contract and operating limits. It does not claim that the coin migration has run in production.
+This guide describes the coin pilot API contract and operating limits. The operational figures below are from a read-only production verification captured on October 2, 2026; balances and readiness can change, so operators must check the live reconciliation endpoint before issuing invitations.
 
 ## Issue a starter invitation
 
@@ -33,9 +33,9 @@ The redemption endpoint requires the account email to match the invited email. A
 
 ## Supply and reconciliation
 
-One coin is 100 integer coin units. The authorized pilot seed is **3,000 coins total**. The October 2, 2026 backup-restored preflight found only the previously issued **20 coins**, leaving **2,980 coins** in the treasury after replaying the seed and historical-grant debit. That preflight also found no active coin holds. This was a dry run; the coin migration has not been run in production, so these numbers are not a live production balance.
+One coin is 100 integer coin units. In the October 2, 2026 read-only production verification snapshot, all **12 migrations** were applied, row-level security was enabled on **18 of 18 tables**, and coin reconciliation passed. The verified supply was **3,000 coins total**: one prior grant accounted for **20 coins** in user balances, **2,980 coins** remained in the treasury, and there were **no outstanding reservation holds** or supply discrepancy. This is a dated snapshot, not a permanent balance; grants, charges, refunds, and returned fees change it.
 
-At that snapshot, 2,980 coins can fund 99 full 30-coin invitations with 10 coins left over. This is the initial available grant capacity before any platform fees return to the treasury. The fee share from paid sessions is credited back to the treasury and can fund later grants; it does not create new total supply. Before and after an issuance window, an authorized operator can check `GET /admin/coins/reconciliation`. Confirm `reconciles: true` and compare `totalSupplyCoinUnits`, `seedCoinUnits`, `treasuryBalanceCoinUnits`, and `outstandingReservationCoinUnits` for the intended environment. Recheck against the actual production database after any production migration; do not use the dry-run snapshot as production evidence.
+At that snapshot, 2,980 treasury coins could fund 99 full 30-coin invitations with 10 coins left over. This is the grant capacity before platform fees return to the treasury. The fee share from paid sessions is credited back to the treasury and can fund later grants; it does not create new total supply. Before and after an issuance window, an authorized operator should check the current production `GET /admin/coins/reconciliation`. Confirm `reconciles: true` and compare `totalSupplyCoinUnits`, `seedCoinUnits`, `treasuryBalanceCoinUnits`, and `outstandingReservationCoinUnits`. Use the current response for issuance decisions; the October 2 snapshot is historical evidence only.
 
 Starter coins are not cash. There is no cash purchase, top-up, UPI payment, cash payout, or conversion to INR or another currency.
 
