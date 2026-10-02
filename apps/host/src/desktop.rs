@@ -22,9 +22,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowTextW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetTimer,
     SetWindowTextW, ShowWindow, TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW,
     CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_PASSWORD, HMENU, LBS_NOINTEGRALHEIGHT,
-    LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, MSG, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
-    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_TIMER, WNDCLASSW, WS_CHILD, WS_EX_CLIENTEDGE,
-    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, MSG, SW_HIDE, SW_SHOW,
+    SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_TIMER, WNDCLASSW, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const ID_PAIR: i32 = 104;
@@ -50,6 +50,7 @@ const ID_ADVANCED: i32 = 123;
 const ID_PAIR_CODE: i32 = 124;
 const ID_USE_CUSTOM: i32 = 125;
 const ID_SUBTITLE: i32 = 126;
+const ID_ADD_CUSTOM: i32 = 127;
 const TIMER_ID: usize = 7;
 
 #[derive(Debug)]
@@ -308,9 +309,20 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
         "Installed games on this PC",
         24,
         151,
-        480,
+        380,
         24,
         15,
+    )?;
+    button(
+        hwnd,
+        instance,
+        ID_ADD_CUSTOM,
+        "Add custom game…",
+        420,
+        148,
+        180,
+        30,
+        false,
     )?;
     button(
         hwnd,
@@ -754,6 +766,7 @@ unsafe fn handle_command(id: i32, notification: u16) {
         ID_MANUAL_CONNECT => toggle_manual_connect(),
         ID_ADVANCED => toggle_advanced(),
         ID_USE_CUSTOM => toggle_custom_launch(),
+        ID_ADD_CUSTOM => begin_custom_game_import(),
         _ => {}
     }
 }
@@ -868,6 +881,7 @@ unsafe fn set_advanced_visible(visible: bool) {
             );
         }
     }
+    update_custom_launch_button();
 }
 
 unsafe fn poll_pairing_state() {
@@ -967,6 +981,77 @@ unsafe fn select_detected_game() {
     set_status(&format!("{store} · {strategy_hint}. Choose the exact game .exe; discovery does not mean the game is tested.{suggested_hint}"));
 }
 
+fn reset_custom_import_selection(
+    selected_discovered: &mut Option<usize>,
+    launch_strategy_override: &mut Option<config::LaunchStrategy>,
+) {
+    *selected_discovered = None;
+    *launch_strategy_override = Some(config::LaunchStrategy::default());
+}
+
+unsafe fn begin_custom_game_import() {
+    if let Some(state) = state_mut() {
+        reset_custom_import_selection(
+            &mut state.selected_discovered,
+            &mut state.launch_strategy_override,
+        );
+        if let Some(list) = state.controls.get(&ID_DISCOVERED) {
+            SendMessageW(*list, LB_SETCURSEL, usize::MAX, 0);
+        }
+    }
+    clear_field(ID_GAME_ID);
+    clear_field(ID_TITLE);
+    clear_field(ID_EXECUTABLE);
+    clear_field(ID_LAUNCH_ARGS);
+    clear_field(ID_WINDOW_PROCESS);
+    update_custom_launch_button();
+    set_status("Choose a game .exe. It will be added privately with the Custom EXE launcher.");
+
+    let Some(path) = choose_executable(&PathBuf::new()) else {
+        set_status("Custom game import is selected. Choose an .exe to add it privately.");
+        return;
+    };
+    let title = readable_title_from_executable(&path);
+    set_field(ID_EXECUTABLE, &path.to_string_lossy());
+    set_field(ID_TITLE, &title);
+    set_status(&format!(
+        "{title} will be added as a private Custom EXE. Review details under Advanced settings if needed."
+    ));
+}
+
+fn readable_title_from_executable(path: &std::path::Path) -> String {
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return String::new();
+    };
+    let chars: Vec<char> = stem.chars().collect();
+    let mut title = String::with_capacity(stem.len() + 8);
+    for (index, character) in chars.iter().copied().enumerate() {
+        if !character.is_alphanumeric() {
+            if !title.is_empty() && !title.ends_with(' ') {
+                title.push(' ');
+            }
+            continue;
+        }
+        let previous = index.checked_sub(1).and_then(|index| chars.get(index));
+        let next = chars.get(index + 1);
+        let camel_boundary = character.is_uppercase()
+            && previous.is_some_and(|previous| {
+                previous.is_lowercase()
+                    || previous.is_numeric()
+                    || (previous.is_uppercase() && next.is_some_and(|next| next.is_lowercase()))
+            });
+        if camel_boundary && !title.is_empty() && !title.ends_with(' ') {
+            title.push(' ');
+        }
+        if title.is_empty() || title.ends_with(' ') {
+            title.extend(character.to_uppercase());
+        } else {
+            title.push(character);
+        }
+    }
+    title.trim().to_owned()
+}
+
 unsafe fn toggle_custom_launch() {
     let Some(state) = state_mut() else {
         return;
@@ -997,6 +1082,14 @@ unsafe fn update_custom_launch_button() {
     };
     if let Some(button) = state.controls.get(&ID_USE_CUSTOM) {
         SetWindowTextW(*button, wide(text).as_ptr());
+        ShowWindow(
+            *button,
+            if state.advanced_visible && state.selected_discovered.is_some() {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            },
+        );
     }
 }
 
@@ -1387,6 +1480,7 @@ unsafe fn pump_completions() {
                         set_status(&format!("Found {count} installed game(s). Select one, choose its exact game EXE, then add and test it. Imported games stay private unless rights-cleared."));
                     }
                 }
+                update_custom_launch_button();
             }
             Completion::Added(Ok(id)) => {
                 set_status(&format!("Game saved on this PC (installation {id}). Run Test selected game before enabling hosting."));
@@ -1607,7 +1701,10 @@ unsafe fn selected_installed() -> Option<LocalGame> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_legacy_starter_fixture;
+    use super::{
+        is_legacy_starter_fixture, readable_title_from_executable, reset_custom_import_selection,
+    };
+    use crate::config::{LaunchMethod, LaunchStrategy, LAUNCH_STRATEGY_VERSION};
     use std::path::Path;
 
     #[test]
@@ -1624,6 +1721,38 @@ mod tests {
             "Another Game",
             Path::new("C:/Games/NextroHubStarterGame.exe")
         ));
+    }
+
+    #[test]
+    fn custom_import_clears_store_selection_and_forces_custom_exe() {
+        let mut selected_discovered = Some(2);
+        let mut launch_strategy_override = Some(LaunchStrategy {
+            version: LAUNCH_STRATEGY_VERSION,
+            method: LaunchMethod::SteamApp {
+                app_id: "230410".into(),
+                launcher_exe: None,
+            },
+        });
+
+        reset_custom_import_selection(&mut selected_discovered, &mut launch_strategy_override);
+
+        assert_eq!(selected_discovered, None);
+        assert!(matches!(
+            launch_strategy_override.unwrap().method,
+            LaunchMethod::CustomExe
+        ));
+    }
+
+    #[test]
+    fn custom_executable_stem_becomes_a_readable_title() {
+        assert_eq!(
+            readable_title_from_executable(Path::new("C:/Games/APlagueTaleRequiem_x64.exe")),
+            "A Plague Tale Requiem X64"
+        );
+        assert_eq!(
+            readable_title_from_executable(Path::new("C:/Games/warframe.exe")),
+            "Warframe"
+        );
     }
 }
 
