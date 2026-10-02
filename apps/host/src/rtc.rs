@@ -4,6 +4,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::mpsc;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
@@ -77,6 +78,8 @@ impl RtcSession {
         session_stop: mpsc::UnboundedSender<String>,
         include_loopback: bool,
     ) -> Result<(Self, String)> {
+        let answer_started = Instant::now();
+        log_answer_timing(session_id, "answer_start", answer_started);
         if offer_sdp.len() > 256_000 {
             bail!("Offer SDP too large");
         }
@@ -324,14 +327,17 @@ impl RtcSession {
 
         peer.set_remote_description(RTCSessionDescription::offer(offer_sdp)?)
             .await?;
+        log_answer_timing(session_id, "remote_sdp_set", answer_started);
         let answer = peer.create_answer(None).await?;
         peer.set_local_description(answer).await?;
+        log_answer_timing(session_id, "local_sdp_set", answer_started);
         let sdp = peer
             .local_description()
             .await
             .context("Local answer missing")?
             .sdp;
         eprintln!("WebRTC {session_id}: answer created ({} bytes)", sdp.len());
+        log_answer_timing(session_id, "media_start_begin", answer_started);
         let media = Media::start(
             session_id,
             hwnd as usize,
@@ -341,6 +347,7 @@ impl RtcSession {
             profile,
         )
         .await?;
+        log_answer_timing(session_id, "media_start_complete", answer_started);
         eprintln!("WebRTC {session_id}: window video and process audio started");
         Ok((
             Self {
@@ -389,4 +396,11 @@ impl RtcSession {
         self.media.stop();
         let _ = self.peer.close().await;
     }
+}
+
+fn log_answer_timing(session_id: &str, phase: &str, started: Instant) {
+    eprintln!(
+        "WebRTC {session_id}: timing phase={phase} elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
 }

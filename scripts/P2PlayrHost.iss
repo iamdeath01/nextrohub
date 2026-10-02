@@ -53,3 +53,51 @@ Root: HKCU; Subkey: "Software\Classes\p2playr\shell\open\command"; ValueType: st
 
 [Run]
 Filename: "{app}\P2PlayrHost.exe"; Description: "Open P2Playr Host"; Flags: postinstall nowait skipifsilent
+
+[Code]
+const
+  WM_CLOSE = $0010;
+  HostCloseTimeoutMs = 25000;
+  HostClosePollIntervalMs = 250;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  HostWindow: HWND;
+  ElapsedMs: Cardinal;
+begin
+  Result := '';
+  NeedsRestart := False;
+
+  { This runs before CloseApplications/Restart Manager. Ask only our known GUI
+    window to close; its normal WM_CLOSE path signals and waits for its exact
+    supervised serve child through the private stdin pipe. }
+  HostWindow := FindWindowByClassName('P2PlayrHostWindow');
+  if HostWindow = 0 then
+    Exit;
+
+  Log('Requesting a graceful close of the P2Playr Host window before upgrade.');
+  if not PostMessage(HostWindow, WM_CLOSE, 0, 0) then
+  begin
+    { The user may have closed it between the lookup and the post. }
+    if FindWindowByClassName('P2PlayrHostWindow') = 0 then
+      Exit;
+    Result := 'P2Playr Host could not be asked to close. Stop hosting and close the P2Playr Host window, then run setup again.';
+    Log(Result);
+    Exit;
+  end;
+
+  ElapsedMs := 0;
+  while ElapsedMs < HostCloseTimeoutMs do
+  begin
+    Sleep(HostClosePollIntervalMs);
+    ElapsedMs := ElapsedMs + HostClosePollIntervalMs;
+    if FindWindowByClassName('P2PlayrHostWindow') = 0 then
+    begin
+      Log(Format('P2Playr Host closed cleanly before upgrade after %d ms.', [ElapsedMs]));
+      Exit;
+    end;
+  end;
+
+  Result := 'P2Playr Host is still shutting down. Stop hosting and close the P2Playr Host window, then run setup again.';
+  Log(Result);
+end;

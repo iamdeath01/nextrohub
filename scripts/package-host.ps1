@@ -18,7 +18,9 @@ if ($appVersion -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') { throw "Host v
 $sourceFiles = @(
     (Join-Path $repoRoot 'apps/host/Cargo.toml'),
     (Join-Path $repoRoot 'apps/host/Cargo.lock'),
-    (Join-Path $repoRoot 'apps/host/build.rs')
+    (Join-Path $repoRoot 'apps/host/build.rs'),
+    (Join-Path $repoRoot 'scripts/P2PlayrHost.iss'),
+    (Join-Path $repoRoot 'scripts/package-host.ps1')
 ) + @(Get-ChildItem (Join-Path $repoRoot 'apps/host/src') -File -Recurse | Sort-Object FullName | ForEach-Object FullName)
 $sourceManifest = $sourceFiles | ForEach-Object {
     if (-not (Test-Path -LiteralPath $_ -PathType Leaf)) { throw "Missing host source file: $_" }
@@ -67,7 +69,7 @@ try {
     $verifiedDigest = ([BitConverter]::ToString($verifyHasher.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($verifiedManifest -join "`n"))))).Replace('-', '').ToLowerInvariant().Substring(0, 16)
 }
 finally { $verifyHasher.Dispose() }
-if ($verifiedDigest -ne $sourceDigest) { throw 'Host source changed while packaging. Rerun this script after the edits are complete.' }
+if ($verifiedDigest -ne $sourceDigest) { throw 'Release inputs changed while packaging. Rerun this script after the edits are complete.' }
 
 $builtExe = Join-Path $buildTargetDir 'release/p2play-host.exe'
 if (-not (Test-Path -LiteralPath $builtExe -PathType Leaf)) { throw "Host executable was not built: $builtExe" }
