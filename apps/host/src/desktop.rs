@@ -7,8 +7,9 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::runtime::Handle;
@@ -23,8 +24,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowTextW, ShowWindow, TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW,
     CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_PASSWORD, HMENU, LBS_NOINTEGRALHEIGHT,
     LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, MSG, SW_HIDE, SW_SHOW,
-    SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_TIMER, WNDCLASSW, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION,
+    WM_TIMER, WNDCLASSW, WS_CHILD, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 const ID_PAIR: i32 = 104;
@@ -102,6 +104,7 @@ struct GuiState {
     paired_machine_id: Option<String>,
     paired_config_stamp: Option<(SystemTime, u64)>,
     host_child: Option<Child>,
+    host_stdin: Option<ChildStdin>,
     stop_started: Option<Instant>,
     stop_confirmed: Option<bool>,
     installing_ffmpeg: bool,
@@ -148,6 +151,7 @@ pub fn run(runtime: Handle) -> Result<()> {
             paired_machine_id: None,
             paired_config_stamp: None,
             host_child: None,
+            host_stdin: None,
             stop_started: None,
             stop_confirmed: None,
             installing_ffmpeg: false,
@@ -236,8 +240,7 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_CLOSE => {
-            let has_running_host = state_mut()
-                .is_some_and(|state| state.host_child.is_some() && !state.close_after_stop);
+            let has_running_host = state_mut().is_some_and(|state| state.host_child.is_some());
             if has_running_host {
                 if let Some(state) = state_mut() {
                     state.close_after_stop = true;
@@ -246,6 +249,18 @@ unsafe extern "system" fn window_proc(
                 return 0;
             }
             PostMessageW(hwnd, WM_DESTROY, 0, 0);
+            0
+        }
+        WM_QUERYENDSESSION => 1,
+        WM_ENDSESSION if wparam != 0 => {
+            if let Some(state) = state_mut() {
+                state.close_after_stop = true;
+            }
+            if state_mut().is_some_and(|state| state.host_child.is_some()) {
+                request_stop();
+            } else {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
             0
         }
         WM_DESTROY => {
@@ -1423,6 +1438,11 @@ unsafe fn request_stop() {
     }
     state.stop_started = Some(Instant::now());
     state.stop_confirmed = None;
+    if let Some(mut child_stdin) = state.host_stdin.take() {
+        // This pipe belongs only to the GUI-started `serve --supervised` child.
+        // A single byte is bounded and dropping the writer also signals EOF.
+        let _ = child_stdin.write_all(b"\n");
+    }
     let tx = state.tx.clone();
     state.runtime.spawn(async move {
         let result = app::off().await.map_err(|error| format!("{error:#}"));
@@ -1626,15 +1646,18 @@ unsafe fn start_host_child() {
     };
     let child = Command::new(exe)
         .arg("serve")
-        .stdin(Stdio::null())
+        .arg("--supervised")
+        .stdin(Stdio::piped())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(stderr))
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
     match child {
-        Ok(child) => {
+        Ok(mut child) => {
+            let child_stdin = child.stdin.take();
             if let Some(state) = state_mut() {
                 state.host_child = Some(child);
+                state.host_stdin = child_stdin;
             }
             set_status(&format!(
                 "Host agent started. This PC is becoming available to players. Log: {}",
@@ -1659,6 +1682,7 @@ unsafe fn poll_host_process() {
             let was_stopping = state.stop_started.is_some();
             let stop_confirmed = state.stop_confirmed;
             state.host_child = None;
+            state.host_stdin = None;
             let confirmation_pending = was_stopping && stop_confirmed.is_none();
             if confirmation_pending {
                 // The child can exit before app::off() reports its API result.

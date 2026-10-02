@@ -1332,7 +1332,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   return createPortal(<div className={`player-shell ${playMode === "phone" ? "is-phone-mode" : "is-pc-mode"}`} ref={stageRef}>
     <div ref={safeAreaRef} className="safe-area-probe" aria-hidden="true" />
     <div className="player-video-wrap">
-      <video ref={videoRef} autoPlay playsInline tabIndex={playMode === "pc" ? 0 : undefined} className="player-video" style={{ objectFit: videoFit }} onMouseMove={mouseMove}
+      <video ref={videoRef} autoPlay playsInline tabIndex={0} aria-label={playMode === "pc" ? "Game stream. Focus to use keyboard controls." : "Game stream."} className="player-video" style={{ objectFit: videoFit }} onMouseMove={mouseMove}
         onPointerDown={event => { if (ended || connection !== "connected") return; event.preventDefault(); if (playMode === "pc") event.currentTarget.focus({ preventScroll: true });
           if (event.pointerType === "touch") {
             if (playMode !== "phone") return;

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { connectionLabel, formatDuration, gamepadMessage, InputArbiter } from "./input.ts";
-import { buttonIndex, defaultBindings, mappedInput, normalizedBindings } from "./touchProfile.ts";
+import { buttonIndex, defaultBindings, defaultQuickButtons, mappedInput, normalizedBindings } from "./touchProfile.ts";
 
 test("browser gamepad input stays inside the host protocol limits", () => {
   const message = gamepadMessage([0.03, 2, -2, 0.5, 0.7], [1.2, -1, 0.5]);
@@ -40,6 +40,8 @@ test("every touch button reaches an allowed key or mouse action", () => {
 test("new generic game Y confirms menus while saved button mappings remain unchanged", () => {
   const generic = defaultBindings("A Plague Tale: Requiem");
   assert.equal(generic.Y, "Enter");
+  assert.equal(generic.B, "Escape");
+  assert.deepEqual(defaultQuickButtons("A Plague Tale: Requiem"), ["Y", "B"]);
   const yOnly = Array(17).fill(0);
   yOnly[buttonIndex.Y] = 1;
   assert.deepEqual([...mappedInput([], yOnly, generic, "mouse").keys], ["Enter"]);
@@ -47,6 +49,19 @@ test("new generic game Y confirms menus while saved button mappings remain uncha
   const saved = normalizedBindings("A Plague Tale: Requiem", { Y: "KeyG", A: "KeyH" });
   assert.equal(saved.Y, "KeyG");
   assert.equal(saved.A, "KeyH");
+});
+
+test("RE9 visible phone buttons retain F interact and provide Enter confirm plus Escape back", () => {
+  const bindings = defaultBindings("Resident Evil Requiem");
+  assert.deepEqual(defaultQuickButtons("RE9"), ["Y", "B", "A"]);
+  for (const [button, expectedKey] of [["Y", "KeyF"], ["B", "Escape"], ["A", "Enter"]]) {
+    const buttons = Array(17).fill(0);
+    buttons[buttonIndex[button]] = 1;
+    assert.deepEqual([...mappedInput([], buttons, bindings, "mouse").keys], [expectedKey], `${button} should send ${expectedKey}`);
+  }
+
+  const saved = normalizedBindings("RE9", { Y: "KeyG", B: "KeyH", A: "KeyJ" });
+  assert.deepEqual([saved.Y, saved.B, saved.A], ["KeyG", "KeyH", "KeyJ"]);
 });
 
 test("Valorant starts with common touch bindings while RE9 defaults stay intact", () => {
@@ -58,6 +73,7 @@ test("Valorant starts with common touch bindings while RE9 defaults stay intact"
   assert.equal(valorant.LT, "MouseRight");
   assert.equal(valorant.RT, "MouseLeft");
   assert.equal(valorant.Y, "KeyF");
+  assert.deepEqual(defaultQuickButtons("Valorant"), ["X", "Y"]);
   assert.equal(defaultBindings("Resident Evil Requiem").B, "Escape");
   assert.equal(defaultBindings("Resident Evil Requiem").Y, "KeyF");
   assert.equal(defaultBindings("RE9").Y, "KeyF");

@@ -15,6 +15,15 @@ export type Binding = string;
 export type TouchMode = "keyboard" | "gamepad";
 export type RightStickMode = "mouse" | "keys";
 export type TouchBindings = Record<ControlId, Binding>;
+export type QuickButton = "A" | "B" | "X" | "Y";
+
+export const quickButtonIds: readonly QuickButton[] = ["Y", "X", "B", "A"];
+
+export function defaultQuickButtons(gameTitle: string): QuickButton[] {
+  if (/valorant/i.test(gameTitle)) return ["X", "Y"];
+  if (/resident evil requiem|\bre9\b/i.test(gameTitle)) return ["Y", "B", "A"];
+  return ["Y", "B"];
+}
 
 export const bindingOptions = [
   ["None", "None"], ["MouseLeft", "Mouse left"], ["MouseRight", "Mouse right"],
@@ -38,6 +47,7 @@ export function defaultBindings(gameTitle: string): TouchBindings {
     Select: "Tab", Start: "Enter",
   };
   if (/resident evil requiem|\bre9\b/i.test(gameTitle)) {
+    bindings.A = "Enter";
     bindings.Y = "KeyF";
   }
   if (/valorant/i.test(gameTitle)) {

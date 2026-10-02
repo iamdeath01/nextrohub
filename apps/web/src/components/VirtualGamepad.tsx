@@ -3,15 +3,13 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { Grip, MousePointer2, RotateCcw, Settings2, X } from "lucide-react";
 import { gamepadMessage, type InputMessage } from "@/lib/input";
-import { bindingOptions, buttonIndex, controlIds, defaultBindings, mappedInput, normalizedBindings,
-  type RightStickMode, type TouchBindings, type TouchMode } from "@/lib/touchProfile";
+import { bindingOptions, buttonIndex, controlIds, defaultBindings, defaultQuickButtons, mappedInput, normalizedBindings, quickButtonIds,
+  type QuickButton, type RightStickMode, type TouchBindings, type TouchMode } from "@/lib/touchProfile";
 import type { VideoFit } from "@/lib/videoGeometry";
 
 type GroupId = "leftStick" | "rightStick" | "dpad" | "face" | "leftShoulder" | "rightShoulder" | "system" | "touchpad";
 type Position = { x: number; y: number };
 type Layout = Record<GroupId, Position>;
-type QuickButton = "A" | "B" | "X" | "Y";
-const quickButtonIds: QuickButton[] = ["Y", "X", "B", "A"];
 type Settings = { size: number; opacity: number; layout: Layout; mode: TouchMode;
   rightStickMode: RightStickMode; sensitivity: number; bindings: TouchBindings; showExtra: boolean;
   quickButtons: QuickButton[] };
@@ -36,7 +34,7 @@ function defaults(gameTitle: string): Settings { return {
   sensitivity: 18,
   bindings: defaultBindings(gameTitle),
   showExtra: false,
-  quickButtons: /valorant/i.test(gameTitle) ? ["X", "Y"] : ["Y"],
+  quickButtons: defaultQuickButtons(gameTitle),
 }; }
 
 function readSettings(storageKey: string, gameTitle: string): Settings {

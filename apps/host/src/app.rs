@@ -8,12 +8,14 @@ use clap::{Parser, Subcommand};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 use url::Url;
 use webrtc::api::media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS};
@@ -73,7 +75,11 @@ enum CommandLine {
         window_process: Option<String>,
     },
     /// Start hosting until Ctrl+C or STOP HOSTING in the dashboard.
-    Serve,
+    Serve {
+        /// Private shutdown channel used only by the native GUI supervisor.
+        #[arg(long, hide = true)]
+        supervised: bool,
+    },
     /// Immediately make this host unavailable to new sessions.
     Off,
     /// Check local NVIDIA/FFmpeg prerequisites.
@@ -201,7 +207,7 @@ pub async fn run() -> Result<()> {
         } => add_game(game_id, exe, title, launch_args, window_process)
             .await
             .map(|_| ()),
-        CommandLine::Serve => serve().await,
+        CommandLine::Serve { supervised } => serve(supervised).await,
         CommandLine::Off => off().await,
         CommandLine::Doctor => doctor(),
         CommandLine::TestGame {
@@ -683,9 +689,111 @@ fn validate_window_process(process: Option<String>) -> Result<Option<String>> {
 mod tests {
     use super::{
         doctor_requires_ffmpeg_install, launch_completion_disposition, launch_slot_occupied,
-        parse_pairing_uri, protocol_mismatch_message, validate_pair_api_origin,
-        validate_window_process, LaunchCompletionDisposition, PendingLaunch, HOST_PROTOCOL_MAJOR,
+        parse_pairing_uri, protocol_mismatch_message, spawn_supervisor_stdin_listener,
+        validate_pair_api_origin, validate_window_process, wait_for_supervised_shutdown, Cli,
+        CommandLine, LaunchCompletionDisposition, PendingLaunch, HOST_PROTOCOL_MAJOR,
     };
+    use clap::Parser;
+    use std::io;
+    use std::time::{Duration, Instant};
+    use tokio::sync::watch;
+
+    #[test]
+    fn manual_serve_stays_unsupervised_and_gui_flag_is_hidden_input() {
+        let manual = Cli::try_parse_from(["P2PlayrHost", "serve"]).unwrap();
+        assert!(matches!(
+            manual.command,
+            CommandLine::Serve { supervised: false }
+        ));
+        let supervised = Cli::try_parse_from(["P2PlayrHost", "serve", "--supervised"]).unwrap();
+        assert!(matches!(
+            supervised.command,
+            CommandLine::Serve { supervised: true }
+        ));
+    }
+
+    #[tokio::test]
+    async fn supervised_stdin_signal_wakes_serve_shutdown_waiter() {
+        let (signal, mut shutdown) = watch::channel(false);
+        spawn_supervisor_stdin_listener(std::io::Cursor::new(b"\n".to_vec()), signal).unwrap();
+        let waiter = tokio::spawn(async move {
+            wait_for_supervised_shutdown(&mut shutdown).await;
+            *shutdown.borrow()
+        });
+        assert!(tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn supervised_stdin_eof_also_requests_shutdown() {
+        let (signal, mut shutdown) = watch::channel(false);
+        spawn_supervisor_stdin_listener(std::io::Cursor::new(Vec::<u8>::new()), signal).unwrap();
+        let waiter = tokio::spawn(async move {
+            wait_for_supervised_shutdown(&mut shutdown).await;
+            *shutdown.borrow()
+        });
+        assert!(tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap());
+    }
+
+    struct BlockingSupervisorPipe {
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl io::Read for BlockingSupervisorPipe {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let _ = self.entered.send(());
+            match self.release.recv() {
+                Ok(()) if !buffer.is_empty() => {
+                    buffer[0] = b'\n';
+                    Ok(1)
+                }
+                _ => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn api_stop_does_not_wait_for_supervisor_pipe_to_close() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (release_pipe, blocked_read) = std::sync::mpsc::channel();
+        let (reader_entered, entered_read) = std::sync::mpsc::channel();
+        let (shutdown, _shutdown_state) = watch::channel(false);
+        spawn_supervisor_stdin_listener(
+            BlockingSupervisorPipe {
+                entered: reader_entered,
+                release: blocked_read,
+            },
+            shutdown,
+        )
+        .unwrap();
+        entered_read
+            .recv_timeout(Duration::from_secs(1))
+            .expect("dedicated pipe reader should be waiting for supervisor input");
+
+        // Simulate an external/API stop returning the serve task while its GUI
+        // pipe is still open. Runtime shutdown must not join the blocked reader.
+        let (api_stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let serve_task = runtime.spawn(async move {
+            let _ = stopped.await;
+        });
+        api_stop.send(()).unwrap();
+        runtime.block_on(serve_task).unwrap();
+        let shutdown_started = Instant::now();
+        drop(runtime);
+        assert!(shutdown_started.elapsed() < Duration::from_secs(1));
+
+        // Release the detached reader so the test itself leaves no live thread.
+        drop(release_pipe);
+    }
 
     #[test]
     fn protocol_major_one_is_compatible_and_mismatch_is_readable() {
@@ -1081,13 +1189,40 @@ fn permanent_api_error(error: &anyhow::Error) -> bool {
         .is_some_and(|status| status.is_client_error() && status.as_u16() != 429)
 }
 
-async fn retry_or_stop(delay: &mut u64) -> bool {
+async fn retry_or_stop(delay: &mut u64, shutdown: &mut watch::Receiver<bool>) -> bool {
     let stopped = tokio::select! {
         _ = tokio::signal::ctrl_c() => true,
+        _ = wait_for_supervised_shutdown(shutdown) => true,
         _ = tokio::time::sleep(Duration::from_secs(*delay)) => false,
     };
     *delay = (*delay * 2).min(30);
     stopped
+}
+
+async fn wait_for_supervised_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    while !*shutdown.borrow() {
+        if shutdown.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn spawn_supervisor_stdin_listener<R>(mut stdin: R, shutdown: watch::Sender<bool>) -> Result<()>
+where
+    R: Read + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("p2play-supervisor-pipe".into())
+        .spawn(move || {
+            let mut signal = [0u8; 1];
+            // Data or EOF means the GUI supervisor is closing. This read runs
+            // on a detached OS thread, so API shutdown can end Tokio without
+            // waiting for the GUI to close the pipe.
+            let _ = stdin.read(&mut signal);
+            let _ = shutdown.send(true);
+        })
+        .context("Could not start the local supervisor-pipe listener")?;
+    Ok(())
 }
 
 enum ServeExit {
@@ -1095,7 +1230,14 @@ enum ServeExit {
     Disconnected,
 }
 
-pub(crate) async fn serve() -> Result<()> {
+pub(crate) async fn serve(supervised: bool) -> Result<()> {
+    let (shutdown_tx, mut shutdown) = watch::channel(false);
+    if supervised {
+        spawn_supervisor_stdin_listener(std::io::stdin(), shutdown_tx.clone())?;
+    }
+    // Keep the sender alive for ordinary CLI serve, where no local supervisor
+    // exists and the shutdown watch must remain pending until Ctrl+C/server stop.
+    let _shutdown_guard = shutdown_tx;
     let config = config::load()?;
     if config.installations.is_empty() {
         bail!("No approved local game. Use `add-game` before serving.");
@@ -1114,12 +1256,21 @@ pub(crate) async fn serve() -> Result<()> {
     let client = http_client()?;
     let mut delay = 2;
     loop {
-        match set_hosting(&client, &config, true).await {
+        let enabled = tokio::select! {
+            result = set_hosting(&client, &config, true) => Some(result),
+            _ = wait_for_supervised_shutdown(&mut shutdown) => None,
+        };
+        let Some(enabled) = enabled else {
+            let _ = set_hosting(&client, &config, false).await;
+            return Ok(());
+        };
+        match enabled {
             Ok(()) => break,
             Err(error) if permanent_api_error(&error) => return Err(error),
             Err(error) => eprintln!("Could not enable hosting yet: {error:#}"),
         }
-        if retry_or_stop(&mut delay).await {
+        if retry_or_stop(&mut delay, &mut shutdown).await {
+            let _ = set_hosting(&client, &config, false).await;
             return Ok(());
         }
     }
@@ -1135,14 +1286,24 @@ pub(crate) async fn serve() -> Result<()> {
     println!("Hosting enabled. Press Ctrl+C or use STOP HOSTING in the dashboard.");
     delay = 2;
     loop {
-        match serve_connected(&client, &config).await {
+        match serve_connected(&client, &config, shutdown.clone()).await {
             Ok(ServeExit::Stopped) => break,
             Ok(ServeExit::Disconnected) => {
                 eprintln!("Host connection interrupted; checking availability before reconnecting")
             }
             Err(error) => eprintln!("Host connection failed: {error:#}"),
         }
-        match hosting_enabled(&client, &config).await {
+        if *shutdown.borrow() {
+            break;
+        }
+        let availability = tokio::select! {
+            result = hosting_enabled(&client, &config) => Some(result),
+            _ = wait_for_supervised_shutdown(&mut shutdown) => None,
+        };
+        let Some(availability) = availability else {
+            break;
+        };
+        match availability {
             Ok(false) => {
                 println!("Hosting was disabled in the dashboard.");
                 break;
@@ -1151,7 +1312,7 @@ pub(crate) async fn serve() -> Result<()> {
             Err(error) if permanent_api_error(&error) => return Err(error),
             Err(error) => eprintln!("Could not check host availability yet: {error:#}"),
         }
-        if retry_or_stop(&mut delay).await {
+        if retry_or_stop(&mut delay, &mut shutdown).await {
             break;
         }
     }
@@ -1161,16 +1322,25 @@ pub(crate) async fn serve() -> Result<()> {
     Ok(())
 }
 
-async fn serve_connected(client: &Client, config: &Config) -> Result<ServeExit> {
+async fn serve_connected(
+    client: &Client,
+    config: &Config,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<ServeExit> {
     let url = ws_url(config)?;
     let mut request = url.as_str().into_client_request()?;
     request.headers_mut().insert(
         "Authorization",
         format!("Bearer {}", config.agent_token).parse()?,
     );
-    let (websocket, _) = tokio_tungstenite::connect_async(request)
-        .await
-        .context("Could not connect host signalling")?;
+    let connection = tokio::select! {
+        result = tokio_tungstenite::connect_async(request) => Some(result),
+        _ = wait_for_supervised_shutdown(&mut shutdown) => None,
+    };
+    let Some(connection) = connection else {
+        return Ok(ServeExit::Stopped);
+    };
+    let (websocket, _) = connection.context("Could not connect host signalling")?;
     let (mut write, mut read) = websocket.split();
     let (outgoing, mut outgoing_rx) = mpsc::unbounded_channel::<Envelope>();
     let writer = tokio::spawn(async move {
@@ -1192,6 +1362,10 @@ async fn serve_connected(client: &Client, config: &Config) -> Result<ServeExit> 
     let exit = loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
+                if active.is_some() { finish_session(client, config, &outgoing, &mut active, "host_stop").await; }
+                break ServeExit::Stopped;
+            }
+            _ = wait_for_supervised_shutdown(&mut shutdown) => {
                 if active.is_some() { finish_session(client, config, &outgoing, &mut active, "host_stop").await; }
                 break ServeExit::Stopped;
             }
@@ -1248,7 +1422,14 @@ async fn serve_connected(client: &Client, config: &Config) -> Result<ServeExit> 
                     .as_ref()
                     .map(|session| session.id.as_str())
                     .or_else(|| launching.as_ref().map(|pending| pending.id.as_str()));
-                match heartbeat(client, config, heartbeat_session_id).await {
+                let heartbeat_result = tokio::select! {
+                    result = heartbeat(client, config, heartbeat_session_id) => result,
+                    _ = wait_for_supervised_shutdown(&mut shutdown) => {
+                        if active.is_some() { finish_session(client, config, &outgoing, &mut active, "host_stop").await; }
+                        break ServeExit::Stopped;
+                    }
+                };
+                match heartbeat_result {
                     Ok(status) => {
                         missed_heartbeats = 0;
                         if status.session_active == Some(false) && active.is_some() {
