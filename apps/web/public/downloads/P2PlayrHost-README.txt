@@ -35,7 +35,7 @@ or exclusive fullscreen may require their own windowed setting. Fit preserves
 the whole picture; optional Fill crops its edges. Touch bindings are editable.
 
 The Host download does not bundle FFmpeg. The optional winget package is GPL-3.0.
-Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-a2e71cedf58f96f7.exe. If the
+Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-f2b6ec6032d6bf2b.exe. If the
 app reports a missing filter, encoder, or NVIDIA device, use a Windows FFmpeg
 build containing all three required components and check again. Host
 logs are saved beside the per-user P2Playr Host configuration as host.log.
@@ -46,4 +46,4 @@ or anti-cheat games, exclusive fullscreen, remote use, and publishers' licensing
 may prevent use. VALORANT is not supported. The process job is not a security
 sandbox; do not host untrusted games on an account with personal data.
 
-Release source: 8cce2b73a754abe497c478e4c12425b507208925-a2e71cedf58f96f7
+Release source: 85bedd95245f7c8f509252d3ab0d60b0f1022680-f2b6ec6032d6bf2b
