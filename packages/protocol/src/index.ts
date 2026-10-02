@@ -31,6 +31,42 @@ export interface IcePayload {
   sdpMLineIndex?: number | null;
 }
 
+/** Internal non-cash currency. Every amount is an integer centicoin (100 = 1 coin). */
+export const COIN_SCALE = 100;
+export type CurrencyCode = "COIN" | "INR";
+
+export interface CoinQuote {
+  currency: "COIN";
+  amountCoinUnits: number;
+  rateCoinUnitsPerHour: number;
+  baseRateCoinUnitsPerHour: number;
+  hardwareBaseCoinUnitsPerHour: number;
+  gameReferencePriceCoinUnits: number | null;
+  gameValueMultiplierBps: number;
+  demandMultiplierBps: number;
+  demandReservations15m: number;
+  hostShareBasisPoints: number;
+  platformFeeBasisPoints: number;
+  minutes: number;
+  coinScale: typeof COIN_SCALE;
+}
+
+export interface CoinWalletLedgerEntry {
+  id: string;
+  amountCoinUnits: number;
+  kind: string;
+  currency: "COIN";
+  coinScale: typeof COIN_SCALE;
+  sessionId: string | null;
+  counterpartyName: string | null;
+  reason: string | null;
+  createdAt: string;
+}
+
+export interface CoinInviteRedemption {
+  code: string;
+}
+
 /** Messages on the WebRTC DataChannel labelled `input`. */
 export type InputMessage =
   | { type: "key"; code: string; down: boolean }

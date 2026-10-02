@@ -11,7 +11,11 @@ import { closePool, pool, transaction } from "./db.js";
 import type { Config } from "./config.js";
 import { AppError, SessionService, publicSession, SESSION_SELECT, type PublicSession } from "./sessions.js";
 import { token, tokenHash, passwordHash, verifyPassword } from "./security.js";
-import { pricePerHourPaise } from "./pricing.js";
+import {
+  coinPricePerHour, DEFAULT_HOST_RATE_COIN_UNITS_PER_HOUR, HOST_SHARE_BASIS_POINTS,
+  MAX_HOST_RATE_COIN_UNITS_PER_HOUR, MIN_HOST_RATE_COIN_UNITS_PER_HOUR,
+  PLATFORM_FEE_BASIS_POINTS, prepaidCoinUnits, splitCoinCharge
+} from "./pricing.js";
 import { iceServers } from "./rtc.js";
 import { isCapturedPayment } from "./payments.js";
 import { isInitMediaSegment, isKeyframeMediaSegment } from "./relay-media.js";
@@ -46,25 +50,43 @@ function int(value: unknown, field: string, min: number, max: number): number {
 function optionalInt(value: unknown, field: string, min: number, max: number): number | null {
   return value === undefined || value === null ? null : int(value, field, min, max);
 }
+function hostRateFromBody(body: Record<string, unknown>, fallback = DEFAULT_HOST_RATE_COIN_UNITS_PER_HOUR): number {
+  const canonical = body.baseRateCoinUnitsPerHour;
+  const legacy = body.basePricePerHourPaise;
+  if (canonical !== undefined && legacy !== undefined) throw new AppError(400, "Send only baseRateCoinUnitsPerHour");
+  if (canonical !== undefined) return int(canonical, "baseRateCoinUnitsPerHour", MIN_HOST_RATE_COIN_UNITS_PER_HOUR, MAX_HOST_RATE_COIN_UNITS_PER_HOUR);
+  // Old host dashboards used this paise-shaped integer for coin centiunits.
+  if (legacy !== undefined) return int(legacy, "basePricePerHourPaise", MIN_HOST_RATE_COIN_UNITS_PER_HOUR, MAX_HOST_RATE_COIN_UNITS_PER_HOUR);
+  return fallback;
+}
 function machinePublic(row: Record<string, any>) {
   return {
     id: row.id, name: publicHostLabel(row.name), publicHostName: publicHostLabel(row.public_host_name), gpu: row.gpu, cpu: row.cpu, ramGb: row.ram_gb,
-    bandwidthMbps: row.bandwidth_mbps, basePricePerHourPaise: row.base_price_per_hour_paise,
+    bandwidthMbps: row.bandwidth_mbps, currency: "COIN", coinScale: COIN_DISPLAY_SCALE,
+    baseRateCoinUnitsPerHour: Number(row.base_rate_coin_units_per_hour ?? DEFAULT_HOST_RATE_COIN_UNITS_PER_HOUR),
     hostingEnabled: row.hosting_enabled, personalOnly: Boolean(row.personal_only),
     online: Boolean(row.last_seen && Date.now() - new Date(row.last_seen).getTime() < 30_000),
     reliability: Number(row.reliability),
     currentSession: row.current_session_id ? { id: row.current_session_id, status: row.current_session_status,
       gameTitle: row.current_game_title, startedAt: row.current_session_started_at?.toISOString() ?? null } : null,
-    earningsPaise: Number(row.earnings_paise ?? 0),
-    potentialHostEarningsPerHourPaise: Number(row.potential_host_earnings_per_hour_paise ?? 0),
+    legacyCashEarningsPaise: Number(row.earnings_paise ?? 0),
+    potentialHostEarningsCoinUnitsPerHour: Number(row.potential_host_earnings_coin_units_per_hour ?? 0),
     marketActivePlayers: Number(row.market_active_players ?? 0)
   };
 }
 function gamePublic(row: Record<string, any>) {
   return { id: row.id, title: row.title, imageUrl: row.image_url,
-    fromPricePaise: row.from_price_paise === null ? null : Number(row.from_price_paise),
+    currency: "COIN", coinScale: COIN_DISPLAY_SCALE,
+    fromPriceCoinUnits: row.from_price_coin_units === null ? null : row.from_price_coin_units === undefined ? null : Number(row.from_price_coin_units),
+    baseRateCoinUnitsPerHour: row.base_rate_coin_units_per_hour === null || row.base_rate_coin_units_per_hour === undefined ? null : Number(row.base_rate_coin_units_per_hour),
     availableHosts: Number(row.available_hosts), activePlayers: Number(row.active_players ?? 0),
-    surgePaise: Number(row.surge_paise ?? 0), isDemoFree: Boolean(row.is_demo_free),
+    surgeCoinUnits: Number(row.surge_coin_units ?? 0),
+    gameReferencePriceCoinUnits: row.reference_price_coin_units === null || row.reference_price_coin_units === undefined ? null : Number(row.reference_price_coin_units),
+    gameReferencePriceStatus: row.reference_price_status ?? "none",
+    gameValueMultiplierBps: Number(row.game_value_multiplier_bps ?? 10000),
+    demandMultiplierBps: Number(row.demand_multiplier_bps ?? 10000),
+    demandReservations15m: Number(row.demand_reservations_15m ?? 0),
+    isDemoFree: Boolean(row.is_demo_free),
     personalOnly: Boolean(row.personal_only), sharedFree: Boolean(row.shared_free),
     ...(row.rights_status === undefined ? {} : { rightsStatus: row.rights_status }) };
 }
@@ -72,13 +94,6 @@ function gamePublic(row: Record<string, any>) {
 interface User { id: string; name: string; email: string; role: string; }
 export function userPublic(row: Record<string, any>): User {
   return { id: row.id, name: publicHostLabel(row.name) ?? row.name, email: row.email, role: row.role };
-}
-
-function validCashGateway(config: Config): boolean {
-  const keyId = config.razorpayKeyId.trim();
-  const secret = config.razorpayKeySecret.trim();
-  const keyPattern = config.secureCookies ? /^rzp_live_[A-Za-z0-9]+$/ : /^rzp_(?:test|live)_[A-Za-z0-9]+$/;
-  return keyPattern.test(keyId) && secret.length > 0;
 }
 
 export async function buildServer(config: Config) {
@@ -204,9 +219,14 @@ export async function buildServer(config: Config) {
   app.get("/health", async () => ({ ok: true }));
   app.get("/ready", async () => { await pool.query("SELECT 1"); return { ok: true }; });
   app.get("/platform/config", async () => ({
+    currency: "COIN",
     coinScale: COIN_DISPLAY_SCALE,
     coinsEnabled: true,
-    cashCheckoutEnabled: validCashGateway(config) || config.mockPayments
+    cashCheckoutEnabled: false,
+    starterCoinUnits: 3_000,
+    starterInviteRequired: true,
+    hostShareBasisPoints: HOST_SHARE_BASIS_POINTS,
+    platformFeeBasisPoints: PLATFORM_FEE_BASIS_POINTS
   }));
   app.get("/version", async () => ({ service: "p2playr-api", version: API_VERSION,
     buildId: apiBuildId(), protocolMajor: PROTOCOL_MAJOR }));
@@ -335,14 +355,22 @@ export async function buildServer(config: Config) {
         LEFT JOIN users sender ON sender.id=t.sender_id LEFT JOIN users recipient ON recipient.id=t.recipient_id
         WHERE l.user_id=$1 ORDER BY l.created_at DESC,l.id DESC LIMIT 100`, [user.id])
     ]);
+    const [invites, claims] = await Promise.all([
+      pool.query(`SELECT EXISTS(SELECT 1 FROM coin_invites WHERE invitee_email=$1 AND claimed_by IS NULL
+        AND revoked_at IS NULL AND expires_at>now()) AS eligible`, [user.email.toLowerCase()]),
+      pool.query("SELECT EXISTS(SELECT 1 FROM coin_invites WHERE claimed_by=$1) AS claimed", [user.id])
+    ]);
     const balanceUnits = Number(balance.rows[0].balance);
     if (!Number.isSafeInteger(balanceUnits) || balanceUnits < 0) throw new Error("Coin ledger balance invariant violated");
     const totalEarnedUnits = Number(earned.rows[0].total);
     if (!Number.isSafeInteger(totalEarnedUnits) || totalEarnedUnits < 0) throw new Error("Coin ledger earnings invariant violated");
-    return { balanceUnits, totalEarnedUnits, scale: COIN_DISPLAY_SCALE, ledger: ledger.rows.map((row) => ({
-      id: row.id, amountUnits: Number(row.delta), kind: row.kind, sessionId: row.session_id,
-      counterpartyName: row.counterparty_name ?? null, reason: row.grant_reason ?? null, createdAt: row.created_at.toISOString()
-    })) };
+    const entries = ledger.rows.map((row) => ({ id: row.id, amountCoinUnits: Number(row.delta), amountUnits: Number(row.delta),
+      kind: row.kind, currency: "COIN" as const, coinScale: COIN_DISPLAY_SCALE, sessionId: row.session_id,
+      counterpartyName: row.counterparty_name ?? null, reason: row.grant_reason ?? null, createdAt: row.created_at.toISOString() }));
+    return { currency: "COIN", balanceCoinUnits: balanceUnits, earnedCoinUnits: totalEarnedUnits, coinScale: COIN_DISPLAY_SCALE,
+      inviteClaim: { eligible: Boolean(invites.rows[0].eligible), claimed: Boolean(claims.rows[0].claimed),
+        inviteRequired: true, starterCoinUnits: 3_000 },
+      balanceUnits, totalEarnedUnits, scale: COIN_DISPLAY_SCALE, ledger: entries };
   });
 
   app.post("/coins/transfer", { config: { rateLimit: { max: 12, timeWindow: "1 minute" } } }, async (request) => {
@@ -355,8 +383,9 @@ export async function buildServer(config: Config) {
     if (!recipientRow.rowCount) throw new AppError(404, "Recipient account not found");
     const recipientId = recipientRow.rows[0].id as string;
     if (recipientId === user.id) throw new AppError(400, "You cannot transfer coins to yourself");
-    const amountUnits = body.amountUnits;
-    if (!validCoinUnits(amountUnits)) throw new AppError(400, "Invalid amountUnits");
+    const amountUnits = body.amountCoinUnits ?? body.amountUnits;
+    if (body.amountCoinUnits !== undefined && body.amountUnits !== undefined) throw new AppError(400, "Send only amountCoinUnits");
+    if (!validCoinUnits(amountUnits)) throw new AppError(400, "Invalid amountCoinUnits");
     const idempotencyKey = uuid(body.idempotencyKey, "idempotency key");
     const transferId = randomUUID();
     const result = await transaction(async (client) => {
@@ -384,20 +413,24 @@ export async function buildServer(config: Config) {
         [randomUUID(), user.id, -amountUnits, randomUUID(), transferId, recipientId, amountUnits]);
       return { transferId, balanceUnits: current - amountUnits };
     });
-    return { ...result, scale: COIN_DISPLAY_SCALE };
+    return { ...result, balanceCoinUnits: result.balanceUnits, amountCoinUnits: amountUnits,
+      currency: "COIN", coinScale: COIN_DISPLAY_SCALE, scale: COIN_DISPLAY_SCALE };
   });
 
   app.get("/games", async () => {
     const result = await pool.query(`SELECT g.id,g.title,g.image_url,g.is_demo_free,g.personal_only,
+      g.reference_price_coin_units,
       CASE WHEN g.rights_status='cleared' THEN g.shared_free ELSE false END AS shared_free,g.rights_status,
+      g.reference_price_status,
       count(i.id) FILTER (WHERE i.enabled AND m.hosting_enabled AND m.last_seen>now()-interval '30 seconds'
         AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.machine_id=m.id
           AND s.status=ANY($1::text[])))::integer AS available_hosts,
-      CASE WHEN g.is_demo_free THEN 0 ELSE min(m.base_price_per_hour_paise) FILTER (WHERE i.enabled AND m.hosting_enabled
+      min(m.base_rate_coin_units_per_hour) FILTER (WHERE i.enabled AND m.hosting_enabled
         AND m.last_seen>now()-interval '30 seconds'
-        AND NOT EXISTS(SELECT 1 FROM sessions sy WHERE sy.machine_id=m.id AND sy.status=ANY($1::text[]))) END AS from_price_paise,
+        AND NOT EXISTS(SELECT 1 FROM sessions sy WHERE sy.machine_id=m.id AND sy.status=ANY($1::text[]))) AS base_rate_coin_units_per_hour,
       (SELECT count(*)::integer FROM sessions sx WHERE sx.game_id=g.id AND sx.status='active') AS active_players,
-      0 AS surge_paise
+      0 AS from_price_coin_units,0 AS surge_coin_units,10000 AS game_value_multiplier_bps,
+      10000 AS demand_multiplier_bps,0 AS demand_reservations_15m
       FROM games g LEFT JOIN installations i ON i.game_id=g.id
       LEFT JOIN machines m ON m.id=i.machine_id AND
         ((NOT g.personal_only AND NOT m.personal_only) OR (g.shared_free AND m.owner_id=g.created_by))
@@ -405,23 +438,30 @@ export async function buildServer(config: Config) {
          OR (g.rights_status='cleared' AND g.personal_only AND g.shared_free)
       GROUP BY g.id HAVING g.id<>$2 ORDER BY available_hosts DESC,g.title`,
       [LIVE_STATUSES, "00000000-0000-4000-8000-000000000001"]);
-    const demand = await pool.query(`SELECT game_id,count(*)::integer AS n FROM sessions
-      WHERE created_at>now()-interval '15 minutes' AND payment_id IS NOT NULL AND status<>'failed' GROUP BY game_id`);
+    const demand = await pool.query(`SELECT s.game_id,count(*)::integer AS n FROM sessions s
+      JOIN payment_orders o ON o.session_id=s.id WHERE s.created_at>now()-interval '15 minutes'
+      AND o.provider='coins' AND s.status<>'failed' GROUP BY s.game_id`);
     const demandByGame = new Map<string, number>(demand.rows.map((row) => [row.game_id, row.n]));
-    return { games: result.rows.map((row) => gamePublic({ ...row,
-      surge_paise: row.is_demo_free || row.from_price_paise === null ? 0 :
-        pricePerHourPaise(Number(row.from_price_paise), demandByGame.get(row.id) ?? 0) - Number(row.from_price_paise),
-      from_price_paise: row.is_demo_free || row.from_price_paise === null ? row.from_price_paise :
-        pricePerHourPaise(Number(row.from_price_paise), demandByGame.get(row.id) ?? 0)
-    })) };
+    return { games: result.rows.map((row) => {
+      const base = row.base_rate_coin_units_per_hour === null ? null : Number(row.base_rate_coin_units_per_hour);
+      const demandCount = demandByGame.get(row.id) ?? 0;
+      const components = base === null ? null : coinPricePerHour(base, row.reference_price_coin_units === null ? null : Number(row.reference_price_coin_units), demandCount);
+      return gamePublic({ ...row, from_price_coin_units: components?.rateCoinUnitsPerHour ?? null,
+        surge_coin_units: components ? components.rateCoinUnitsPerHour - base! : 0,
+        base_rate_coin_units_per_hour: base, game_value_multiplier_bps: components?.gameValueMultiplierBps ?? 10000,
+        demand_multiplier_bps: components?.demandMultiplierBps ?? 10000, demand_reservations_15m: demandCount });
+    }) };
   });
   app.get("/me/games", async (request) => {
     const user = await requireUser(request);
     const result = await pool.query(`SELECT g.id,g.title,g.image_url,g.is_demo_free,g.personal_only,
       CASE WHEN g.rights_status='cleared' THEN g.shared_free ELSE false END AS shared_free,g.rights_status,
+      g.reference_price_status,
       count(i.id) FILTER (WHERE i.enabled AND m.hosting_enabled AND m.last_seen>now()-interval '30 seconds'
         AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.machine_id=m.id AND s.status=ANY($2::text[])))::integer AS available_hosts,
-      0 AS from_price_paise,0 AS active_players,0 AS surge_paise
+      0 AS from_price_coin_units,0 AS base_rate_coin_units_per_hour,0 AS active_players,0 AS surge_coin_units,
+      10000 AS game_value_multiplier_bps,10000 AS demand_multiplier_bps,0 AS demand_reservations_15m,
+      g.reference_price_coin_units
       FROM games g LEFT JOIN installations i ON i.game_id=g.id
       LEFT JOIN machines m ON m.id=i.machine_id AND m.owner_id=$1
       WHERE g.personal_only AND g.created_by=$1 GROUP BY g.id ORDER BY g.created_at DESC`,
@@ -436,8 +476,8 @@ export async function buildServer(config: Config) {
       const result = await pool.query(`INSERT INTO games(id,title,created_by,personal_only,is_demo_free)
         VALUES($1,$2,$3,true,true) RETURNING id,title`, [randomUUID(), title, user.id]);
       reply.code(201);
-      return { game: { id: result.rows[0].id, title, imageUrl: null, personalOnly: true,
-        isDemoFree: true, fromPricePaise: 0, availableHosts: 0, activePlayers: 0, surgePaise: 0 } };
+      return { game: { id: result.rows[0].id, title, imageUrl: null, personalOnly: true, currency: "COIN", coinScale: COIN_DISPLAY_SCALE,
+        isDemoFree: true, fromPriceCoinUnits: 0, baseRateCoinUnitsPerHour: 0, availableHosts: 0, activePlayers: 0, surgeCoinUnits: 0 } };
     } catch (error: any) {
       if (error.code === "23505") throw new AppError(409, "This game is already in your private library");
       throw error;
@@ -459,14 +499,17 @@ export async function buildServer(config: Config) {
     }
     const updated = await pool.query(`UPDATE games SET shared_free=$3
       WHERE id=$1 AND created_by=$2 AND personal_only AND is_demo_free
-      RETURNING id,title,image_url,0 AS from_price_paise,0 AS available_hosts,0 AS active_players,0 AS surge_paise,
+      RETURNING id,title,image_url,0 AS from_price_coin_units,0 AS base_rate_coin_units_per_hour,
+        0 AS available_hosts,0 AS active_players,0 AS surge_coin_units,
+        10000 AS game_value_multiplier_bps,10000 AS demand_multiplier_bps,0 AS demand_reservations_15m,
         is_demo_free,personal_only,shared_free`, [gameId, user.id, body.sharedFree]);
     if (!updated.rowCount) throw new AppError(404, "Game not found");
     return { game: gamePublic(updated.rows[0]) };
   });
   app.get<{ Params: { gameId: string } }>("/games/:gameId/hosts", async (request) => {
     const gameId = uuid(request.params.gameId, "game ID");
-    const game = await pool.query(`SELECT id,title,image_url,is_demo_free,personal_only,shared_free,created_by,rights_status FROM games
+    const game = await pool.query(`SELECT id,title,image_url,is_demo_free,personal_only,shared_free,created_by,rights_status,
+      reference_price_coin_units,reference_price_status FROM games
       WHERE id=$1 AND id<>$2`,
       [gameId, "00000000-0000-4000-8000-000000000001"]);
     if (!game.rowCount) throw new AppError(404, "Game not found");
@@ -474,10 +517,11 @@ export async function buildServer(config: Config) {
     const shared = Boolean(game.rows[0].shared_free);
     const ownerOnly = personal && (!shared || game.rows[0].rights_status !== "cleared");
     if (!personal && game.rows[0].rights_status !== "cleared") throw new AppError(404, "Game not found");
-    const user = ownerOnly ? await requireUser(request) : null;
+    const user = personal ? await currentUser(request) : null;
     if (ownerOnly && user?.id !== game.rows[0].created_by) throw new AppError(404, "Game not found");
-    const demand = await pool.query(`SELECT count(*)::integer AS n FROM sessions WHERE game_id=$1
-      AND created_at>now()-interval '15 minutes' AND payment_id IS NOT NULL AND status<>'failed'`, [gameId]);
+    const demand = await pool.query(`SELECT count(*)::integer AS n FROM sessions s
+      JOIN payment_orders o ON o.session_id=s.id WHERE s.game_id=$1
+      AND s.created_at>now()-interval '15 minutes' AND o.provider='coins' AND s.status<>'failed'`, [gameId]);
     const found = await pool.query(`SELECT m.*,i.id AS installation_id FROM installations i
       JOIN machines m ON m.id=i.machine_id WHERE i.game_id=$1 AND i.enabled AND m.hosting_enabled
       AND ($3::uuid IS NULL AND NOT m.personal_only OR m.owner_id=$3)
@@ -488,26 +532,42 @@ export async function buildServer(config: Config) {
       const loss = row.packet_loss_pct === null ? null : Number(row.packet_loss_pct);
       const quality = latencyMs === null ? "Unknown" : latencyMs < 35 && (loss ?? 0) < 1 ? "Excellent" :
         latencyMs < 80 && (loss ?? 0) < 3 ? "Good" : "Fair";
-      const base = game.rows[0].is_demo_free ? 0 : row.base_price_per_hour_paise;
-      const price = game.rows[0].is_demo_free ? 0 : pricePerHourPaise(base, demand.rows[0].n);
+      const base = Number(row.base_rate_coin_units_per_hour);
+      const ownComputer = personal && user?.id === game.rows[0].created_by;
+      const reference = game.rows[0].reference_price_coin_units === null ? null : Number(game.rows[0].reference_price_coin_units);
+      const components = coinPricePerHour(base, reference, demand.rows[0].n);
+      const price = ownComputer ? 0 : components.rateCoinUnitsPerHour;
+      const hostEarnings = splitCoinCharge(price, HOST_SHARE_BASIS_POINTS).hostCoinUnits;
       return { machineId: row.id, installationId: row.installation_id, name: publicHostLabel(row.name),
         hostDisplayName: publicHostLabel(row.public_host_name), gpu: row.gpu,
         ramGb: row.ram_gb, bandwidthMbps: row.bandwidth_mbps,
-        pricePerHourPaise: price, basePricePerHourPaise: base, surgePaise: price - base,
-        potentialHostEarningsPerHourPaise: price, activePlayers: 0,
+        currency: "COIN", coinScale: COIN_DISPLAY_SCALE,
+        pricePerHourCoinUnits: price, rateCoinUnitsPerHour: price,
+        baseRateCoinUnitsPerHour: ownComputer ? 0 : base, hardwareBaseCoinUnitsPerHour: ownComputer ? 0 : base,
+        gameReferencePriceCoinUnits: reference,
+        gameValueMultiplierBps: ownComputer ? 10000 : components.gameValueMultiplierBps,
+        demandMultiplierBps: ownComputer ? 10000 : components.demandMultiplierBps,
+        demandReservations15m: ownComputer ? 0 : components.demandReservations15m,
+        hostShareBasisPoints: HOST_SHARE_BASIS_POINTS, platformFeeBasisPoints: PLATFORM_FEE_BASIS_POINTS,
+        surgeCoinUnits: ownComputer ? 0 : price - base,
+        potentialHostEarningsCoinUnitsPerHour: hostEarnings, activePlayers: 0,
         reliability: Number(row.reliability), latencyMs, connectionQuality: quality };
     });
     hosts.sort((a, b) => {
-      const aScore = (a.latencyMs ?? 70) * 2 + (100 - a.reliability) * 2 + a.pricePerHourPaise / 100;
-      const bScore = (b.latencyMs ?? 70) * 2 + (100 - b.reliability) * 2 + b.pricePerHourPaise / 100;
+      const aScore = (a.latencyMs ?? 70) * 2 + (100 - a.reliability) * 2 + a.pricePerHourCoinUnits / COIN_DISPLAY_SCALE;
+      const bScore = (b.latencyMs ?? 70) * 2 + (100 - b.reliability) * 2 + b.pricePerHourCoinUnits / COIN_DISPLAY_SCALE;
       return aScore - bScore;
     });
     const active = await pool.query("SELECT count(*)::integer AS n FROM sessions WHERE game_id=$1 AND status='active'", [gameId]);
     for (const host of hosts) host.activePlayers = active.rows[0].n;
+    const lowestHost = hosts.length ? hosts.reduce((best, item) => item.pricePerHourCoinUnits < best.pricePerHourCoinUnits ? item : best) : null;
     return { game: gamePublic({ ...game.rows[0], shared_free: shared && game.rows[0].rights_status === "cleared",
-      available_hosts: hosts.length,
-      from_price_paise: game.rows[0].is_demo_free ? 0 : hosts.length ? Math.min(...hosts.map((h) => h.pricePerHourPaise)) : null,
-      active_players: active.rows[0].n, surge_paise: hosts.length ? Math.min(...hosts.map((h) => h.surgePaise)) : 0 }), hosts };
+      available_hosts: hosts.length, from_price_coin_units: lowestHost?.pricePerHourCoinUnits ?? null,
+      base_rate_coin_units_per_hour: lowestHost?.baseRateCoinUnitsPerHour ?? null,
+      active_players: active.rows[0].n, surge_coin_units: lowestHost?.surgeCoinUnits ?? 0,
+      game_value_multiplier_bps: lowestHost?.gameValueMultiplierBps ?? 10000,
+      demand_multiplier_bps: lowestHost?.demandMultiplierBps ?? 10000,
+      demand_reservations_15m: lowestHost?.demandReservations15m ?? 0 }), hosts };
   });
 
   app.get("/rtc/config", async (request) => {
@@ -533,17 +593,21 @@ export async function buildServer(config: Config) {
     const ids = rows.rows.map((row) => row.id);
     if (ids.length) {
       const market = await pool.query(`SELECT i.machine_id,g.id AS game_id,g.is_demo_free,
+        g.reference_price_coin_units,
         (SELECT count(*)::integer FROM sessions sx WHERE sx.game_id=g.id AND sx.status='active') AS active_players,
-        (SELECT count(*)::integer FROM sessions sd WHERE sd.game_id=g.id AND sd.created_at>now()-interval '15 minutes'
-          AND sd.payment_id IS NOT NULL AND sd.status<>'failed') AS recent_demand
+        (SELECT count(*)::integer FROM sessions sd JOIN payment_orders so ON so.session_id=sd.id
+          WHERE sd.game_id=g.id AND sd.created_at>now()-interval '15 minutes'
+          AND so.provider='coins' AND sd.status<>'failed') AS recent_demand
         FROM installations i JOIN games g ON g.id=i.game_id
         WHERE i.machine_id=ANY($1::uuid[]) AND i.enabled AND g.rights_status='cleared' AND NOT g.personal_only`, [ids]);
       const byId = new Map<string, Record<string, any>>(rows.rows.map((row) => [row.id, row]));
       for (const row of market.rows) {
         const machine = byId.get(row.machine_id)!;
         machine.market_active_players = Number(machine.market_active_players ?? 0) + row.active_players;
-        const price = row.is_demo_free ? 0 : pricePerHourPaise(machine.base_price_per_hour_paise, row.recent_demand);
-        machine.potential_host_earnings_per_hour_paise = Math.max(Number(machine.potential_host_earnings_per_hour_paise ?? 0), price);
+        const quote = coinPricePerHour(Number(machine.base_rate_coin_units_per_hour),
+          row.reference_price_coin_units === null ? null : Number(row.reference_price_coin_units), Number(row.recent_demand));
+        const hostShare = splitCoinCharge(quote.rateCoinUnitsPerHour, HOST_SHARE_BASIS_POINTS).hostCoinUnits;
+        machine.potential_host_earnings_coin_units_per_hour = Math.max(Number(machine.potential_host_earnings_coin_units_per_hour ?? 0), hostShare);
       }
     }
     return { machines: rows.rows.map(machinePublic) };
@@ -552,20 +616,20 @@ export async function buildServer(config: Config) {
     const user = await requireUser(request);
     const body = bodyObject(request);
     const name = nonempty(body.name, "name", 100);
-    const gpu = nonempty(body.gpu, "gpu", 100);
-    if (!/nvidia|geforce|rtx|gtx/i.test(gpu)) throw new AppError(400, "NVIDIA GPU with NVENC is required for this MVP");
+    const gpu = body.gpu === undefined ? "Host agent will detect GPU after pairing" : nonempty(body.gpu, "gpu", 100);
+    if (body.gpu !== undefined && !/nvidia|geforce|rtx|gtx/i.test(gpu)) throw new AppError(400, "NVIDIA GPU with NVENC is required for this MVP");
     const cpu = body.cpu === undefined ? null : nonempty(body.cpu, "cpu", 100);
     const ramGb = int(body.ramGb ?? 0, "ramGb", 0, 1024);
     const bandwidthMbps = int(body.bandwidthMbps ?? 0, "bandwidthMbps", 0, 100000);
-    const basePrice = int(body.basePricePerHourPaise ?? 2500, "basePricePerHourPaise", 1000, 5000);
+    const baseRate = hostRateFromBody(body);
     const agentToken = token();
     const id = randomUUID();
     const publicHostName = body.publicHostName === undefined ? `Host #${id.slice(0, 6).toUpperCase()}` :
       nonempty(body.publicHostName, "publicHostName", 60);
     if (publicHostName.includes("@")) throw new AppError(400, "Public host name cannot be an email address");
     const found = await pool.query(`INSERT INTO machines(id,owner_id,name,public_host_name,gpu,cpu,ram_gb,bandwidth_mbps,
-      base_price_per_hour_paise,agent_token_hash) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
-      [id, user.id, name, publicHostName, gpu, cpu, ramGb, bandwidthMbps, basePrice, tokenHash(agentToken)]);
+      base_price_per_hour_paise,base_rate_coin_units_per_hour,agent_token_hash) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+      [id, user.id, name, publicHostName, gpu, cpu, ramGb, bandwidthMbps, baseRate, baseRate, tokenHash(agentToken)]);
     reply.code(201);
     return { machine: machinePublic(found.rows[0]), agentToken };
   });
@@ -584,7 +648,12 @@ export async function buildServer(config: Config) {
       patch.public_host_name = nonempty(body.publicHostName, "publicHostName", 60);
       if (String(patch.public_host_name).includes("@")) throw new AppError(400, "Public host name cannot be an email address");
     }
-    if (body.basePricePerHourPaise !== undefined) patch.base_price_per_hour_paise = int(body.basePricePerHourPaise, "basePricePerHourPaise", 1000, 5000);
+    if (body.baseRateCoinUnitsPerHour !== undefined || body.basePricePerHourPaise !== undefined) {
+      const rate = hostRateFromBody(body);
+      patch.base_rate_coin_units_per_hour = rate;
+      // Keep the old column as a compatibility mirror; no cash checkout reads it.
+      patch.base_price_per_hour_paise = rate;
+    }
     if (body.gpu !== undefined) {
       patch.gpu = nonempty(body.gpu, "gpu", 100);
       if (!/nvidia|geforce|rtx|gtx/i.test(String(patch.gpu))) throw new AppError(400, "NVIDIA GPU with NVENC is required");
@@ -627,6 +696,75 @@ export async function buildServer(config: Config) {
     hostSockets.get(id)?.close(1008, "Agent token rotated");
     return { agentToken };
   });
+  app.post<{ Params: { id: string } }>("/host/machines/:id/pairing-code", {
+    config: { rateLimit: { max: 5, timeWindow: "1 minute" } }
+  }, async (request, reply) => {
+    const id = uuid(request.params.id, "machine ID");
+    const user = await requireUser(request);
+    if (request.body !== undefined && request.body !== null &&
+        (typeof request.body !== "object" || Array.isArray(request.body) || Object.keys(request.body as object).length !== 0)) {
+      throw new AppError(400, "Pairing code request does not accept a body");
+    }
+    const rawCode = token();
+    const codeHash = tokenHash(rawCode);
+    const codeId = randomUUID();
+    const result = await transaction(async (client) => {
+      const machine = await client.query("SELECT id FROM machines WHERE id=$1 AND owner_id=$2 FOR UPDATE", [id, user.id]);
+      if (!machine.rowCount) throw new AppError(404, "Machine not found");
+      await client.query(`UPDATE host_pairing_codes SET revoked_at=now()
+        WHERE machine_id=$1 AND consumed_at IS NULL AND revoked_at IS NULL`, [id]);
+      return client.query(`INSERT INTO host_pairing_codes(id,machine_id,owner_id,code_hash,expires_at)
+        VALUES($1,$2,$3,$4,now()+interval '5 minutes') RETURNING expires_at`, [codeId, id, user.id, codeHash]);
+    });
+    const expiresAt = (result.rows[0].expires_at as Date).toISOString();
+    reply.header("Cache-Control", "no-store");
+    return { pairingUrl: `p2playr://pair?code=${encodeURIComponent(rawCode)}`, expiresAt };
+  });
+  app.post("/host/pairing-codes/exchange", {
+    config: { rateLimit: { max: 8, timeWindow: "5 minutes" } }
+  }, async (request, reply) => {
+    const body = bodyObject(request);
+    if (Object.keys(body).some((key) => key !== "code")) {
+      throw new AppError(400, "Only the one-time pairing code is accepted");
+    }
+    const code = nonempty(body.code, "code", 64);
+    if (!/^[A-Za-z0-9_-]{43}$/.test(code)) throw new AppError(400, "Invalid pairing code");
+    let origin: URL;
+    try { origin = new URL("https://p2playr.com"); }
+    catch { throw new AppError(503, "Host pairing service origin is not configured safely"); }
+    if (origin.protocol !== "https:" && !(process.env.NODE_ENV !== "production" && origin.protocol === "http:" && origin.hostname === "localhost")) {
+      throw new AppError(503, "Host pairing service origin is not configured safely");
+    }
+    if (origin.username || origin.password || origin.search || origin.hash || !["", "/"].includes(origin.pathname)) {
+      throw new AppError(503, "Host pairing service origin is not configured safely");
+    }
+    const codeHash = tokenHash(code);
+    const pointer = await pool.query("SELECT machine_id FROM host_pairing_codes WHERE code_hash=$1", [codeHash]);
+    if (!pointer.rowCount) throw new AppError(404, "Pairing code not found or already used");
+    const agentToken = token();
+    const machineId = pointer.rows[0].machine_id as string;
+    await transaction(async (client) => {
+      // Lock in machine→code order, matching issuance and serializing against reservations.
+      const machine = await client.query("SELECT id,owner_id FROM machines WHERE id=$1 FOR UPDATE", [machineId]);
+      const pairing = await client.query(`SELECT id,owner_id,expires_at,consumed_at,revoked_at
+        FROM host_pairing_codes WHERE code_hash=$1 AND machine_id=$2 FOR UPDATE`, [codeHash, machineId]);
+      const row = pairing.rows[0];
+      if (!machine.rowCount || !row || row.owner_id !== machine.rows[0].owner_id) {
+        throw new AppError(409, "Pairing code is no longer valid");
+      }
+      if (row.consumed_at || row.revoked_at || new Date(row.expires_at).getTime() <= Date.now()) {
+        throw new AppError(409, "Pairing code expired or already used");
+      }
+      const active = await client.query("SELECT 1 FROM sessions WHERE machine_id=$1 AND status=ANY($2::text[]) LIMIT 1",
+        [machineId, LIVE_STATUSES]);
+      if (active.rowCount) throw new AppError(409, "End the active game session before pairing this PC again");
+      await client.query("UPDATE host_pairing_codes SET consumed_at=now() WHERE id=$1", [row.id]);
+      await client.query("UPDATE machines SET agent_token_hash=$2 WHERE id=$1", [machineId, tokenHash(agentToken)]);
+    });
+    reply.header("Cache-Control", "no-store");
+    hostSockets.get(machineId)?.close(1008, "Host pairing token rotated");
+    return { machineId, apiUrl: origin.origin, agentToken };
+  });
   app.post<{ Params: { id: string } }>("/host/machines/:id/heartbeat", async (request) => {
     const id = uuid(request.params.id, "machine ID");
     if (!await agentMachine(request, id)) throw new AppError(401, "Agent token required");
@@ -667,10 +805,18 @@ export async function buildServer(config: Config) {
     const body = bodyObject(request);
     const title = nonempty(body.title, "title", 160);
     const imageUrl = body.imageUrl === undefined ? null : nonempty(body.imageUrl, "imageUrl", 1000);
+    const submittedReferencePrice = body.gameReferencePriceCoinUnits === undefined ? null :
+      int(body.gameReferencePriceCoinUnits, "gameReferencePriceCoinUnits", 0, 1_000_000_000);
     try {
-      const result = await pool.query("INSERT INTO games(id,title,image_url,created_by) VALUES($1,$2,$3,$4) RETURNING id,title,image_url,rights_status", [randomUUID(), title, imageUrl, user.id]);
+      const result = await pool.query(`INSERT INTO games(id,title,image_url,created_by,submitted_reference_price_coin_units,
+        reference_price_status,reference_price_submitted_by) VALUES($1,$2,$3,$4,$5,$6,$7)
+        RETURNING id,title,image_url,rights_status,reference_price_status`,
+        [randomUUID(), title, imageUrl, user.id, submittedReferencePrice, submittedReferencePrice === null ? "none" : "pending",
+          submittedReferencePrice === null ? null : user.id]);
       reply.code(201);
-      return { game: { id: result.rows[0].id, title, imageUrl, rightsStatus: "pending" } };
+      return { game: { id: result.rows[0].id, title, imageUrl, rightsStatus: "pending",
+        gameReferencePriceCoinUnits: null, submittedGameReferencePriceCoinUnits: submittedReferencePrice,
+        gameReferencePriceStatus: result.rows[0].reference_price_status } };
     } catch (error: any) {
       if (error.code === "23505") throw new AppError(409, "Game title already exists");
       throw error;
@@ -785,10 +931,21 @@ export async function buildServer(config: Config) {
   });
   app.get("/host/earnings", async (request) => {
     const user = await requireUser(request);
-    const rows = await pool.query("SELECT * FROM earnings WHERE owner_id=$1 ORDER BY created_at DESC LIMIT 100", [user.id]);
-    return { totalPaise: rows.rows.reduce((sum, row) => sum + row.amount_paise, 0),
-      earnings: rows.rows.map((row) => ({ sessionId: row.session_id, machineId: row.machine_id,
-        amountPaise: row.amount_paise, status: row.status, createdAt: row.created_at.toISOString() })) };
+    const [coinRows, cashRows] = await Promise.all([
+      pool.query(`SELECT l.session_id,s.machine_id,l.delta,l.created_at FROM coin_ledger l
+        JOIN sessions s ON s.id=l.session_id WHERE l.user_id=$1 AND l.kind='session_earn'
+        ORDER BY l.created_at DESC,l.id DESC LIMIT 100`, [user.id]),
+      pool.query("SELECT * FROM earnings WHERE owner_id=$1 ORDER BY created_at DESC LIMIT 100", [user.id])
+    ]);
+    const totalCoinUnits = coinRows.rows.reduce((sum, row) => sum + Number(row.delta), 0);
+    const legacyCashTotalPaise = cashRows.rows.reduce((sum, row) => sum + Number(row.amount_paise), 0);
+    return { currency: "COIN", coinScale: COIN_DISPLAY_SCALE, totalCoinUnits,
+      coinEarnings: coinRows.rows.map((row) => ({ sessionId: row.session_id, machineId: row.machine_id,
+        amountCoinUnits: Number(row.delta), currency: "COIN", coinScale: COIN_DISPLAY_SCALE,
+        status: "settled", createdAt: row.created_at.toISOString() })),
+      legacyCashTotalPaise, legacyCashEarnings: cashRows.rows.map((row) => ({ sessionId: row.session_id,
+        machineId: row.machine_id, amountPaise: Number(row.amount_paise), currency: "INR",
+        status: row.status, createdAt: row.created_at.toISOString() })) };
   });
 
   app.get("/me/sessions", async (request) => {
@@ -813,14 +970,8 @@ export async function buildServer(config: Config) {
     const user = await requireUser(request);
     return { session: await sessions.payWithCoins(uuid(request.params.id, "session ID"), user.id) };
   });
-  app.post<{ Params: { id: string } }>("/sessions/:id/payment/mock", async (request) => {
-    if (!config.mockPayments) throw new AppError(404, "Mock checkout is disabled");
-    const user = await requireUser(request);
-    const id = uuid(request.params.id, "session ID");
-    const order = await pool.query(`SELECT o.provider_order_id,o.provider FROM payment_orders o
-      JOIN sessions s ON s.id=o.session_id WHERE s.id=$1 AND s.player_id=$2`, [id, user.id]);
-    if (!order.rowCount || order.rows[0].provider !== "mock") throw new AppError(409, "Create a mock payment order first");
-    return { session: await sessions.confirmPayment(id, order.rows[0].provider_order_id, `mock_pay_${id}`) };
+  app.post<{ Params: { id: string } }>("/sessions/:id/payment/mock", async () => {
+    throw new AppError(409, "Cash and mock checkout are disabled; pay with coins or use free personal play");
   });
   app.post<{ Params: { id: string } }>("/sessions/:id/payment/free", async (request) => {
     const user = await requireUser(request);
@@ -830,20 +981,8 @@ export async function buildServer(config: Config) {
     if (!order.rowCount || order.rows[0].provider !== "free") throw new AppError(409, "Create a free play order first");
     return { session: await sessions.confirmPayment(id, order.rows[0].provider_order_id, `free_pay_${id}`) };
   });
-  app.post<{ Params: { id: string } }>("/sessions/:id/payment/verify", async (request) => {
-    const user = await requireUser(request);
-    const id = uuid(request.params.id, "session ID");
-    const body = bodyObject(request);
-    const orderId = nonempty(body.razorpay_order_id, "razorpay_order_id", 100);
-    const paymentId = nonempty(body.razorpay_payment_id, "razorpay_payment_id", 100);
-    const signature = nonempty(body.razorpay_signature, "razorpay_signature", 128);
-    const found = await pool.query(`SELECT o.provider_order_id,o.amount_paise,o.provider FROM payment_orders o
-      JOIN sessions s ON s.id=o.session_id WHERE s.id=$1 AND s.player_id=$2`, [id, user.id]);
-    if (!found.rowCount || found.rows[0].provider !== "razorpay" || found.rows[0].provider_order_id !== orderId) throw new AppError(400, "Invalid payment order");
-    if (!sessions.razorpay.validCheckoutSignature(orderId, paymentId, signature)) throw new AppError(401, "Invalid payment signature");
-    const payment = await sessions.razorpay.fetchPayment(paymentId);
-    if (!isCapturedPayment(payment, orderId, found.rows[0].amount_paise)) throw new AppError(409, "Payment is not captured for the quoted amount");
-    return { session: await sessions.confirmPayment(id, orderId, paymentId) };
+  app.post<{ Params: { id: string } }>("/sessions/:id/payment/verify", async () => {
+    throw new AppError(409, "Cash checkout is disabled; pay with coins or use free personal play");
   });
   app.post("/payments/webhook", async (request) => {
     const raw = (request as FastifyRequest & { rawBody?: Buffer }).rawBody;
@@ -895,8 +1034,9 @@ export async function buildServer(config: Config) {
     requireAdmin(request);
     const body = bodyObject(request);
     const userId = uuid(body.userId, "user ID");
-    const amountUnits = body.amountUnits;
-    if (!validCoinUnits(amountUnits)) throw new AppError(400, "Invalid amountUnits");
+    const amountUnits = body.amountCoinUnits ?? body.amountUnits;
+    if (body.amountCoinUnits !== undefined && body.amountUnits !== undefined) throw new AppError(400, "Send only amountCoinUnits");
+    if (!validCoinUnits(amountUnits) || amountUnits > 300_000) throw new AppError(400, "Invalid amountCoinUnits; operator grants are capped at 3,000 coins");
     const reason = nonempty(body.reason, "reason", 240);
     if (reason.length < 8) throw new AppError(400, "Grant reason must be at least 8 characters");
     const idempotencyKey = uuid(body.idempotencyKey, "idempotency key");
@@ -904,6 +1044,7 @@ export async function buildServer(config: Config) {
     const grantId = randomUUID();
     const result = await transaction(async (client) => {
       await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [`coin-grant:${idempotencyKey}`]);
+      await client.query("SELECT id FROM coin_treasury_accounts WHERE id=1 FOR UPDATE");
       const userRow = await client.query("SELECT id FROM users WHERE id=$1 FOR UPDATE", [userId]);
       if (!userRow.rowCount) throw new AppError(404, "User not found");
       const existing = await client.query("SELECT id,recipient_id,amount,reason,actor_token_hash FROM coin_grants WHERE idempotency_key=$1", [idempotencyKey]);
@@ -913,7 +1054,12 @@ export async function buildServer(config: Config) {
           throw new AppError(409, "Idempotency key was already used for a different grant");
         }
         const balance = await client.query("SELECT coalesce(sum(delta),0)::bigint AS balance FROM coin_ledger WHERE user_id=$1", [userId]);
-        return { grantId: row.id as string, balanceUnits: Number(balance.rows[0].balance) };
+        return { grantId: row.id as string, balanceUnits: Number(balance.rows[0].balance), treasuryBalanceCoinUnits: null as number | null };
+      }
+      const treasury = await client.query("SELECT coalesce(sum(delta),0)::bigint AS balance FROM coin_treasury_ledger");
+      const treasuryBalance = Number(treasury.rows[0].balance);
+      if (!Number.isSafeInteger(treasuryBalance) || treasuryBalance < amountUnits) {
+        throw new AppError(409, "The coin treasury is depleted; no coins were issued");
       }
       const inserted = await client.query(`INSERT INTO coin_grants(id,recipient_id,amount,reason,idempotency_key,actor_token_hash)
         VALUES($1,$2,$3,$4,$5,$6) RETURNING id`, [grantId, userId, amountUnits, reason, idempotencyKey, actorTokenHash]);
@@ -924,10 +1070,155 @@ export async function buildServer(config: Config) {
       }
       await client.query(`INSERT INTO coin_ledger(id,user_id,delta,kind,grant_id)
         VALUES($1,$2,$3,'promotional_grant',$4)`, [randomUUID(), userId, amountUnits, grantId]);
+      await client.query(`INSERT INTO coin_treasury_ledger(id,delta,kind,grant_id,idempotency_key,actor_token_hash)
+        VALUES($1,$2,'grant',$3,$4,$5)`, [randomUUID(), -amountUnits, grantId, `grant:${grantId}`, actorTokenHash]);
       const balance = await client.query("SELECT coalesce(sum(delta),0)::bigint AS balance FROM coin_ledger WHERE user_id=$1", [userId]);
-      return { grantId: inserted.rows[0].id as string, balanceUnits: Number(balance.rows[0].balance) };
+      return { grantId: inserted.rows[0].id as string, balanceUnits: Number(balance.rows[0].balance), treasuryBalanceCoinUnits: treasuryBalance - amountUnits };
     });
-    return { ...result, scale: COIN_DISPLAY_SCALE };
+    return { ...result, balanceCoinUnits: result.balanceUnits, amountCoinUnits: amountUnits,
+      currency: "COIN", coinScale: COIN_DISPLAY_SCALE, scale: COIN_DISPLAY_SCALE };
+  });
+  app.post("/admin/coin-invites", { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }, async (request, reply) => {
+    requireAdmin(request);
+    const body = bodyObject(request);
+    if (Object.keys(body).some((key) => !["email", "reason", "idempotencyKey", "expiresInHours"].includes(key))) {
+      throw new AppError(400, "Unexpected invitation field");
+    }
+    const email = nonempty(body.email, "email", 254).toLowerCase();
+    if (!EMAIL.test(email)) throw new AppError(400, "Use a valid invitee email");
+    const reason = nonempty(body.reason, "reason", 240);
+    if (reason.length < 8) throw new AppError(400, "Invitation reason must be at least 8 characters");
+    const idempotencyKey = uuid(body.idempotencyKey, "idempotency key");
+    const expiresInHours = body.expiresInHours === undefined ? 168 : int(body.expiresInHours, "expiresInHours", 1, 720);
+    const actorTokenHash = tokenHash(request.headers["x-admin-token"] as string);
+    const rawCode = token();
+    const codeHash = tokenHash(rawCode);
+    const inviteId = randomUUID();
+    const result = await transaction(async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [`coin-invite:${idempotencyKey}`]);
+      const existing = await client.query("SELECT id,invitee_email,reason,expires_at FROM coin_invites WHERE idempotency_key=$1", [idempotencyKey]);
+      if (existing.rowCount) {
+        const row = existing.rows[0];
+        if (row.invitee_email !== email || row.reason !== reason) throw new AppError(409, "Idempotency key was already used for another invitation");
+        return { id: row.id as string, expiresAt: (row.expires_at as Date).toISOString(), issued: false };
+      }
+      await client.query(`UPDATE coin_invites SET revoked_at=now() WHERE invitee_email=$1 AND claimed_by IS NULL
+        AND revoked_at IS NULL AND expires_at<=now()`, [email]);
+      const open = await client.query(`SELECT id FROM coin_invites WHERE invitee_email=$1 AND claimed_by IS NULL
+        AND revoked_at IS NULL AND expires_at>now() FOR UPDATE`, [email]);
+      if (open.rowCount) throw new AppError(409, "This participant already has an active starter invitation");
+      const inserted = await client.query(`INSERT INTO coin_invites(id,invite_code_hash,invitee_email,amount_coin_units,
+        reason,idempotency_key,actor_token_hash,expires_at)
+        VALUES($1,$2,$3,3000,$4,$5,$6,now()+($7::integer*interval '1 hour')) RETURNING expires_at`,
+        [inviteId, codeHash, email, reason, idempotencyKey, actorTokenHash, expiresInHours]);
+      return { id: inviteId, expiresAt: (inserted.rows[0].expires_at as Date).toISOString(), issued: true };
+    });
+    reply.header("Cache-Control", "no-store");
+    return { inviteId: result.id, inviteCode: result.issued ? rawCode : null,
+      inviteUrl: result.issued ? `https://p2playr.com/#invite=${encodeURIComponent(rawCode)}` : null,
+      amountCoinUnits: 3_000, currency: "COIN", coinScale: COIN_DISPLAY_SCALE,
+      expiresAt: result.expiresAt, issued: result.issued,
+      replayNote: result.issued ? null : "The previously issued code is not shown again; revoke it and issue a replacement if it was lost" };
+  });
+  app.get("/admin/coin-invites", async (request) => {
+    requireAdmin(request);
+    const rows = await pool.query(`SELECT id,invitee_email,amount_coin_units,reason,expires_at,revoked_at,claimed_by,claimed_at,created_at
+      FROM coin_invites ORDER BY created_at DESC LIMIT 200`);
+    return { invitations: rows.rows.map((row) => ({ inviteId: row.id, email: row.invitee_email,
+      amountCoinUnits: Number(row.amount_coin_units), currency: "COIN", coinScale: COIN_DISPLAY_SCALE,
+      reason: row.reason, expiresAt: row.expires_at.toISOString(), revokedAt: row.revoked_at?.toISOString() ?? null,
+      claimedBy: row.claimed_by, claimedAt: row.claimed_at?.toISOString() ?? null, createdAt: row.created_at.toISOString() })) };
+  });
+  app.post<{ Params: { id: string } }>("/admin/coin-invites/:id/revoke", async (request) => {
+    requireAdmin(request);
+    const id = uuid(request.params.id, "invitation ID");
+    const result = await pool.query(`UPDATE coin_invites SET revoked_at=now()
+      WHERE id=$1 AND claimed_by IS NULL AND revoked_at IS NULL RETURNING id`, [id]);
+    if (!result.rowCount) throw new AppError(409, "Invitation is missing, already claimed, or already revoked");
+    return { inviteId: id, revoked: true };
+  });
+  app.post("/coins/invites/redeem", { config: { rateLimit: { max: 8, timeWindow: "1 minute" } } }, async (request) => {
+    const user = await requireUser(request);
+    const body = bodyObject(request);
+    if (Object.keys(body).some((key) => key !== "code")) throw new AppError(400, "Only an invitation code is accepted");
+    const code = nonempty(body.code, "code", 64);
+    if (!/^[A-Za-z0-9_-]{43}$/.test(code)) throw new AppError(400, "Invalid invitation code");
+    const codeHash = tokenHash(code);
+    const idempotencyKey = randomUUID();
+    const result = await transaction(async (client) => {
+      await client.query("SELECT id FROM coin_treasury_accounts WHERE id=1 FOR UPDATE");
+      const recipient = await client.query("SELECT id,email FROM users WHERE id=$1 FOR UPDATE", [user.id]);
+      if (!recipient.rowCount) throw new AppError(401, "Sign in again to claim starter coins");
+      const inviteRows = await client.query(`SELECT * FROM coin_invites WHERE invite_code_hash=$1 FOR UPDATE`, [codeHash]);
+      const invite = inviteRows.rows[0];
+      if (!invite) throw new AppError(404, "Invitation code not found");
+      if (invite.claimed_by) {
+        if (invite.claimed_by !== user.id) throw new AppError(409, "Invitation was already claimed");
+        const prior = await client.query("SELECT id,amount FROM coin_grants WHERE invite_id=$1", [invite.id]);
+        const balance = await client.query("SELECT coalesce(sum(delta),0)::bigint AS balance FROM coin_ledger WHERE user_id=$1", [user.id]);
+        return { grantId: prior.rows[0].id as string, amountCoinUnits: Number(prior.rows[0].amount),
+          balanceCoinUnits: Number(balance.rows[0].balance), replayed: true };
+      }
+      if (invite.revoked_at) throw new AppError(409, "Invitation was revoked");
+      if (new Date(invite.expires_at).getTime() <= Date.now()) throw new AppError(410, "Invitation has expired");
+      if (String(recipient.rows[0].email).toLowerCase() !== invite.invitee_email) {
+        throw new AppError(403, "Invitation was issued to a different email address");
+      }
+      const priorClaim = await client.query("SELECT id FROM coin_invites WHERE claimed_by=$1", [user.id]);
+      if (priorClaim.rowCount) throw new AppError(409, "Starter coins were already claimed for this account");
+      const amountCoinUnits = Number(invite.amount_coin_units);
+      const treasury = await client.query("SELECT coalesce(sum(delta),0)::bigint AS balance FROM coin_treasury_ledger");
+      const treasuryBalance = Number(treasury.rows[0].balance);
+      if (!Number.isSafeInteger(treasuryBalance) || treasuryBalance < amountCoinUnits) {
+        throw new AppError(409, "The starter coin pool is depleted; no coins were issued");
+      }
+      const grantId = randomUUID();
+      await client.query(`INSERT INTO coin_grants(id,recipient_id,amount,reason,idempotency_key,actor_token_hash,source,invite_id)
+        VALUES($1,$2,$3,$4,$5,$6,'invite',$7)`, [grantId, user.id, amountCoinUnits, invite.reason, invite.id, invite.actor_token_hash, invite.id]);
+      await client.query(`INSERT INTO coin_ledger(id,user_id,delta,kind,grant_id)
+        VALUES($1,$2,$3,'promotional_grant',$4)`, [randomUUID(), user.id, amountCoinUnits, grantId]);
+      await client.query(`INSERT INTO coin_treasury_ledger(id,delta,kind,grant_id,idempotency_key,actor_token_hash)
+        VALUES($1,$2,'grant',$3,$4,$5)`, [randomUUID(), -amountCoinUnits, grantId, `grant:${grantId}`, invite.actor_token_hash]);
+      await client.query("UPDATE coin_invites SET claimed_by=$2,claimed_at=now() WHERE id=$1", [invite.id, user.id]);
+      const balance = await client.query("SELECT coalesce(sum(delta),0)::bigint AS balance FROM coin_ledger WHERE user_id=$1", [user.id]);
+      return { grantId, amountCoinUnits, balanceCoinUnits: Number(balance.rows[0].balance), replayed: false };
+    });
+    return { claimed: true, ...result, currency: "COIN", coinScale: COIN_DISPLAY_SCALE };
+  });
+  app.get("/admin/coins/reconciliation", async (request) => {
+    requireAdmin(request);
+    const snapshot = await pool.query(`WITH
+      user_totals AS (SELECT coalesce(sum(delta),0)::numeric AS units FROM coin_ledger),
+      treasury_totals AS (SELECT coalesce(sum(delta),0)::numeric AS units FROM coin_treasury_ledger),
+      seed_totals AS (SELECT coalesce(sum(delta),0)::numeric AS units FROM coin_treasury_ledger WHERE kind='seed'),
+      session_totals AS (
+        SELECT s.id,
+          coalesce(sum(-l.delta) FILTER (WHERE l.kind='session_spend'),0) AS held,
+          coalesce(sum(l.delta) FILTER (WHERE l.kind IN ('session_refund','session_earn')),0) +
+            coalesce((SELECT sum(t.delta) FROM coin_treasury_ledger t WHERE t.session_id=s.id AND t.kind='session_fee'),0) AS credited
+        FROM sessions s LEFT JOIN coin_ledger l ON l.session_id=s.id
+        WHERE s.currency_code='COIN' GROUP BY s.id
+      ),
+      outstanding_totals AS (
+        SELECT coalesce(sum(greatest(held-credited,0)),0)::numeric AS units,
+          count(*) FILTER (WHERE held>credited)::integer AS sessions FROM session_totals
+      )
+      SELECT user_totals.units AS users, treasury_totals.units AS treasury,
+        seed_totals.units AS seed, outstanding_totals.units AS outstanding,
+        outstanding_totals.sessions AS outstanding_sessions
+      FROM user_totals CROSS JOIN treasury_totals CROSS JOIN seed_totals CROSS JOIN outstanding_totals`);
+    const userBalanceCoinUnits = Number(snapshot.rows[0].users);
+    const treasuryBalanceCoinUnits = Number(snapshot.rows[0].treasury);
+    const outstandingReservationCoinUnits = Number(snapshot.rows[0].outstanding);
+    const seedCoinUnits = Number(snapshot.rows[0].seed);
+    const totalSupplyCoinUnits = userBalanceCoinUnits + treasuryBalanceCoinUnits + outstandingReservationCoinUnits;
+    if (![userBalanceCoinUnits, treasuryBalanceCoinUnits, outstandingReservationCoinUnits, seedCoinUnits, totalSupplyCoinUnits].every(Number.isSafeInteger)) {
+      throw new Error("Coin supply reconciliation exceeds the supported integer range");
+    }
+    return { currency: "COIN", coinScale: COIN_DISPLAY_SCALE, seedCoinUnits,
+      userBalanceCoinUnits, treasuryBalanceCoinUnits, outstandingReservationCoinUnits,
+      totalSupplyCoinUnits, discrepancyCoinUnits: totalSupplyCoinUnits - seedCoinUnits,
+      unreconciledSessionCount: Number(snapshot.rows[0].outstanding_sessions), reconciles: totalSupplyCoinUnits === seedCoinUnits };
   });
   app.post<{ Params: { id: string } }>("/admin/games/:id/clear", async (request) => {
     requireAdmin(request);
@@ -938,6 +1229,34 @@ export async function buildServer(config: Config) {
       WHERE id=$1 RETURNING id,title,rights_status`, [id, evidence]);
     if (!found.rowCount) throw new AppError(404, "Game not found");
     return { game: found.rows[0] };
+  });
+  app.post<{ Params: { id: string } }>("/admin/games/:id/reference-price", async (request) => {
+    requireAdmin(request);
+    const id = uuid(request.params.id, "game ID");
+    const body = bodyObject(request);
+    if (Object.keys(body).some((key) => !["gameReferencePriceCoinUnits", "reason"].includes(key)) ||
+        !Object.prototype.hasOwnProperty.call(body, "gameReferencePriceCoinUnits")) {
+      throw new AppError(400, "Provide gameReferencePriceCoinUnits and reason");
+    }
+    const amount = body.gameReferencePriceCoinUnits === null ? null :
+      int(body.gameReferencePriceCoinUnits, "gameReferencePriceCoinUnits", 0, 1_000_000_000);
+    const reason = nonempty(body.reason, "reason", 240);
+    if (reason.length < 8) throw new AppError(400, "Review reason must be at least 8 characters");
+    const actorTokenHash = tokenHash(request.headers["x-admin-token"] as string);
+    const updated = await transaction(async (client) => {
+      const game = await client.query(`UPDATE games SET reference_price_coin_units=$2,reference_price_status='reviewed',
+        reference_price_reviewed_by=NULL,reference_price_reviewed_by_token_hash=$3,reference_price_reviewed_at=now()
+        WHERE id=$1 RETURNING id,title,reference_price_coin_units,reference_price_status,reference_price_reviewed_at`,
+        [id, amount, actorTokenHash]);
+      if (!game.rowCount) throw new AppError(404, "Game not found");
+      await client.query(`INSERT INTO game_reference_price_events(id,game_id,reference_price_coin_units,reason,actor_token_hash)
+        VALUES($1,$2,$3,$4,$5)`, [randomUUID(), id, amount, reason, actorTokenHash]);
+      return game.rows[0];
+    });
+    return { game: { id: updated.id, title: updated.title,
+      gameReferencePriceCoinUnits: updated.reference_price_coin_units === null ? null : Number(updated.reference_price_coin_units),
+      gameReferencePriceStatus: updated.reference_price_status,
+      reviewedAt: updated.reference_price_reviewed_at.toISOString(), currency: "COIN", coinScale: COIN_DISPLAY_SCALE } };
   });
   app.post<{ Params: { userId: string } }>("/admin/hosts/:userId/payout-account", async (request) => {
     requireAdmin(request);
@@ -1258,6 +1577,10 @@ export async function buildServer(config: Config) {
             AND (m.last_seen IS NULL OR m.last_seen<now()-interval '30 seconds') THEN 'host_disconnected'
           WHEN s.status='active' AND s.active_at + s.reserved_minutes * interval '1 minute'<now() THEN 'time_limit'
           WHEN s.status IN ('payment_confirmed','host_connected','game_launched','player_connected')
+            AND s.currency_code='COIN' AND s.startup_expires_at IS NOT NULL
+            AND s.startup_expires_at<now() THEN 'startup_timeout'
+          WHEN s.status IN ('payment_confirmed','host_connected','game_launched','player_connected')
+            AND coalesce(s.currency_code,'INR')<>'COIN'
             AND s.updated_at<now()-interval '2 minutes' THEN 'startup_timeout'
         END AS reason
         FROM sessions s JOIN machines m ON m.id=s.machine_id

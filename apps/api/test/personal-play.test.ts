@@ -110,7 +110,7 @@ integration("owner-only game stays hidden, reserves free and rejects other accou
     const reserve = await app.inject({ method: "POST", url: "/sessions/reserve",
       headers: { cookie: owner.cookie }, payload: { installationId, minutes: 15 } });
     assert.equal(reserve.statusCode, 201, reserve.body);
-    assert.equal(reserve.json().quote.amountPaise, 0); sessionId = reserve.json().session.id;
+    assert.equal(reserve.json().quote.amountCoinUnits, 0); sessionId = reserve.json().session.id;
     const ownerHistory = await app.inject({ method: "GET", url: "/me/sessions", headers: { cookie: owner.cookie } });
     assert.ok(ownerHistory.json().sessions.some((item: { id: string }) => item.id === sessionId));
     const strangerHistory = await app.inject({ method: "GET", url: "/me/sessions", headers: { cookie: stranger.cookie } });

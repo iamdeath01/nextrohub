@@ -3,14 +3,12 @@ import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { buildServer } from "../src/server.js";
 import { configFromEnv } from "../src/config.js";
-import { SessionService } from "../src/sessions.js";
 import { assertIntegrationDatabaseIsolated, pool } from "../src/db.js";
 import WebSocket from "ws";
 
 const integration = process.env.P2PLAY_INTEGRATION_DB === "1" ? test : test.skip;
-const DEMO_ID = randomUUID();
 
-integration("PostgreSQL free demo, paid mock proration, rights gate and host fault", async () => {
+integration("PostgreSQL coin-only public quotes, free own-PC sessions, rights gates, and WebSocket lifecycle", async () => {
   await assertIntegrationDatabaseIsolated();
   const config = configFromEnv({ ...process.env, NODE_ENV: "test", MOCK_PAYMENTS: "true", PLAYER_RECONNECT_GRACE_MS: "100",
     CLOUDFLARE_TURN_KEY_ID: "", CLOUDFLARE_TURN_API_TOKEN: "" });
@@ -20,7 +18,10 @@ integration("PostgreSQL free demo, paid mock proration, rights gate and host fau
   assert.ok(address && typeof address !== "string");
   const wsBase = `ws://127.0.0.1:${address.port}`;
   const suffix = randomUUID().slice(0, 8);
-  let hostId = "", playerId = "", machineId = "", paidGameId = "";
+  const gameId = randomUUID();
+  const pendingGameId = randomUUID();
+  let hostId = "", playerId = "", machineId = "", personalGameId = "";
+  let sessionId = "", publicSessionId = "";
   let hostWs: WebSocket | null = null, playerWs: WebSocket | null = null;
   try {
     const register = async (name: string) => {
@@ -32,48 +33,78 @@ integration("PostgreSQL free demo, paid mock proration, rights gate and host fau
     const host = await register("host"); hostId = host.user.id;
     const player = await register("player"); playerId = player.user.id;
     const machine = await app.inject({ method: "POST", url: "/host/machines", headers: { cookie: host.cookie },
-      payload: { name: "Campus PC", gpu: "NVIDIA RTX 4060", basePricePerHourPaise: 2500 } });
+      payload: { name: "Campus PC", gpu: "NVIDIA RTX 4060", baseRateCoinUnitsPerHour: 2500 } });
     assert.equal(machine.statusCode, 201, machine.body);
     machineId = machine.json().machine.id;
     const agentToken = machine.json().agentToken as string;
-    await pool.query(`INSERT INTO games(id,title,rights_status,is_demo_free,rights_evidence_url,cleared_at)
-      VALUES($1,'Integration free fixture','cleared',true,'integration-test-only',now())`, [DEMO_ID]);
     const agentHeaders = { authorization: `Bearer ${agentToken}` };
-    const demoInstall = await app.inject({ method: "POST", url: `/host/machines/${machineId}/installations`,
-      headers: agentHeaders, payload: { gameId: DEMO_ID, type: "executable", enabled: true } });
-    assert.equal(demoInstall.statusCode, 201, demoInstall.body);
-    const demoInstallationId = demoInstall.json().installation.id as string;
-    await app.inject({ method: "PATCH", url: `/host/machines/${machineId}`, headers: agentHeaders,
-      payload: { hostingEnabled: true } });
-    const agentStatus = async () => app.inject({ method: "GET",
-      url: `/host/machines/${machineId}/agent-status`, headers: agentHeaders });
-    assert.equal((await agentStatus()).json().hostingEnabled, true);
-    assert.equal((await app.inject({ method: "GET",
-      url: `/host/machines/${machineId}/agent-status` })).statusCode, 401);
-    await app.inject({ method: "PATCH", url: `/host/machines/${machineId}`, headers: agentHeaders,
-      payload: { hostingEnabled: false } });
-    assert.equal((await agentStatus()).json().hostingEnabled, false);
-    await app.inject({ method: "PATCH", url: `/host/machines/${machineId}`, headers: agentHeaders,
-      payload: { hostingEnabled: true } });
+    await pool.query(`INSERT INTO games(id,title,rights_status,is_demo_free,rights_evidence_url,cleared_at)
+      VALUES($1,'Integration free fixture','cleared',true,'integration-test-only',now())`, [gameId]);
+    const publicInstall = await app.inject({ method: "POST", url: `/host/machines/${machineId}/installations`,
+      headers: agentHeaders, payload: { gameId, type: "executable", enabled: true } });
+    assert.equal(publicInstall.statusCode, 201, publicInstall.body);
+    const publicInstallationId = publicInstall.json().installation.id as string;
+    await pool.query("INSERT INTO games(id,title,rights_status) VALUES($1,$2,'pending')", [pendingGameId, `Pending game ${suffix}`]);
+    const pendingInstall = await app.inject({ method: "POST", url: `/host/machines/${machineId}/installations`,
+      headers: agentHeaders, payload: { gameId: pendingGameId, type: "executable", enabled: true } });
+    assert.equal(pendingInstall.statusCode, 201, pendingInstall.body);
+    await app.inject({ method: "PATCH", url: `/host/machines/${machineId}`, headers: agentHeaders, payload: { hostingEnabled: true } });
     await app.inject({ method: "POST", url: `/host/machines/${machineId}/heartbeat`, headers: agentHeaders, payload: {} });
+
     const catalog = await app.inject({ method: "GET", url: "/games" });
     assert.equal(catalog.statusCode, 200, catalog.body);
-    assert.ok(catalog.json().games.find((game: any) => game.id === DEMO_ID)?.availableHosts >= 1);
-    const hosts = await app.inject({ method: "GET", url: `/games/${DEMO_ID}/hosts` });
-    assert.ok(hosts.json().hosts.some((item: any) => item.machineId === machineId));
-    const demoReservation = await app.inject({ method: "POST", url: "/sessions/reserve", headers: { cookie: player.cookie },
-      payload: { installationId: demoInstallationId, minutes: 15 } });
-    assert.equal(demoReservation.statusCode, 201, demoReservation.body);
-    assert.equal(demoReservation.json().quote.amountPaise, 0);
-    const demoSessionId = demoReservation.json().session.id as string;
-    const duplicate = await app.inject({ method: "POST", url: "/sessions/reserve", headers: { cookie: player.cookie },
-      payload: { installationId: demoInstallationId, minutes: 15 } });
-    assert.equal(duplicate.statusCode, 409);
-    const demoOrder = await app.inject({ method: "POST", url: `/sessions/${demoSessionId}/payment/order`, headers: { cookie: player.cookie } });
-    assert.equal(demoOrder.json().mode, "free");
-    const free = await app.inject({ method: "POST", url: `/sessions/${demoSessionId}/payment/free`, headers: { cookie: player.cookie } });
-    assert.equal(free.statusCode, 200, free.body);
-    assert.equal(free.json().session.status, "payment_confirmed");
+    assert.ok(catalog.json().games.find((game: any) => game.id === gameId)?.availableHosts >= 1);
+    const hostList = await app.inject({ method: "GET", url: `/games/${gameId}/hosts` });
+    const listedHost = hostList.json().hosts.find((item: any) => item.machineId === machineId);
+    assert.ok(listedHost);
+    assert.equal(listedHost.rateCoinUnitsPerHour, 2500);
+    assert.equal(listedHost.baseRateCoinUnitsPerHour, 2500);
+    assert.equal(listedHost.currency, "COIN");
+
+    const pendingReservation = await app.inject({ method: "POST", url: "/sessions/reserve", headers: { cookie: player.cookie },
+      payload: { installationId: pendingInstall.json().installation.id, minutes: 15 } });
+    assert.equal(pendingReservation.statusCode, 403);
+    const publicReservation = await app.inject({ method: "POST", url: "/sessions/reserve", headers: { cookie: player.cookie },
+      payload: { installationId: publicInstallationId, minutes: 15 } });
+    assert.equal(publicReservation.statusCode, 201, publicReservation.body);
+    publicSessionId = publicReservation.json().session.id;
+    assert.equal(publicReservation.json().quote.currency, "COIN");
+    assert.equal(publicReservation.json().quote.hardwareBaseCoinUnitsPerHour, 2500);
+    assert.ok(publicReservation.json().quote.amountCoinUnits > 0,
+      "a free title does not erase compute cost on another account's PC");
+    const cashOrder = await app.inject({ method: "POST", url: `/sessions/${publicSessionId}/payment/order`, headers: { cookie: player.cookie } });
+    assert.equal(cashOrder.statusCode, 409);
+    assert.match(cashOrder.json().error, /Cash checkout is disabled/);
+    const legacyMock = await app.inject({ method: "POST", url: `/sessions/${publicSessionId}/payment/mock`, headers: { cookie: player.cookie } });
+    assert.equal(legacyMock.statusCode, 409);
+    const noWalletPayment = await app.inject({ method: "POST", url: `/sessions/${publicSessionId}/payment/coins`, headers: { cookie: player.cookie }, payload: {} });
+    assert.equal(noWalletPayment.statusCode, 402);
+    const cancelPublic = await app.inject({ method: "POST", url: `/sessions/${publicSessionId}/end`, headers: { cookie: player.cookie }, payload: {} });
+    assert.equal(cancelPublic.statusCode, 200, cancelPublic.body);
+    assert.equal(cancelPublic.json().session.status, "usage_finalized");
+    assert.equal(cancelPublic.json().session.currency, "COIN");
+    const noCashOrder = await pool.query("SELECT id FROM payment_orders WHERE session_id=$1", [publicSessionId]);
+    assert.equal(noCashOrder.rowCount, 0);
+
+    const personal = await app.inject({ method: "POST", url: "/me/games", headers: { cookie: host.cookie },
+      payload: { title: `Personal free game ${suffix}` } });
+    assert.equal(personal.statusCode, 201, personal.body);
+    personalGameId = personal.json().game.id;
+    const personalInstall = await app.inject({ method: "POST", url: `/host/machines/${machineId}/installations`,
+      headers: agentHeaders, payload: { gameId: personalGameId, type: "executable", enabled: true } });
+    assert.equal(personalInstall.statusCode, 201, personalInstall.body);
+    const personalInstallationId = personalInstall.json().installation.id as string;
+    const freeReserve = await app.inject({ method: "POST", url: "/sessions/reserve", headers: { cookie: host.cookie },
+      payload: { installationId: personalInstallationId, minutes: 15 } });
+    assert.equal(freeReserve.statusCode, 201, freeReserve.body);
+    sessionId = freeReserve.json().session.id;
+    assert.equal(freeReserve.json().quote.amountCoinUnits, 0, "the machine owner can play their personal game free");
+    const freeOrder = await app.inject({ method: "POST", url: `/sessions/${sessionId}/payment/order`, headers: { cookie: host.cookie } });
+    assert.equal(freeOrder.statusCode, 200);
+    assert.equal(freeOrder.json().mode, "free");
+    const freePayment = await app.inject({ method: "POST", url: `/sessions/${sessionId}/payment/free`, headers: { cookie: host.cookie } });
+    assert.equal(freePayment.statusCode, 200, freePayment.body);
+
     const queryOnlyClose = await new Promise<number>((resolve, reject) => {
       const queryOnly = new WebSocket(`${wsBase}/ws/host?machineId=${machineId}&token=${agentToken}`);
       const timer = setTimeout(() => { queryOnly.terminate(); reject(new Error("Query-token connection stayed open")); }, 2000);
@@ -81,123 +112,66 @@ integration("PostgreSQL free demo, paid mock proration, rights gate and host fau
       queryOnly.once("error", (error) => { clearTimeout(timer); reject(error); });
     });
     assert.equal(queryOnlyClose, 1008);
-    hostWs = new WebSocket(`${wsBase}/ws/host?machineId=${machineId}`, {
-      headers: { Authorization: `Bearer ${agentToken}` }
-    });
+    hostWs = new WebSocket(`${wsBase}/ws/host?machineId=${machineId}`, { headers: { Authorization: `Bearer ${agentToken}` } });
     const hostSignals: any[] = [];
     hostWs.on("message", (data) => hostSignals.push(JSON.parse(data.toString())));
     await new Promise<void>((resolve, reject) => { hostWs!.once("open", resolve); hostWs!.once("error", reject); });
     await waitFor(() => hostSignals.some((message) => message.type === "session_start"));
-    assert.equal(hostSignals.find((message) => message.type === "session_start").payload.installationId, demoInstallationId);
-    playerWs = new WebSocket(`${wsBase}/ws/player?sessionId=${demoSessionId}`, {
-      headers: { Cookie: player.cookie.split(";")[0], Origin: "http://localhost:3000" }
+    assert.equal(hostSignals.find((message) => message.type === "session_start").payload.installationId, personalInstallationId);
+    playerWs = new WebSocket(`${wsBase}/ws/player?sessionId=${sessionId}`, {
+      headers: { Cookie: host.cookie.split(";")[0], Origin: "http://localhost:3000" }
     });
     const playerSignals: any[] = [];
     playerWs.on("message", (data) => playerSignals.push(JSON.parse(data.toString())));
     await new Promise<void>((resolve, reject) => { playerWs!.once("open", resolve); playerWs!.once("error", reject); });
-    playerWs.send(JSON.stringify({ type: "offer", sessionId: demoSessionId, payload: { sdp: "offer-sdp" } }));
+    playerWs.send(JSON.stringify({ type: "offer", sessionId, payload: { sdp: "offer-sdp" } }));
     await waitFor(() => hostSignals.some((message) => message.type === "offer"));
-    hostWs.send(JSON.stringify({ type: "answer", sessionId: demoSessionId, payload: { sdp: "answer-sdp" } }));
+    hostWs.send(JSON.stringify({ type: "answer", sessionId, payload: { sdp: "answer-sdp" } }));
     await waitFor(() => playerSignals.some((message) => message.type === "answer"));
     assert.equal(playerSignals.find((message) => message.type === "answer").payload.sdp, "answer-sdp");
     for (const status of ["host_connected", "game_launched", "player_connected"]) {
-      hostWs.send(JSON.stringify({ type: "status", sessionId: demoSessionId, payload: { status } }));
+      hostWs.send(JSON.stringify({ type: "status", sessionId, payload: { status } }));
       await waitFor(() => hostSignals.some((message) => message.type === "session_status" && message.payload.status === status));
     }
-    hostWs.send(JSON.stringify({ type: "status", sessionId: demoSessionId, payload: { status: "active" } }));
+    hostWs.send(JSON.stringify({ type: "status", sessionId, payload: { status: "active" } }));
     await new Promise((resolve) => setTimeout(resolve, 100));
-    const beforePlayback = await app.inject({ method: "GET", url: `/sessions/${demoSessionId}`, headers: { cookie: player.cookie } });
+    const beforePlayback = await app.inject({ method: "GET", url: `/sessions/${sessionId}`, headers: { cookie: host.cookie } });
     assert.equal(beforePlayback.json().session.status, "player_connected");
-    playerWs.send(JSON.stringify({ type: "playback_ready", sessionId: demoSessionId, payload: {} }));
+    playerWs.send(JSON.stringify({ type: "playback_ready", sessionId, payload: {} }));
     await waitFor(() => playerSignals.some((message) => message.type === "session_status" && message.payload.status === "active"));
     const activeSignal = playerSignals.find((message) => message.type === "session_status" && message.payload.status === "active");
-    assert.equal(typeof activeSignal.payload.activeAt, "string", "active status carries the authoritative timer anchor");
-    assert.equal(activeSignal.payload.startedAt, activeSignal.payload.activeAt, "legacy startedAt agrees with the billing anchor");
-    assert.equal(activeSignal.payload.playbackReadyAt, activeSignal.payload.activeAt, "playback readiness is anchored with activation");
-    hostWs.send(JSON.stringify({ type: "transport_failed", sessionId: demoSessionId, payload: { reason: "peer_failed" } }));
+    assert.equal(typeof activeSignal.payload.activeAt, "string");
+    assert.equal(activeSignal.payload.startedAt, activeSignal.payload.activeAt);
+    assert.equal(activeSignal.payload.playbackReadyAt, activeSignal.payload.activeAt);
+    hostWs.send(JSON.stringify({ type: "transport_failed", sessionId, payload: { reason: "peer_failed" } }));
     await waitFor(() => playerSignals.some((message) => message.type === "transport_failed"));
     assert.equal(playerSignals.find((message) => message.type === "transport_failed").payload.reason, "peer_failed");
-    const recoverable = await app.inject({ method: "GET", url: `/sessions/${demoSessionId}`, headers: { cookie: player.cookie } });
-    assert.ok(["payment_confirmed", "game_launched", "player_connected", "active"].includes(recoverable.json().session.status));
     const overflowClose = new Promise<number>((resolve) => playerWs!.once("close", (code) => resolve(code)));
-    for (let i = 0; i < 40; i++) playerWs.send(JSON.stringify({ type: "offer", sessionId: demoSessionId, payload: { sdp: `offer-${i}` } }));
+    for (let i = 0; i < 40; i++) playerWs.send(JSON.stringify({ type: "offer", sessionId, payload: { sdp: `offer-${i}` } }));
     assert.equal(await overflowClose, 1008, "unbounded player signal queue is refused");
     playerWs = null;
     await waitForAsync(async () => {
-      const response = await app.inject({ method: "GET", url: `/sessions/${demoSessionId}`, headers: { cookie: player.cookie } });
+      const response = await app.inject({ method: "GET", url: `/sessions/${sessionId}`, headers: { cookie: host.cookie } });
       return response.json().session.endReason === "player_end" && response.json().session.status === "settled";
     });
     hostWs.close(); hostWs = null;
-    const disconnected = await app.inject({ method: "GET", url: `/sessions/${demoSessionId}`, headers: { cookie: player.cookie } });
+    const disconnected = await app.inject({ method: "GET", url: `/sessions/${sessionId}`, headers: { cookie: host.cookie } });
     assert.equal(disconnected.json().session.endReason, "player_end");
     assert.equal(disconnected.json().session.status, "settled");
-
-    paidGameId = randomUUID();
-    await pool.query("INSERT INTO games(id,title,rights_status,rights_evidence_url,cleared_at) VALUES($1,$2,'cleared','integration-test-only',now())", [paidGameId, `Test game ${suffix}`]);
-    const paidInstall = await app.inject({ method: "POST", url: `/host/machines/${machineId}/installations`,
-      headers: agentHeaders, payload: { gameId: paidGameId, type: "executable", enabled: true } });
-    assert.equal(paidInstall.statusCode, 201, paidInstall.body);
-    const paidInstallationId = paidInstall.json().installation.id as string;
-    const pendingGameId = randomUUID();
-    await pool.query("INSERT INTO games(id,title,rights_status) VALUES($1,$2,'pending')", [pendingGameId, `Pending game ${suffix}`]);
-    const pendingInstall = await app.inject({ method: "POST", url: `/host/machines/${machineId}/installations`,
-      headers: agentHeaders, payload: { gameId: pendingGameId, type: "executable", enabled: true } });
-    const pendingReservation = await app.inject({ method: "POST", url: "/sessions/reserve", headers: { cookie: player.cookie },
-      payload: { installationId: pendingInstall.json().installation.id, minutes: 15 } });
-    assert.equal(pendingReservation.statusCode, 403);
-    const paidReserve = await app.inject({ method: "POST", url: "/sessions/reserve", headers: { cookie: player.cookie },
-      payload: { installationId: paidInstallationId, minutes: 15 } });
-    assert.equal(paidReserve.statusCode, 201, paidReserve.body);
-    const paidSessionId = paidReserve.json().session.id as string;
-    const paidOrder = await app.inject({ method: "POST", url: `/sessions/${paidSessionId}/payment/order`, headers: { cookie: player.cookie } });
-    assert.equal(paidOrder.json().mode, "mock");
-    const paid = await app.inject({ method: "POST", url: `/sessions/${paidSessionId}/payment/mock`, headers: { cookie: player.cookie } });
-    assert.equal(paid.statusCode, 200, paid.body);
-    const replay = await app.inject({ method: "POST", url: `/sessions/${paidSessionId}/payment/mock`, headers: { cookie: player.cookie } });
-    assert.equal(replay.json().session.id, paidSessionId);
-    const service = new SessionService(config);
-    for (const status of ["host_connected", "game_launched", "player_connected"] as const) {
-      await service.advance(paidSessionId, machineId, status);
-    }
-    await assert.rejects(service.advance(paidSessionId, machineId, "active"), (error: any) => error.statusCode === 409);
-    await service.markPlaybackReady(paidSessionId, playerId);
-    await pool.query("UPDATE sessions SET active_at=now()-interval '5 minutes' WHERE id=$1", [paidSessionId]);
-    const ended = await app.inject({ method: "POST", url: `/sessions/${paidSessionId}/end`, headers: { cookie: player.cookie }, payload: {} });
-    assert.equal(ended.statusCode, 200, ended.body);
-    assert.ok([208, 209].includes(ended.json().session.chargeAmountPaise));
-    assert.equal(ended.json().session.refundAmountPaise,
-      ended.json().session.prepayAmountPaise - ended.json().session.chargeAmountPaise);
-    const earning = await pool.query("SELECT amount_paise,status FROM earnings WHERE session_id=$1", [paidSessionId]);
-    assert.equal(earning.rows[0].amount_paise, ended.json().session.chargeAmountPaise);
-    assert.equal(earning.rows[0].status, "mock");
-
-    const faultReserve = await app.inject({ method: "POST", url: "/sessions/reserve", headers: { cookie: player.cookie },
-      payload: { installationId: paidInstallationId, minutes: 15 } });
-    assert.equal(faultReserve.statusCode, 201, faultReserve.body);
-    const faultId = faultReserve.json().session.id as string;
-    await app.inject({ method: "POST", url: `/sessions/${faultId}/payment/order`, headers: { cookie: player.cookie } });
-    await app.inject({ method: "POST", url: `/sessions/${faultId}/payment/mock`, headers: { cookie: player.cookie } });
-    const fault = await app.inject({ method: "POST", url: `/sessions/${faultId}/end`, headers: agentHeaders,
-      payload: { reason: "host_fault" } });
-    assert.equal(fault.json().session.chargeAmountPaise, 0);
-    assert.equal(fault.json().session.refundAmountPaise, fault.json().session.prepayAmountPaise);
-    const noPayout = await pool.query("SELECT session_id FROM earnings WHERE session_id=$1", [faultId]);
-    assert.equal(noPayout.rowCount, 0);
   } finally {
     playerWs?.close(); hostWs?.close();
-    if (playerId) {
-      await pool.query("DELETE FROM earnings WHERE owner_id=$1", [hostId]);
-      await pool.query("DELETE FROM payment_orders WHERE session_id IN (SELECT id FROM sessions WHERE player_id=$1)", [playerId]);
-      await pool.query("DELETE FROM sessions WHERE player_id=$1", [playerId]);
+    const sessionIds = [sessionId, publicSessionId].filter(Boolean);
+    if (sessionIds.length) {
+      await pool.query("DELETE FROM payment_orders WHERE session_id=ANY($1::uuid[])", [sessionIds]);
+      await pool.query("DELETE FROM sessions WHERE id=ANY($1::uuid[])", [sessionIds]);
     }
-    if (machineId) {
-      await pool.query("DELETE FROM installations WHERE machine_id=$1", [machineId]);
-      await pool.query("DELETE FROM machines WHERE id=$1", [machineId]);
-    }
-    await pool.query("DELETE FROM games WHERE id=$1 OR title IN ($2,$3)", [DEMO_ID, `Test game ${suffix}`, `Pending game ${suffix}`]);
+    if (machineId) await pool.query("DELETE FROM installations WHERE machine_id=$1", [machineId]);
+    if (personalGameId) await pool.query("DELETE FROM games WHERE id=$1", [personalGameId]);
+    await pool.query("DELETE FROM games WHERE id=$1 OR id=$2", [gameId, pendingGameId]);
+    if (machineId) await pool.query("DELETE FROM machines WHERE id=$1", [machineId]);
     if (hostId || playerId) {
-      await pool.query("DELETE FROM auth_sessions WHERE user_id IN ($1,$2)", [hostId || null, playerId || null]);
-      await pool.query("DELETE FROM users WHERE id IN ($1,$2)", [hostId || null, playerId || null]);
+      await pool.query("DELETE FROM auth_sessions WHERE user_id=ANY($1::uuid[])", [[hostId, playerId].filter(Boolean)]);
+      await pool.query("DELETE FROM users WHERE id=ANY($1::uuid[])", [[hostId, playerId].filter(Boolean)]);
     }
     await app.close();
   }

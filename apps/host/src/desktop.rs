@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::runtime::Handle;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
@@ -22,14 +22,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowTextW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetTimer,
     SetWindowTextW, ShowWindow, TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW,
     CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_PASSWORD, HMENU, LBS_NOINTEGRALHEIGHT,
-    LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, MSG, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_DESTROY, WM_TIMER, WNDCLASSW, WS_CHILD, WS_EX_CLIENTEDGE,
+    LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, MSG, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
+    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_TIMER, WNDCLASSW, WS_CHILD, WS_EX_CLIENTEDGE,
     WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
-const ID_API: i32 = 101;
-const ID_MACHINE: i32 = 102;
-const ID_TOKEN: i32 = 103;
 const ID_PAIR: i32 = 104;
 const ID_SCAN: i32 = 105;
 const ID_DISCOVERED: i32 = 106;
@@ -48,6 +45,10 @@ const ID_LAUNCH_ARGS: i32 = 118;
 const ID_WINDOW_PROCESS: i32 = 119;
 const ID_CHECK_PC: i32 = 120;
 const ID_INSTALL_FFMPEG: i32 = 121;
+const ID_MANUAL_CONNECT: i32 = 122;
+const ID_ADVANCED: i32 = 123;
+const ID_PAIR_CODE: i32 = 124;
+const ID_USE_CUSTOM: i32 = 125;
 const TIMER_ID: usize = 7;
 
 #[derive(Debug)]
@@ -57,31 +58,52 @@ enum Completion {
     Added(std::result::Result<String, String>),
     TestDone(String),
     Prerequisites(String),
-    FfmpegInstallDone(String),
+    NeedVideoComponent(Option<PendingOperation>),
+    FfmpegInstallDone {
+        result: std::result::Result<String, String>,
+        resume: Option<PendingOperation>,
+    },
     ServeStarted(Result<(), String>),
     Stopped(Result<(), String>),
 }
 
-#[derive(Clone)]
+#[derive(Debug)]
+enum PendingOperation {
+    Host,
+    Test(LocalGame),
+}
+
+#[derive(Clone, Debug)]
 struct LocalGame {
     id: String,
     title: String,
     exe: PathBuf,
+    launch_strategy: config::LaunchStrategy,
+    install_root: Option<PathBuf>,
 }
 
 struct GuiState {
     hwnd: HWND,
     dpi: u32,
-    legacy_api_alias: Option<String>,
     controls: HashMap<i32, HWND>,
     tx: Sender<Completion>,
     rx: Receiver<Completion>,
     runtime: Handle,
     discovered: Vec<DetectedGame>,
+    selected_discovered: Option<usize>,
+    launch_strategy_override: Option<config::LaunchStrategy>,
     installed: Vec<LocalGame>,
+    manual_connect_controls: Vec<HWND>,
+    advanced_controls: Vec<HWND>,
+    manual_connect_visible: bool,
+    advanced_visible: bool,
+    paired_machine_id: Option<String>,
+    paired_config_stamp: Option<(SystemTime, u64)>,
     host_child: Option<Child>,
     stop_started: Option<Instant>,
     installing_ffmpeg: bool,
+    pending_after_video_install: Option<PendingOperation>,
+    pairing_poll_at: Instant,
     close_after_stop: bool,
     status: String,
 }
@@ -108,18 +130,28 @@ pub fn run(runtime: Handle) -> Result<()> {
         let mut state = Box::new(GuiState {
             hwnd: std::ptr::null_mut(),
             dpi: GetDpiForSystem().max(96),
-            legacy_api_alias: None,
             controls: HashMap::new(),
             tx,
             rx,
             runtime,
             discovered: Vec::new(),
+            selected_discovered: None,
+            launch_strategy_override: None,
             installed: Vec::new(),
+            manual_connect_controls: Vec::new(),
+            advanced_controls: Vec::new(),
+            manual_connect_visible: false,
+            advanced_visible: false,
+            paired_machine_id: None,
+            paired_config_stamp: None,
             host_child: None,
             stop_started: None,
             installing_ffmpeg: false,
+            pending_after_video_install: None,
+            pairing_poll_at: Instant::now(),
             close_after_stop: false,
-            status: "Ready. Pair this PC, add a local game, test it, then enable hosting.".into(),
+            status: "Ready. Connect your account, add a local game, test it, then start hosting."
+                .into(),
         });
         GUI_STATE = &mut *state;
         let title = wide("P2Playr Host");
@@ -166,22 +198,20 @@ unsafe extern "system" fn window_proc(
                 set_status(&format!("Could not initialize host setup: {error:#}"));
             }
             SetTimer(hwnd, TIMER_ID, 150, None);
-            set_status("Ready. Pair this PC, add a local game, test it, then enable hosting.");
+            set_status(
+                "Ready. Connect your account, add a local game, test it, then start hosting.",
+            );
             if let Ok(config) = config::load() {
-                let legacy_alias =
-                    is_legacy_api_alias(&config.api_url).then(|| config.api_url.clone());
-                let api_display = if legacy_alias.is_some() {
-                    "https://p2playr.com"
-                } else {
-                    &config.api_url
-                };
-                set_field(ID_API, api_display);
-                set_field(ID_MACHINE, &config.machine_id);
                 if let Some(state) = state_mut() {
-                    state.legacy_api_alias = legacy_alias;
+                    state.paired_machine_id = Some(config.machine_id.clone());
+                    state.paired_config_stamp = pairing_config_stamp();
                 }
-                set_status("This PC is paired. Add a local game or enable hosting.");
+                set_status(
+                    "Connected. Refresh games, add one on this PC, test it, then start hosting.",
+                );
             }
+            set_manual_connect_visible(false);
+            set_advanced_visible(false);
             refresh_installed();
             begin_scan();
             0
@@ -189,17 +219,12 @@ unsafe extern "system" fn window_proc(
         WM_COMMAND => {
             let command_id = (wparam & 0xffff) as i32;
             let notification = ((wparam >> 16) & 0xffff) as u16;
-            if command_id == ID_API && notification == 0x0300 {
-                if let Some(state) = state_mut() {
-                    state.legacy_api_alias = None;
-                }
-                return 0;
-            }
             handle_command(command_id, notification);
             0
         }
         WM_TIMER if wparam == TIMER_ID => {
             pump_completions();
+            poll_pairing_state();
             poll_host_process();
             0
         }
@@ -230,36 +255,22 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
     label(
         hwnd,
         instance,
-        "Pairing credentials are stored encrypted for this Windows account.",
+        "Connect account opens the dashboard. Use its one-time link or paste a five-minute code here.",
         24,
         48,
         750,
         22,
         0,
     )?;
-    label(hwnd, instance, "API address", 24, 80, 125, 22, 0)?;
-    edit(
-        hwnd,
-        instance,
-        ID_API,
-        "https://p2playr.com",
-        150,
-        76,
-        285,
-        26,
-        false,
-    )?;
-    label(hwnd, instance, "Machine ID", 454, 80, 100, 22, 0)?;
-    edit(hwnd, instance, ID_MACHINE, "", 552, 76, 235, 26, false)?;
-    label(hwnd, instance, "One-time token", 24, 114, 125, 22, 0)?;
-    edit(hwnd, instance, ID_TOKEN, "", 150, 110, 285, 26, true)?;
+    let code_label = label(hwnd, instance, "Pairing code", 24, 80, 125, 22, 0)?;
+    edit(hwnd, instance, ID_PAIR_CODE, "", 150, 76, 285, 26, true)?;
     button(
         hwnd,
         instance,
         ID_PAIR,
-        "Pair this PC",
+        "Connect this PC",
         454,
-        108,
+        76,
         145,
         30,
         true,
@@ -268,10 +279,21 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
         hwnd,
         instance,
         ID_DASHBOARD,
-        "Open host dashboard",
+        "Connect account",
         607,
         108,
         180,
+        30,
+        false,
+    )?;
+    button(
+        hwnd,
+        instance,
+        ID_MANUAL_CONNECT,
+        "Enter pairing details…",
+        454,
+        108,
+        145,
         30,
         false,
     )?;
@@ -290,7 +312,7 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
         hwnd,
         instance,
         ID_SCAN,
-        "Scan Steam + Epic",
+        "Refresh games",
         620,
         148,
         167,
@@ -299,7 +321,7 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
     )?;
     listbox(hwnd, instance, ID_DISCOVERED, 24, 180, 763, 106)?;
 
-    label(
+    let game_id_label = label(
         hwnd,
         instance,
         "Catalog ID (blank = private)",
@@ -312,7 +334,7 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
     edit(hwnd, instance, ID_GAME_ID, "", 262, 294, 220, 26, false)?;
     label(hwnd, instance, "Game title", 494, 298, 100, 22, 0)?;
     edit(hwnd, instance, ID_TITLE, "", 600, 294, 187, 26, false)?;
-    label(
+    let executable_label = label(
         hwnd,
         instance,
         "Selected local executable",
@@ -334,7 +356,18 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
         30,
         false,
     )?;
-    label(
+    button(
+        hwnd,
+        instance,
+        ID_USE_CUSTOM,
+        "Use Custom EXE",
+        430,
+        456,
+        170,
+        32,
+        false,
+    )?;
+    let process_label = label(
         hwnd,
         instance,
         "Launch arguments (optional, one per line)",
@@ -377,6 +410,17 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
         32,
         true,
     )?;
+    button(
+        hwnd,
+        instance,
+        ID_ADVANCED,
+        "Advanced settings…",
+        247,
+        456,
+        170,
+        32,
+        false,
+    )?;
 
     label(
         hwnd,
@@ -415,7 +459,7 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
         hwnd,
         instance,
         ID_INSTALL_FFMPEG,
-        "Install FFmpeg",
+        "Install video component",
         315,
         615,
         140,
@@ -450,6 +494,22 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
         .context("Missing GUI state")?
         .controls
         .insert(ID_STATUS, status);
+    let state = state_mut().context("Missing GUI state")?;
+    state.manual_connect_controls = vec![
+        code_label,
+        state.controls[&ID_PAIR_CODE],
+        state.controls[&ID_PAIR],
+    ];
+    state.advanced_controls = vec![
+        game_id_label,
+        state.controls[&ID_GAME_ID],
+        executable_label,
+        state.controls[&ID_EXECUTABLE],
+        state.controls[&ID_LAUNCH_ARGS],
+        process_label,
+        state.controls[&ID_WINDOW_PROCESS],
+        state.controls[&ID_USE_CUSTOM],
+    ];
     Ok(())
 }
 
@@ -685,20 +745,17 @@ unsafe fn handle_command(id: i32, notification: u16) {
         ID_ENABLE => enable_hosting(),
         ID_STOP => request_stop(),
         ID_DASHBOARD => open_dashboard(),
+        ID_MANUAL_CONNECT => toggle_manual_connect(),
+        ID_ADVANCED => toggle_advanced(),
+        ID_USE_CUSTOM => toggle_custom_launch(),
         _ => {}
     }
 }
 
 unsafe fn pair_machine() {
-    let entered_api = field_text(ID_API);
-    let api = state_mut()
-        .and_then(|state| state.legacy_api_alias.clone())
-        .filter(|_| entered_api.trim_end_matches('/') == "https://p2playr.com")
-        .unwrap_or(entered_api);
-    let machine = field_text(ID_MACHINE);
-    let token = field_text(ID_TOKEN);
-    if machine.trim().is_empty() || token.trim().is_empty() {
-        set_status("Enter the machine ID and one-time token from the host dashboard.");
+    let code = field_text(ID_PAIR_CODE).trim().to_owned();
+    if code.is_empty() {
+        set_status("Paste the one-time pairing code from the host dashboard.");
         return;
     }
     let Some(state) = state_mut() else {
@@ -706,14 +763,114 @@ unsafe fn pair_machine() {
     };
     let tx = state.tx.clone();
     state.runtime.spawn(async move {
-        let result = app::connect(api, machine, token).await;
+        let result = app::pair_from_code(&code).await;
         let message = result
-            .map(|_| "PC paired. Add a catalog game or keep a personal game private.".into())
-            .unwrap_or_else(|error| format!("Pairing failed: {error:#}"));
+            .map(|_| {
+                "PC connected. Refresh games, add one privately, test it, then start hosting."
+                    .into()
+            })
+            .unwrap_or_else(|error| format!("Could not connect this PC: {error:#}"));
         let _ = tx.send(Completion::Status(message));
     });
-    clear_field(ID_TOKEN);
-    set_status("Pairing this PC…");
+    clear_field(ID_PAIR_CODE);
+    set_status("Connecting this PC with the one-time code…");
+}
+
+unsafe fn toggle_manual_connect() {
+    let visible = state_mut().is_some_and(|state| !state.manual_connect_visible);
+    set_manual_connect_visible(visible);
+    set_status(if visible {
+        "Paste the dashboard's single-use pairing code. It expires after five minutes."
+    } else {
+        "Use Connect account to open the dashboard and create a short-lived pairing link."
+    });
+}
+
+unsafe fn set_manual_connect_visible(visible: bool) {
+    if let Some(state) = state_mut() {
+        state.manual_connect_visible = visible;
+        for control in &state.manual_connect_controls {
+            ShowWindow(*control, if visible { SW_SHOW } else { SW_HIDE });
+        }
+        if let Some(toggle) = state.controls.get(&ID_MANUAL_CONNECT) {
+            SetWindowTextW(
+                *toggle,
+                wide(if visible {
+                    "Hide pairing details"
+                } else {
+                    "Enter pairing details…"
+                })
+                .as_ptr(),
+            );
+        }
+    }
+}
+
+unsafe fn toggle_advanced() {
+    let visible = state_mut().is_some_and(|state| !state.advanced_visible);
+    set_advanced_visible(visible);
+    set_status(if visible {
+        "Advanced settings are local to this PC. Launcher IDs and EXE arguments are never uploaded."
+    } else {
+        "Select an installed game, choose its exact game EXE, then add and test it."
+    });
+}
+
+unsafe fn set_advanced_visible(visible: bool) {
+    if let Some(state) = state_mut() {
+        state.advanced_visible = visible;
+        for control in &state.advanced_controls {
+            ShowWindow(*control, if visible { SW_SHOW } else { SW_HIDE });
+        }
+        if let Some(toggle) = state.controls.get(&ID_ADVANCED) {
+            SetWindowTextW(
+                *toggle,
+                wide(if visible {
+                    "Hide advanced settings"
+                } else {
+                    "Advanced settings…"
+                })
+                .as_ptr(),
+            );
+        }
+    }
+}
+
+unsafe fn poll_pairing_state() {
+    let Some(state) = state_mut() else {
+        return;
+    };
+    if state.pairing_poll_at.elapsed() < Duration::from_secs(1) {
+        return;
+    }
+    state.pairing_poll_at = Instant::now();
+    let Ok(config) = config::load() else {
+        return;
+    };
+    let config_stamp = pairing_config_stamp();
+    let changed = state_mut().is_some_and(|state| {
+        if state.paired_machine_id.as_deref() == Some(config.machine_id.as_str())
+            && state.paired_config_stamp == config_stamp
+        {
+            false
+        } else {
+            state.paired_machine_id = Some(config.machine_id.clone());
+            state.paired_config_stamp = config_stamp;
+            true
+        }
+    });
+    if changed {
+        clear_field(ID_PAIR_CODE);
+        set_manual_connect_visible(false);
+        refresh_installed();
+        set_status("Connected to your account. Refresh games, add one on this PC, test it, then start hosting.");
+    }
+}
+
+fn pairing_config_stamp() -> Option<(SystemTime, u64)> {
+    let path = config::path().ok()?;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
 }
 
 unsafe fn begin_scan() {
@@ -728,25 +885,84 @@ unsafe fn begin_scan() {
 }
 
 unsafe fn select_detected_game() {
-    let Some(state) = state_mut() else {
-        return;
-    };
     let Some(index) = selected_index(ID_DISCOVERED) else {
         return;
     };
-    let Some(game) = state.discovered.get(index) else {
+    let Some((title, store, suggested_exe, launch_strategy)) = state_mut().and_then(|state| {
+        state.discovered.get(index).map(|game| {
+            (
+                game.title.clone(),
+                game.store,
+                game.suggested_exe.clone(),
+                game.launch_strategy.clone(),
+            )
+        })
+    }) else {
         return;
     };
-    set_field(ID_TITLE, &game.title);
-    if let Some(exe) = &game.suggested_exe {
-        set_field(ID_EXECUTABLE, &exe.to_string_lossy());
-    } else {
-        set_field(ID_EXECUTABLE, &game.install_dir.to_string_lossy());
+    if let Some(state) = state_mut() {
+        state.selected_discovered = Some(index);
+        state.launch_strategy_override = None;
     }
-    set_status(&format!(
-        "{} found. Choose the executable. A blank Catalog ID saves it privately on this PC.",
-        game.store
-    ));
+    set_field(ID_TITLE, &title);
+    clear_field(ID_EXECUTABLE);
+    let suggested_hint = suggested_exe
+        .as_ref()
+        .and_then(|exe| exe.file_name())
+        .map(|name| {
+            format!(
+                " Manifest suggests {}; confirm it is the actual game process.",
+                name.to_string_lossy()
+            )
+        })
+        .unwrap_or_default();
+    let strategy_hint = match &launch_strategy.method {
+        config::LaunchMethod::SteamApp { app_id, .. } => {
+            format!("Steam App ID {app_id}; sign in through Steam as usual")
+        }
+        config::LaunchMethod::EpicApp { launch_uri, .. } if launch_uri.is_some() => {
+            "Epic launch shortcut verified; sign in through Epic as usual".into()
+        }
+        config::LaunchMethod::EpicApp { .. } => {
+            "Epic install found; no matching launcher shortcut. Open Advanced settings to use Custom EXE.".into()
+        }
+        config::LaunchMethod::CustomExe => "Custom EXE launch".into(),
+    };
+    update_custom_launch_button();
+    set_status(&format!("{store} · {strategy_hint}. Choose the exact game .exe; discovery does not mean the game is tested.{suggested_hint}"));
+}
+
+unsafe fn toggle_custom_launch() {
+    let Some(state) = state_mut() else {
+        return;
+    };
+    if state.selected_discovered.is_none() {
+        set_status("Select an installed Steam or Epic game first. For a game outside those libraries, add a Custom EXE.");
+        return;
+    }
+    if state.launch_strategy_override.is_some() {
+        state.launch_strategy_override = None;
+        update_custom_launch_button();
+        set_status("Using the detected store launcher for this game.");
+    } else {
+        state.launch_strategy_override = Some(config::LaunchStrategy::default());
+        update_custom_launch_button();
+        set_status("Using the selected game EXE directly. Its exact path and any launch arguments stay on this PC.");
+    }
+}
+
+unsafe fn update_custom_launch_button() {
+    let Some(state) = state_mut() else {
+        return;
+    };
+    let text = if state.launch_strategy_override.is_some() {
+        "Use detected launcher"
+    } else {
+        "Use Custom EXE"
+    };
+    if let Some(button) = state.controls.get(&ID_USE_CUSTOM) {
+        SetWindowTextW(*button, wide(text).as_ptr());
+    }
 }
 
 unsafe fn browse_executable() {
@@ -764,6 +980,9 @@ unsafe fn browse_executable() {
             if let Some(title) = path.file_stem() {
                 set_field(ID_TITLE, &title.to_string_lossy());
             }
+        }
+        if let Some(name) = path.file_name() {
+            set_status(&format!("Selected game EXE: {}", name.to_string_lossy()));
         }
     }
 }
@@ -828,18 +1047,49 @@ unsafe fn add_game() {
     let Some(state) = state_mut() else {
         return;
     };
+    let discovered = state
+        .selected_discovered
+        .and_then(|index| state.discovered.get(index))
+        .cloned();
+    let launch_strategy = state
+        .launch_strategy_override
+        .clone()
+        .or_else(|| discovered.as_ref().map(|game| game.launch_strategy.clone()))
+        .unwrap_or_default();
+    let install_root = if matches!(&launch_strategy.method, config::LaunchMethod::CustomExe) {
+        None
+    } else {
+        discovered.map(|game| game.install_dir)
+    };
     let tx = state.tx.clone();
     state.runtime.spawn(async move {
         let result = if game_id.is_empty() {
-            app::add_personal_game(exe, Some(title), launch_args, window_process).await
+            app::add_personal_game_with_strategy(
+                exe,
+                Some(title),
+                launch_args,
+                window_process,
+                launch_strategy,
+                install_root,
+            )
+            .await
         } else {
-            app::add_game(game_id, exe, Some(title), launch_args, window_process).await
+            app::add_game_with_strategy(
+                game_id,
+                exe,
+                Some(title),
+                launch_args,
+                window_process,
+                launch_strategy,
+                install_root,
+            )
+            .await
         }
         .map_err(|error| format!("{error:#}"));
         let _ = tx.send(Completion::Added(result));
     });
     set_status(if is_private {
-        "Saving this game privately on this PC…"
+        "Adding this private game on this PC…"
     } else {
         "Saving this catalog game on this PC…"
     });
@@ -850,15 +1100,32 @@ unsafe fn test_selected_game() {
         set_status("Select a saved game to run its local capture and encoder test.");
         return;
     };
+    test_game(game);
+}
+
+unsafe fn test_game(game: LocalGame) {
     let Some(state) = state_mut() else {
         return;
     };
     let tx = state.tx.clone();
     state.runtime.spawn(async move {
+        let setup = tokio::task::spawn_blocking(app::doctor)
+            .await
+            .map_err(|error| anyhow::anyhow!("PC setup check failed: {error}"))
+            .and_then(|result| result);
+        if let Err(error) = setup {
+            let message = format!("{error:#}");
+            if app::doctor_requires_ffmpeg_install(&message) {
+                let _ = tx.send(Completion::NeedVideoComponent(Some(PendingOperation::Test(game))));
+                return;
+            }
+            let _ = tx.send(Completion::TestDone(format!("PC setup needs attention: {message}")));
+            return;
+        }
         let message = app::test_installation(game.id)
             .await
             .map(|_| format!(
-                "{} passed the local capture test and is enabled for this PC. Public lending may require rights review.",
+                "{} passed the local capture test. It is enabled for your private play on this PC; public lending requires rights clearance.",
                 game.title
             ))
             .unwrap_or_else(|error| format!("Local capture test needs attention: {error:#}"));
@@ -881,8 +1148,20 @@ unsafe fn enable_hosting() {
     };
     let tx = state.tx.clone();
     state.runtime.spawn_blocking(move || {
-        let result = app::doctor().map_err(|error| format!("{error:#}"));
-        let _ = tx.send(Completion::ServeStarted(result));
+        let result = app::doctor();
+        match result {
+            Ok(()) => {
+                let _ = tx.send(Completion::ServeStarted(Ok(())));
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                if app::doctor_requires_ffmpeg_install(&message) {
+                    let _ = tx.send(Completion::NeedVideoComponent(Some(PendingOperation::Host)));
+                } else {
+                    let _ = tx.send(Completion::ServeStarted(Err(message)));
+                }
+            }
+        }
     });
     set_status("Checking FFmpeg and NVENC before starting the host…");
 }
@@ -893,19 +1172,22 @@ unsafe fn check_pc() {
     };
     let tx = state.tx.clone();
     state.runtime.spawn_blocking(move || {
-        let message = app::doctor().map_or_else(
-            |error| format!(
-                "PC setup needs attention: {error:#}. Install a Windows FFmpeg build with gfxcapture, h264_nvenc and libopus, then place ffmpeg.exe beside P2PlayrHost.exe or add it to PATH. Restart this check afterward."
-            ),
-            |_| {
-                if vigem_client::Client::connect().is_ok() {
-                    "PC setup is ready: FFmpeg, NVENC, audio, keyboard/mouse and virtual gamepad are ready.".to_owned()
+        match app::doctor() {
+            Ok(()) if vigem_client::Client::connect().is_ok() => {
+                let _ = tx.send(Completion::Prerequisites("PC setup is ready: FFmpeg, NVIDIA encoding, audio, keyboard/mouse and virtual gamepad are ready.".into()));
+            }
+            Ok(()) => {
+                let _ = tx.send(Completion::Prerequisites("PC setup is ready: FFmpeg, NVIDIA encoding, audio and keyboard/mouse are ready. Virtual gamepad is unavailable; keyboard fallback works.".into()));
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                if app::doctor_requires_ffmpeg_install(&message) {
+                    let _ = tx.send(Completion::NeedVideoComponent(None));
                 } else {
-                    "PC setup is ready: FFmpeg, NVENC, audio and keyboard/mouse are ready. Virtual gamepad is unavailable; keyboard fallback works.".to_owned()
+                    let _ = tx.send(Completion::Prerequisites(format!("PC setup needs attention: {message}")));
                 }
-            },
-        );
-        let _ = tx.send(Completion::Prerequisites(message));
+            }
+        }
     });
     set_status("Checking FFmpeg, NVIDIA encoding, audio and input prerequisites…");
 }
@@ -919,6 +1201,7 @@ unsafe fn install_ffmpeg() {
         return;
     };
     state.installing_ffmpeg = true;
+    let resume = state.pending_after_video_install.take();
     let tx = state.tx.clone();
     state.runtime.spawn_blocking(move || {
         use std::os::windows::process::CommandExt;
@@ -967,12 +1250,10 @@ unsafe fn install_ffmpeg() {
             })?;
             Ok("FFmpeg installed and PC checks passed. You can now test a game or enable hosting.".to_owned())
         });
-        let message = result.unwrap_or_else(|error| {
-            format!(
-                "FFmpeg setup needs attention: {error}. This installs only for your Windows account from the official winget source and does not change firewall or admin settings."
-            )
-        });
-        let _ = tx.send(Completion::FfmpegInstallDone(message));
+        let result = result.map_err(|error| format!(
+            "Video component setup needs attention: {error}. This installs only for your Windows account from the WinGet source and does not change firewall or admin settings."
+        ));
+        let _ = tx.send(Completion::FfmpegInstallDone { result, resume });
     });
     set_status("Installing FFmpeg for this Windows account from the winget source…");
 }
@@ -1038,19 +1319,37 @@ unsafe fn pump_completions() {
             Completion::Discovered(games) => {
                 if let Some(state) = state_mut() {
                     state.discovered = games;
+                    state.selected_discovered = None;
+                    state.launch_strategy_override = None;
                     fill_list(
                         ID_DISCOVERED,
                         state
                             .discovered
                             .iter()
-                            .map(|game| format!("{}  ·  {}", game.title, game.store))
+                            .map(|game| {
+                                format!(
+                                    "{}  ·  {}  ·  {}",
+                                    game.title,
+                                    game.store,
+                                    match &game.launch_strategy.method {
+                                        config::LaunchMethod::SteamApp { app_id, .. } =>
+                                            format!("Steam App {app_id}"),
+                                        config::LaunchMethod::EpicApp { launch_uri, .. }
+                                            if launch_uri.is_some() =>
+                                            "Epic shortcut ready".into(),
+                                        config::LaunchMethod::EpicApp { .. } =>
+                                            "Epic manual setup".into(),
+                                        config::LaunchMethod::CustomExe => "Custom EXE".into(),
+                                    }
+                                )
+                            })
                             .collect(),
                     );
                     let count = state.discovered.len();
                     if count == 0 {
                         set_status("No installed Steam or Epic games were found. Choose a local .exe to add a private entry.");
                     } else {
-                        set_status(&format!("Found {count} installed game(s). Select one and confirm its executable. A blank Catalog ID keeps it private to this PC."));
+                        set_status(&format!("Found {count} installed game(s). Select one, choose its exact game EXE, then add and test it. Imported games stay private unless rights-cleared."));
                     }
                 }
             }
@@ -1064,11 +1363,34 @@ unsafe fn pump_completions() {
             }
             Completion::TestDone(message) => set_status(&message),
             Completion::Prerequisites(message) => set_status(&message),
-            Completion::FfmpegInstallDone(message) => {
+            Completion::NeedVideoComponent(resume) => {
+                if let Some(state) = state_mut() {
+                    if resume.is_some() {
+                        state.pending_after_video_install = resume;
+                    }
+                }
+                set_status("P2Playr needs its Windows video component. Select Install video component to continue; the requested test or hosting action will resume after setup.");
+            }
+            Completion::FfmpegInstallDone { result, resume } => {
                 if let Some(state) = state_mut() {
                     state.installing_ffmpeg = false;
                 }
-                set_status(&message);
+                match result {
+                    Ok(message) => {
+                        set_status(&message);
+                        match resume {
+                            Some(PendingOperation::Host) => enable_hosting(),
+                            Some(PendingOperation::Test(game)) => test_game(game),
+                            None => {}
+                        }
+                    }
+                    Err(message) => {
+                        if let Some(state) = state_mut() {
+                            state.pending_after_video_install = resume;
+                        }
+                        set_status(&message)
+                    }
+                }
             }
             Completion::ServeStarted(Err(error)) => {
                 set_status(&format!("Host prerequisites need attention: {error}"))
@@ -1201,6 +1523,8 @@ unsafe fn refresh_installed() {
                     id,
                     title: installation.title,
                     exe: installation.executable,
+                    launch_strategy: installation.launch_strategy,
+                    install_root: installation.install_root,
                 })
                 .collect();
             (games, state.hwnd)
@@ -1210,18 +1534,23 @@ unsafe fn refresh_installed() {
     };
     let items = games
         .iter()
-        .map(|game| format!("{}  ·  {}", game.title, game.exe.display()))
+        .map(|game| {
+            let launcher = match &game.launch_strategy.method {
+                config::LaunchMethod::CustomExe => "Custom EXE",
+                config::LaunchMethod::SteamApp { .. } => "Steam",
+                config::LaunchMethod::EpicApp { launch_uri, .. } if launch_uri.is_some() => "Epic",
+                config::LaunchMethod::EpicApp { .. } => "Epic · manual setup",
+            };
+            let exe_name = game.exe.file_name().unwrap_or_default().to_string_lossy();
+            let _install_root = &game.install_root;
+            format!("{}  ·  {launcher}  ·  {exe_name}", game.title)
+        })
         .collect::<Vec<_>>();
     if let Some(state) = state_mut() {
         state.installed = games;
     }
     fill_list(ID_INSTALLED, items);
     let _ = hwnd;
-}
-
-fn is_legacy_api_alias(api: &str) -> bool {
-    api.trim_end_matches('/')
-        .eq_ignore_ascii_case("https://nextrohub.onrender.com")
 }
 
 fn is_legacy_starter_fixture(title: &str, executable: &std::path::Path) -> bool {
@@ -1243,15 +1572,8 @@ unsafe fn selected_installed() -> Option<LocalGame> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_legacy_api_alias, is_legacy_starter_fixture};
+    use super::is_legacy_starter_fixture;
     use std::path::Path;
-
-    #[test]
-    fn canonicalizes_only_the_legacy_api_alias() {
-        assert!(is_legacy_api_alias("https://nextrohub.onrender.com/"));
-        assert!(!is_legacy_api_alias("https://api.nextrohub.onrender.com"));
-        assert!(!is_legacy_api_alias("https://p2playr.com"));
-    }
 
     #[test]
     fn hides_only_the_known_starter_fixture_mapping() {

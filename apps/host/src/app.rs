@@ -1,4 +1,4 @@
-use crate::config::{self, Config, Installation};
+use crate::config::{self, Config, Installation, LaunchStrategy};
 use crate::game::GameProcess;
 use crate::media::{ffmpeg_executable, Media, StreamProfile};
 use crate::relay;
@@ -10,6 +10,7 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -21,6 +22,7 @@ use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 const HOST_PROTOCOL_MAJOR: u32 = 1;
+const PAIRING_EXCHANGE_URL: &str = "https://p2playr.com/host/pairing-codes/exchange";
 const HOST_BUILD_ID: &str = match option_env!("P2PLAY_BUILD_ID") {
     Some(value) => value,
     None => "unknown",
@@ -128,6 +130,60 @@ struct Active {
     pending_ice: Vec<Value>,
 }
 
+struct PendingLaunch {
+    id: String,
+    cancel: Arc<AtomicBool>,
+}
+
+struct LaunchCompletion {
+    id: String,
+    title: String,
+    ice_servers: Vec<IceServer>,
+    result: Result<GameProcess>,
+}
+
+fn launch_slot_occupied(active: bool, pending: Option<&PendingLaunch>) -> bool {
+    active || pending.is_some()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchCompletionDisposition {
+    Activate,
+    DropCancelled,
+    IgnoreStale,
+}
+
+fn launch_completion_disposition(
+    pending: Option<&PendingLaunch>,
+    completion_id: &str,
+) -> LaunchCompletionDisposition {
+    let Some(pending) = pending.filter(|pending| pending.id == completion_id) else {
+        return LaunchCompletionDisposition::IgnoreStale;
+    };
+    if pending.is_cancelled() {
+        LaunchCompletionDisposition::DropCancelled
+    } else {
+        LaunchCompletionDisposition::Activate
+    }
+}
+
+impl PendingLaunch {
+    fn new(id: String) -> Self {
+        Self {
+            id,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+}
+
 pub async fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -160,6 +216,8 @@ pub async fn run() -> Result<()> {
                 exe,
                 launch_args,
                 window_process,
+                LaunchStrategy::default(),
+                None,
                 trusted_profile,
                 stream_profile,
                 duration_seconds,
@@ -218,6 +276,13 @@ fn http_client() -> Result<Client> {
     Ok(Client::builder().timeout(Duration::from_secs(15)).build()?)
 }
 
+fn pairing_http_client() -> Result<Client> {
+    Ok(Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
+}
+
 pub(crate) async fn connect(api: String, machine_id: String, token: String) -> Result<()> {
     if machine_id.trim().is_empty() || token.trim().is_empty() {
         bail!("Machine ID and token are required");
@@ -255,6 +320,130 @@ pub(crate) async fn connect(api: String, machine_id: String, token: String) -> R
     Ok(())
 }
 
+/// Returns true for any URI dispatched through our registered protocol so
+/// malformed links get a safe pairing error instead of being parsed as CLI.
+pub(crate) fn is_pairing_uri_argument(argument: &str) -> bool {
+    argument
+        .get(.."p2playr:".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("p2playr:"))
+}
+
+pub(crate) async fn pair_from_uri(uri: &str) -> Result<()> {
+    let code = parse_pairing_uri(uri)?;
+    pair_from_code(&code).await
+}
+
+pub(crate) async fn pair_from_code(code: &str) -> Result<()> {
+    validate_pairing_code(code)?;
+    let response = pairing_http_client()?
+        .post(PAIRING_EXCHANGE_URL)
+        .json(&json!({ "code": code }))
+        .send()
+        .await
+        .context("Could not contact P2Playr to connect this PC")?;
+    let response = response.error_for_status().context(
+        "This pairing link expired or was already used. Create a new link from the host dashboard.",
+    )?;
+    let payload: Value = response
+        .json()
+        .await
+        .context("P2Playr returned an invalid pairing response")?;
+    let machine_id = payload
+        .get("machineId")
+        .and_then(Value::as_str)
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        .context("P2Playr returned an invalid machine identity")?
+        .to_owned();
+    let token = payload
+        .get("agentToken")
+        .and_then(Value::as_str)
+        .filter(|token| token.len() >= 32 && token.len() <= 512)
+        .context("P2Playr returned an invalid host credential")?
+        .to_owned();
+    let api = payload
+        .get("apiUrl")
+        .and_then(Value::as_str)
+        .context("P2Playr returned no API origin")?;
+    let api = validate_pair_api_origin(api)?;
+    let prior = config::load().ok();
+    let installations = prior
+        .filter(|old| old.machine_id == machine_id)
+        .map(|old| old.installations)
+        .unwrap_or_default();
+    config::save(&Config {
+        api_url: api,
+        machine_id,
+        agent_token: token,
+        installations,
+    })?;
+    println!("This PC is connected to your P2Playr account.");
+    Ok(())
+}
+
+fn parse_pairing_uri(uri: &str) -> Result<String> {
+    let parsed = Url::parse(uri).context("This P2Playr pairing link is invalid")?;
+    if parsed.scheme() != "p2playr"
+        || parsed.host_str() != Some("pair")
+        || parsed.path() != ""
+        || parsed.username() != ""
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.fragment().is_some()
+    {
+        bail!("This P2Playr pairing link is invalid");
+    }
+    let pairs: Vec<_> = parsed.query_pairs().collect();
+    if pairs.len() != 1 || pairs[0].0 != "code" {
+        bail!("This P2Playr pairing link is invalid");
+    }
+    let code = pairs[0].1.as_ref();
+    validate_pairing_code(code).context("This P2Playr pairing link is invalid")?;
+    Ok(code.to_owned())
+}
+
+fn validate_pairing_code(code: &str) -> Result<()> {
+    if !(32..=256).contains(&code.len())
+        || !code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        bail!("Pairing code is invalid");
+    }
+    Ok(())
+}
+
+fn validate_pair_api_origin(origin: &str) -> Result<String> {
+    let parsed = Url::parse(origin).context("P2Playr returned an invalid API origin")?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.path(), "" | "/")
+    {
+        bail!("P2Playr returned an invalid API origin");
+    }
+    if parsed.scheme() == "https"
+        && parsed
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("p2playr.com"))
+        && parsed.port_or_known_default() == Some(443)
+    {
+        return Ok("https://p2playr.com".into());
+    }
+    #[cfg(debug_assertions)]
+    if parsed.scheme() == "http"
+        && parsed.port().is_some()
+        && parsed.host().is_some_and(|host| {
+            matches!(host, url::Host::Domain(name) if name.eq_ignore_ascii_case("localhost"))
+                || matches!(host, url::Host::Ipv4(address) if address.is_loopback())
+                || matches!(host, url::Host::Ipv6(address) if address.is_loopback())
+        })
+    {
+        return Ok(parsed.origin().ascii_serialization());
+    }
+    bail!("P2Playr returned an unsupported API origin")
+}
+
 pub(crate) async fn add_game(
     game_id: String,
     exe: PathBuf,
@@ -262,8 +451,30 @@ pub(crate) async fn add_game(
     launch_args: Vec<String>,
     window_process: Option<String>,
 ) -> Result<String> {
+    add_game_with_strategy(
+        game_id,
+        exe,
+        title,
+        launch_args,
+        window_process,
+        LaunchStrategy::default(),
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn add_game_with_strategy(
+    game_id: String,
+    exe: PathBuf,
+    title: Option<String>,
+    launch_args: Vec<String>,
+    window_process: Option<String>,
+    launch_strategy: LaunchStrategy,
+    install_root: Option<PathBuf>,
+) -> Result<String> {
     let executable = config::validate_executable(&exe)?;
     let window_process = validate_window_process(window_process)?;
+    launch_strategy.validate()?;
     let mut config = config::load()?;
     let title = title.unwrap_or_else(|| {
         executable
@@ -294,15 +505,18 @@ pub(crate) async fn add_game(
         .or_else(|| response.get("id"))
         .and_then(Value::as_str)
         .context("API did not return an installation ID")?;
-    config.installations.insert(
-        installation_id.to_owned(),
-        Installation {
-            executable,
-            title,
-            launch_args,
-            window_process,
-        },
-    );
+    let installation = Installation {
+        executable,
+        title,
+        launch_args,
+        window_process,
+        launch_strategy,
+        install_root,
+    };
+    config::validate_installation(&installation)?;
+    config
+        .installations
+        .insert(installation_id.to_owned(), installation);
     config::save(&config)?;
     println!("Game approved locally as installation {installation_id}.");
     Ok(installation_id.to_owned())
@@ -310,14 +524,17 @@ pub(crate) async fn add_game(
 
 /// Local paths never leave this PC. A discovered game starts as a disabled,
 /// private owner installation; capture must pass before it can be selected.
-pub(crate) async fn add_personal_game(
+pub(crate) async fn add_personal_game_with_strategy(
     exe: PathBuf,
     title: Option<String>,
     launch_args: Vec<String>,
     window_process: Option<String>,
+    launch_strategy: LaunchStrategy,
+    install_root: Option<PathBuf>,
 ) -> Result<String> {
     let executable = config::validate_executable(&exe)?;
     let window_process = validate_window_process(window_process)?;
+    launch_strategy.validate()?;
     let title = title
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| {
@@ -346,15 +563,16 @@ pub(crate) async fn add_personal_game(
         .and_then(Value::as_str)
         .context("API did not return a private installation ID")?
         .to_owned();
-    config.installations.insert(
-        id.clone(),
-        Installation {
-            executable,
-            title,
-            launch_args,
-            window_process,
-        },
-    );
+    let installation = Installation {
+        executable,
+        title,
+        launch_args,
+        window_process,
+        launch_strategy,
+        install_root,
+    };
+    config::validate_installation(&installation)?;
+    config.installations.insert(id.clone(), installation);
     config::save(&config)?;
     Ok(id)
 }
@@ -389,6 +607,7 @@ pub(crate) async fn test_installation(installation_id: String) -> Result<()> {
         .get(&installation_id)
         .context("Game is not mapped on this PC")?
         .clone();
+    config::validate_installation(&game)?;
     let metadata: Value = http_client()?
         .get(api_url(
             &config.api_url,
@@ -409,6 +628,8 @@ pub(crate) async fn test_installation(installation_id: String) -> Result<()> {
         game.executable,
         game.launch_args,
         game.window_process,
+        game.launch_strategy,
+        game.install_root,
         trusted,
         "pc".into(),
     )
@@ -460,7 +681,11 @@ fn validate_window_process(process: Option<String>) -> Result<Option<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{protocol_mismatch_message, validate_window_process, HOST_PROTOCOL_MAJOR};
+    use super::{
+        doctor_requires_ffmpeg_install, launch_completion_disposition, launch_slot_occupied,
+        parse_pairing_uri, protocol_mismatch_message, validate_pair_api_origin,
+        validate_window_process, LaunchCompletionDisposition, PendingLaunch, HOST_PROTOCOL_MAJOR,
+    };
 
     #[test]
     fn protocol_major_one_is_compatible_and_mismatch_is_readable() {
@@ -481,6 +706,80 @@ mod tests {
             Some("game.exe".into())
         );
         assert!(validate_window_process(Some("not-an-exe.txt".into())).is_err());
+    }
+
+    #[test]
+    fn pairing_uri_accepts_only_one_short_lived_opaque_code() {
+        assert_eq!(
+            parse_pairing_uri(&format!("p2playr://pair?code={}", "A".repeat(43))).unwrap(),
+            "A".repeat(43)
+        );
+        assert!(parse_pairing_uri("p2playr://pair?code=short").is_err());
+        assert!(
+            parse_pairing_uri(&format!("p2playr://pair?code={}&other=x", "A".repeat(43))).is_err()
+        );
+        assert!(parse_pairing_uri(&format!("p2playr://pair?code={}%2F", "A".repeat(42))).is_err());
+        assert!(parse_pairing_uri(&format!("p2playr://other?code={}", "A".repeat(43))).is_err());
+    }
+
+    #[test]
+    fn pairing_api_origin_is_fixed_to_p2playr_in_release() {
+        assert_eq!(
+            validate_pair_api_origin("https://p2playr.com/").unwrap(),
+            "https://p2playr.com"
+        );
+        assert!(validate_pair_api_origin("https://evil.example").is_err());
+        assert!(validate_pair_api_origin("https://p2playr.com.evil.example").is_err());
+        assert!(validate_pair_api_origin("http://p2playr.com").is_err());
+        assert!(validate_pair_api_origin("https://p2playr.com:444").is_err());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn pairing_api_origin_allows_only_loopback_http_for_local_development() {
+        assert_eq!(
+            validate_pair_api_origin("http://127.0.0.1:3100").unwrap(),
+            "http://127.0.0.1:3100"
+        );
+        assert!(validate_pair_api_origin("http://192.168.1.2:3100").is_err());
+    }
+
+    #[test]
+    fn cancelled_launch_keeps_the_single_launch_slot_until_acknowledged() {
+        let pending = PendingLaunch::new("session-one".into());
+        assert!(launch_slot_occupied(false, Some(&pending)));
+        assert_eq!(
+            launch_completion_disposition(Some(&pending), "session-one"),
+            LaunchCompletionDisposition::Activate
+        );
+        pending.request_cancel();
+        assert!(pending.is_cancelled());
+        // A delayed worker result must be discarded, and the slot remains
+        // occupied until that exact result acknowledges the cancellation.
+        assert_eq!(
+            launch_completion_disposition(Some(&pending), "session-one"),
+            LaunchCompletionDisposition::DropCancelled
+        );
+        assert_eq!(
+            launch_completion_disposition(Some(&pending), "session-two"),
+            LaunchCompletionDisposition::IgnoreStale
+        );
+        assert!(launch_slot_occupied(false, Some(&pending)));
+        assert!(launch_slot_occupied(true, None));
+        assert!(!launch_slot_occupied(false, None));
+    }
+
+    #[test]
+    fn only_missing_or_incomplete_ffmpeg_requests_video_component_install() {
+        assert!(doctor_requires_ffmpeg_install("FFmpeg not found at path"));
+        assert!(doctor_requires_ffmpeg_install(
+            "FFmpeg is missing the gfxcapture filter"
+        ));
+        assert!(doctor_requires_ffmpeg_install("FFmpeg is missing libopus"));
+        assert!(!doctor_requires_ffmpeg_install(
+            "NVENC H.264 self-test failed"
+        ));
+        assert!(!doctor_requires_ffmpeg_install("Host API unavailable"));
     }
 }
 
@@ -534,10 +833,19 @@ pub(crate) fn doctor() -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn doctor_requires_ffmpeg_install(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("ffmpeg not found")
+        || message.contains("ffmpeg is missing the gfxcapture")
+        || message.contains("ffmpeg is missing libopus")
+}
+
 pub(crate) async fn test_game(
     exe: PathBuf,
     launch_args: Vec<String>,
     window_process: Option<String>,
+    launch_strategy: LaunchStrategy,
+    install_root: Option<PathBuf>,
     trusted_profile: bool,
     stream_profile: String,
 ) -> Result<()> {
@@ -545,6 +853,8 @@ pub(crate) async fn test_game(
         exe,
         launch_args,
         window_process,
+        launch_strategy,
+        install_root,
         trusted_profile,
         stream_profile,
         15,
@@ -556,18 +866,30 @@ async fn test_game_for(
     exe: PathBuf,
     launch_args: Vec<String>,
     window_process: Option<String>,
+    launch_strategy: LaunchStrategy,
+    install_root: Option<PathBuf>,
     trusted_profile: bool,
     stream_profile: String,
     duration_seconds: u64,
 ) -> Result<()> {
     let exe = config::validate_executable(&exe)?;
     let window_process = validate_window_process(window_process)?;
+    launch_strategy.validate()?;
+    if let Some(root) = &install_root {
+        let root = root.canonicalize()?;
+        anyhow::ensure!(
+            exe.starts_with(&root),
+            "Selected game executable must be inside the detected game folder"
+        );
+    }
     doctor()?;
     let game = tokio::task::spawn_blocking(move || {
         GameProcess::launch(
             &exe,
             &launch_args,
             window_process.as_deref(),
+            &launch_strategy,
+            install_root.as_deref(),
             "local-test",
             trusted_profile,
         )
@@ -779,7 +1101,7 @@ pub(crate) async fn serve() -> Result<()> {
         bail!("No approved local game. Use `add-game` before serving.");
     }
     for (id, game) in &config.installations {
-        config::validate_executable(&game.executable)
+        config::validate_installation(game)
             .with_context(|| format!("Installation {id} is missing"))?;
     }
     doctor()?;
@@ -852,7 +1174,9 @@ async fn serve_connected(client: &Client, config: &Config) -> Result<ServeExit> 
         }
     });
     let (stop_tx, mut stop_rx) = mpsc::unbounded_channel::<String>();
+    let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<LaunchCompletion>();
     let mut active: Option<Active> = None;
+    let mut launching: Option<PendingLaunch> = None;
     let mut beat = tokio::time::interval(Duration::from_secs(5));
     let mut missed_heartbeats = 0u8;
     let mut missing_signaling_heartbeats = 0u8;
@@ -866,12 +1190,67 @@ async fn serve_connected(client: &Client, config: &Config) -> Result<ServeExit> 
                 if reason == "stop_hosting" { break ServeExit::Stopped; }
                 finish_session(client, config, &outgoing, &mut active, &reason).await;
             }
+            Some(completion) = launch_rx.recv() => {
+                match launch_completion_disposition(launching.as_ref(), &completion.id) {
+                    LaunchCompletionDisposition::IgnoreStale => {
+                        drop(completion.result);
+                        continue;
+                    }
+                    LaunchCompletionDisposition::DropCancelled => {
+                        let _ = launching.take();
+                        // A game that appeared after its reservation ended is
+                        // closed by dropping its exact process handle; launcher
+                        // processes are never tracked or terminated.
+                        drop(completion.result);
+                        continue;
+                    }
+                    LaunchCompletionDisposition::Activate => {
+                        let _ = launching.take();
+                    }
+                }
+                match completion.result {
+                    Ok(game) if active.is_none() => {
+                        println!("Game {} started for session {}", completion.title, completion.id);
+                        active = Some(Active {
+                            id: completion.id.clone(),
+                            game,
+                            rtc: None,
+                            relay: None,
+                            ice_servers: completion.ice_servers,
+                            pending_ice: Vec::new(),
+                        });
+                        let _ = outgoing.send(Envelope::status(&completion.id, "game_launched"));
+                    }
+                    Ok(game) => {
+                        drop(game);
+                        eprintln!("Session {} launch finished after another game session became active", completion.id);
+                        let _ = outgoing.send(Envelope::stop(&completion.id, "host_fault"));
+                        let _ = end_http(client, config, &completion.id, "host_fault").await;
+                    }
+                    Err(error) => {
+                        eprintln!("Session {} failure_code=game_launch_failed error={error:#}", completion.id);
+                        let _ = outgoing.send(Envelope::stop(&completion.id, "host_fault"));
+                        let _ = end_http(client, config, &completion.id, "host_fault").await;
+                    }
+                }
+            }
             _ = beat.tick() => {
-                match heartbeat(client, config, active.as_ref().map(|session| session.id.as_str())).await {
+                let heartbeat_session_id = active
+                    .as_ref()
+                    .map(|session| session.id.as_str())
+                    .or_else(|| launching.as_ref().map(|pending| pending.id.as_str()));
+                match heartbeat(client, config, heartbeat_session_id).await {
                     Ok(status) => {
                         missed_heartbeats = 0;
                         if status.session_active == Some(false) && active.is_some() {
                             finish_session(client, config, &outgoing, &mut active, "completed").await;
+                        } else if status.session_active == Some(false) {
+                            if let Some(pending) = launching.as_ref().filter(|pending| !pending.is_cancelled()) {
+                                pending.request_cancel();
+                                let id = pending.id.clone();
+                                let _ = outgoing.send(Envelope::stop(&id, "completed"));
+                                let _ = end_http(client, config, &id, "completed").await;
+                            }
                         }
                         if status.signaling_connected {
                             missing_signaling_heartbeats = 0;
@@ -904,7 +1283,7 @@ async fn serve_connected(client: &Client, config: &Config) -> Result<ServeExit> 
                 match received {
                     Some(Ok(Message::Text(text))) => {
                         match serde_json::from_str::<Envelope>(&text) {
-                            Ok(message) => handle_message(client, config, message, &outgoing, &stop_tx, &mut active).await,
+                            Ok(message) => handle_message(client, config, message, &outgoing, &stop_tx, &launch_tx, &mut active, &mut launching).await,
                             Err(error) => eprintln!("Invalid signalling message: {error}"),
                         }
                     }
@@ -919,6 +1298,31 @@ async fn serve_connected(client: &Client, config: &Config) -> Result<ServeExit> 
         }
     };
     writer.abort();
+    if let Some(pending) = &launching {
+        pending.request_cancel();
+        let reason = match &exit {
+            ServeExit::Stopped => "host_stop",
+            ServeExit::Disconnected => "host_fault",
+        };
+        if let Err(error) = end_http(client, config, &pending.id, reason).await {
+            eprintln!(
+                "Session {} cancellation failed to reach the API: {error:#}",
+                pending.id
+            );
+        }
+    }
+    // Do not reconnect and accept a replacement session while an earlier
+    // store client may still finish launching its game. The cancellable watcher
+    // closes only a newly observed exact game process, then reports completion.
+    if let Some(pending) = launching.take() {
+        while let Some(completion) = launch_rx.recv().await {
+            let matches_pending = completion.id == pending.id;
+            drop(completion.result);
+            if matches_pending {
+                break;
+            }
+        }
+    }
     Ok(exit)
 }
 
@@ -928,7 +1332,9 @@ async fn handle_message(
     message: Envelope,
     outgoing: &mpsc::UnboundedSender<Envelope>,
     stop_tx: &mpsc::UnboundedSender<String>,
+    launch_tx: &mpsc::UnboundedSender<LaunchCompletion>,
     active: &mut Option<Active>,
+    launching: &mut Option<PendingLaunch>,
 ) {
     match message.kind.as_str() {
         "session_start" => {
@@ -945,7 +1351,7 @@ async fn handle_message(
                     return;
                 }
             }
-            if active.is_some() {
+            if launch_slot_occupied(active.is_some(), launching.as_ref()) {
                 eprintln!("Session {id} failure_code=session_already_active");
                 let _ = outgoing.send(Envelope::stop(&id, "host_fault"));
                 return;
@@ -968,53 +1374,47 @@ async fn handle_message(
             let executable = installation.executable.clone();
             let launch_args = installation.launch_args.clone();
             let window_process = installation.window_process.clone();
+            let launch_strategy = installation.launch_strategy.clone();
+            let install_root = installation.install_root.clone();
             let game_id = id.clone();
+            let game_title = installation.title.clone();
+            let ice_servers = message
+                .payload
+                .get("iceServers")
+                .and_then(|value| serde_json::from_value::<Vec<IceServer>>(value.clone()).ok())
+                .unwrap_or_default();
             let trusted_profile = message
                 .payload
                 .get("personalOnly")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let launched = tokio::task::spawn_blocking(move || {
-                GameProcess::launch(
-                    &executable,
-                    &launch_args,
-                    window_process.as_deref(),
-                    &game_id,
-                    trusted_profile,
-                )
-            })
-            .await;
-            match launched {
-                Ok(Ok(game)) => {
-                    let ice_servers = message
-                        .payload
-                        .get("iceServers")
-                        .and_then(|value| {
-                            serde_json::from_value::<Vec<IceServer>>(value.clone()).ok()
-                        })
-                        .unwrap_or_default();
-                    println!("Game {} started for session {}", installation.title, id);
-                    *active = Some(Active {
-                        id: id.clone(),
-                        game,
-                        rtc: None,
-                        relay: None,
-                        ice_servers,
-                        pending_ice: Vec::new(),
-                    });
-                    let _ = outgoing.send(Envelope::status(&id, "game_launched"));
-                }
-                Ok(Err(error)) => {
-                    eprintln!("Session {id} failure_code=game_launch_failed error={error:#}");
-                    let _ = outgoing.send(Envelope::stop(&id, "host_fault"));
-                    let _ = end_http(client, config, &id, "host_fault").await;
-                }
-                Err(error) => {
-                    eprintln!("Session {id} failure_code=game_launch_task_failed error={error}");
-                    let _ = outgoing.send(Envelope::stop(&id, "host_fault"));
-                    let _ = end_http(client, config, &id, "host_fault").await;
-                }
-            }
+            let pending = PendingLaunch::new(id.clone());
+            let cancel = pending.cancel.clone();
+            *launching = Some(pending);
+            let launch_tx = launch_tx.clone();
+            tokio::spawn(async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    GameProcess::launch_cancellable(
+                        &executable,
+                        &launch_args,
+                        window_process.as_deref(),
+                        &launch_strategy,
+                        install_root.as_deref(),
+                        &game_id,
+                        trusted_profile,
+                        cancel.as_ref(),
+                    )
+                })
+                .await
+                .map_err(|error| anyhow::anyhow!("game launch task failed: {error}"))
+                .and_then(|result| result);
+                let _ = launch_tx.send(LaunchCompletion {
+                    id,
+                    title: game_title,
+                    ice_servers,
+                    result,
+                });
+            });
         }
         "offer" => {
             let Some(session) = active.as_mut() else {
@@ -1119,11 +1519,26 @@ async fn handle_message(
                 if message.session_id.as_deref() == Some(&session.id) {
                     finish_session(client, config, outgoing, active, "completed").await;
                 }
+            } else if let Some(pending) =
+                launching.as_ref().filter(|pending| !pending.is_cancelled())
+            {
+                if message.session_id.as_deref() == Some(&pending.id) {
+                    pending.request_cancel();
+                    let id = pending.id.clone();
+                    let _ = outgoing.send(Envelope::stop(&id, "completed"));
+                    let _ = end_http(client, config, &id, "completed").await;
+                }
             }
         }
         "stop_hosting" => {
             if active.is_some() {
                 finish_session(client, config, outgoing, active, "host_stop").await;
+            }
+            if let Some(pending) = launching.as_ref().filter(|pending| !pending.is_cancelled()) {
+                pending.request_cancel();
+                let id = pending.id.clone();
+                let _ = outgoing.send(Envelope::stop(&id, "host_stop"));
+                let _ = end_http(client, config, &id, "host_stop").await;
             }
             // The current receive loop will exit after a local stop flag. The
             // control plane has already disabled reservations for this PC.

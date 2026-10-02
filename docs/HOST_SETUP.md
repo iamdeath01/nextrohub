@@ -1,0 +1,29 @@
+# P2Playr Host setup
+
+This guide describes the current Host app workflow from the source. It is not evidence that a release build, a physical phone, or a particular store game has passed an end-to-end test.
+
+## Before you start
+
+- A Windows 11 gaming PC with an NVIDIA GPU and current driver that supports NVENC.
+- FFmpeg with the Windows `gfxcapture` filter, `h264_nvenc`, and `libopus`. The Host app can request a per-user install from WinGet; the Host download does not include FFmpeg. If setup reports a missing component, install a compatible Windows build and run **Check PC setup** again.
+- An internet connection to P2Playr and its WebRTC connection services.
+- For a public host PC, an operator-managed dedicated standard Windows account. A game process runs with that account's file and network access; process cleanup is not a Windows security sandbox. The app does not verify that the Windows account is dedicated.
+- ViGEmBus is optional for virtual Xbox controller input. Keyboard and mouse input can work without it.
+
+## Connect and add a game
+
+1. **Create and open.** Sign in on the P2Playr website, choose **Add a gaming PC**, and give the PC a name. Download and open P2Playr Host on that PC.
+2. **Connect the account.** In the website's host setup panel, choose **Open Host app and connect**. The link contains a single-use code that expires five minutes after issue; it does not contain the permanent host credential. If the link does not open the app, copy the one-time code and paste it into the Host app's **Pairing code** field, then choose **Connect this PC**. The app exchanges the code with the fixed P2Playr service and stores its credential encrypted for the current Windows account. If the code expires or has already been used, create a new one from the website.
+3. **Choose and test a game.** In Host, choose **Refresh games** to scan locally detected Steam and Epic installations. Select a title, confirm the actual game executable, and choose **Add game on this PC**. Leave **Catalog ID** blank for a private installation on this PC; only an already approved catalog entry should be entered there. For a game outside those libraries, choose **Choose .exe…**, enter a title, and add it as a Custom EXE. Then choose **Test selected game**, resolve any setup issue, and enable hosting.
+
+Steam/Epic discovery reads local installation information; it does not install a game, establish a license, approve public lending, or guarantee the correct playable executable. Steam App IDs do not map universally to the game executable. Epic may have a usable launcher shortcut, or it may need a local executable selected in **Advanced settings**. The selected path and launcher arguments stay on this PC. Compatibility must be checked title by title.
+
+## Game launch and window limits
+
+The Host app checks for a new game window, capture, audio, and NVENC when **Test selected game** runs. A store launcher can open successfully while the game itself remains unlaunched. For example, if Warframe stops at its own launcher **Play** button, Host cannot stream or click through that launcher screen; the PC owner must complete the vendor step locally, then retry the game-window test. Do not treat a launcher window as a successful game test.
+
+Window sizing is best-effort. The Host chooses a supported 16:9 window size that fits the current display, up to 1920×1080; a game may ignore the request, reassert exclusive fullscreen, or require its own graphics settings to change. A narrow local profile recognizes `re9.exe` and adjusts its known `config.ini` display fields when they are present, saving a local backup and restoring values it still owns at session end. That profile does not generalize to other titles and cannot make every game capturable.
+
+Steam and Epic store-launch methods are restricted to the owner's private sessions. That gate does not verify rights clearance or the Windows account setup. Public rental requires rights clearance for the game and an operator-managed dedicated standard Windows account. A personal game license alone does not grant commercial streaming rights. Custom executable selection does not bypass rights review or anti-cheat restrictions.
+
+No physical-device acceptance or Epic sign-in-and-play-through validation is recorded here. Treat those paths as unverified until tested on the intended device, account, and game. Do not advertise a game as supported based only on discovery or a successful launcher start.

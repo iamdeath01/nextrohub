@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { prepaidAmountPaise, pricePerHourPaise, usageChargePaise, settleUsagePaise } from "../src/pricing.js";
+import { coinPricePerHour, prepaidAmountPaise, pricePerHourPaise, splitCoinCharge, usageChargeCoinUnits, usageChargePaise, settleUsagePaise } from "../src/pricing.js";
 
 test("demand pricing increases by 5% per recent reservation and caps at 20%", () => {
   assert.equal(pricePerHourPaise(2500, 0), 2500);
@@ -26,4 +26,26 @@ test("provider minimums favor player for very short play or tiny remainder", () 
   assert.deepEqual(settleUsagePaise(2500, 1, 2500, false), { charge: 0, refund: 2500 });
   assert.deepEqual(settleUsagePaise(2500, 3599, 2500, false), { charge: 2400, refund: 100 });
   assert.deepEqual(settleUsagePaise(2500, 2000, 2500, true), { charge: 0, refund: 2500 });
+});
+
+test("coin quotes preserve the hardware floor and use only bounded reviewed game value and measured demand", () => {
+  assert.deepEqual(coinPricePerHour(2500, 0, 0), {
+    rateCoinUnitsPerHour: 2500, baseRateCoinUnitsPerHour: 2500,
+    gameValueMultiplierBps: 10000, demandMultiplierBps: 10000, demandReservations15m: 0
+  });
+  assert.equal(coinPricePerHour(2500, 0, 1).rateCoinUnitsPerHour, 2625);
+  assert.equal(coinPricePerHour(2500, 0, 99).rateCoinUnitsPerHour, 3000);
+  const combined = coinPricePerHour(2000, 25_000, 2);
+  assert.equal(combined.gameValueMultiplierBps, 11_000);
+  assert.equal(combined.demandMultiplierBps, 11_000);
+  assert.equal(combined.rateCoinUnitsPerHour, 2420);
+  assert.equal(coinPricePerHour(2500, null, 0).rateCoinUnitsPerHour, 2500);
+  assert.throws(() => coinPricePerHour(999, null, 0));
+});
+
+test("coin settlement uses exact integer centicoins and returns rounding remainder to treasury", () => {
+  assert.equal(usageChargeCoinUnits(2500, 30, 625), 21);
+  assert.deepEqual(splitCoinCharge(21), { hostCoinUnits: 18, treasuryFeeCoinUnits: 3 });
+  assert.deepEqual(splitCoinCharge(101), { hostCoinUnits: 90, treasuryFeeCoinUnits: 11 });
+  assert.deepEqual(splitCoinCharge(0), { hostCoinUnits: 0, treasuryFeeCoinUnits: 0 });
 });

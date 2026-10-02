@@ -1,5 +1,5 @@
 #ifndef ProductVersion
-  #define ProductVersion "0.1.0"
+  #define ProductVersion "0.2.0"
 #endif
 #ifndef HostExe
   #define HostExe "apps\host\target\release\p2play-host.exe"
@@ -45,6 +45,11 @@ Source: "{#HostReadme}"; DestDir: "{app}"; DestName: "README.txt"; Flags: ignore
 [Icons]
 Name: "{autoprograms}\P2Playr Host"; Filename: "{app}\P2PlayrHost.exe"
 Name: "{autodesktop}\P2Playr Host"; Filename: "{app}\P2PlayrHost.exe"; Tasks: desktopicon
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\p2playr"; ValueType: string; ValueName: ""; ValueData: "URL:P2Playr Host Pairing"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\p2playr"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\p2playr\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\P2PlayrHost.exe"" ""%1"""; Flags: uninsdeletekey
 
 [Run]
 Filename: "{app}\P2PlayrHost.exe"; Description: "Open P2Playr Host"; Flags: postinstall nowait skipifsilent

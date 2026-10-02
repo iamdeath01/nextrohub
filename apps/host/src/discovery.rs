@@ -1,8 +1,9 @@
 //! Read-only discovery of installed Steam and Epic games.
 //!
-//! Discovery never publishes or launches a title. A host must choose a local
-//! executable. A blank catalog ID creates a private owner installation.
+//! Discovery never publishes or launches a title. A host must choose the
+//! executable used to identify/capture the actual game process.
 
+use crate::config::{LaunchMethod, LaunchStrategy, LAUNCH_STRATEGY_VERSION};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::env;
@@ -14,9 +15,10 @@ pub struct DetectedGame {
     pub store: &'static str,
     pub title: String,
     pub install_dir: PathBuf,
-    /// Epic's manifest may identify a launchable EXE; Steam does not provide
-    /// a safe general mapping from app ID to the real game executable.
+    /// A manifest-provided Epic game executable. Steam has no safe general
+    /// mapping from app ID to the playable executable, so it remains empty.
     pub suggested_exe: Option<PathBuf>,
+    pub launch_strategy: LaunchStrategy,
 }
 
 pub fn discover_games() -> Vec<DetectedGame> {
@@ -39,6 +41,23 @@ fn discover_steam() -> Vec<DetectedGame> {
     if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
         roots.insert(PathBuf::from(local_app_data).join("Steam"));
     }
+    // Steam is frequently installed outside Program Files (including on
+    // secondary drives). Registry discovery is read-only and complements the
+    // standard locations above.
+    for key in steam_registry_keys() {
+        for value in ["SteamPath", "InstallPath"] {
+            if let Some(path) = registry_string(key, value) {
+                roots.insert(PathBuf::from(path));
+            }
+        }
+        if let Some(exe) = registry_string(key, "SteamExe") {
+            if let Some(parent) = Path::new(&exe).parent() {
+                roots.insert(parent.to_path_buf());
+            }
+        }
+    }
+
+    let launcher_exe = steam_launcher_exe();
 
     let mut libraries = BTreeSet::new();
     for root in roots {
@@ -76,6 +95,7 @@ fn discover_steam() -> Vec<DetectedGame> {
                 continue;
             };
             let pairs = vdf_pairs(&contents);
+            let app_id = steam_app_id(name, &pairs);
             let title = pairs
                 .iter()
                 .find(|(key, _)| key.eq_ignore_ascii_case("name"))
@@ -84,7 +104,8 @@ fn discover_steam() -> Vec<DetectedGame> {
                 .iter()
                 .find(|(key, _)| key.eq_ignore_ascii_case("installdir"))
                 .map(|(_, value)| value.clone());
-            let (Some(title), Some(install_dir)) = (title, install_dir) else {
+            let (Some(title), Some(install_dir), Some(app_id)) = (title, install_dir, app_id)
+            else {
                 continue;
             };
             let install_dir = library.join("steamapps/common").join(install_dir);
@@ -94,6 +115,13 @@ fn discover_steam() -> Vec<DetectedGame> {
                     title,
                     install_dir,
                     suggested_exe: None,
+                    launch_strategy: LaunchStrategy {
+                        version: LAUNCH_STRATEGY_VERSION,
+                        method: LaunchMethod::SteamApp {
+                            app_id,
+                            launcher_exe: launcher_exe.clone(),
+                        },
+                    },
                 });
             }
         }
@@ -127,6 +155,21 @@ fn discover_epic() -> Vec<DetectedGame> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())?
                 .to_owned();
+            let app_name = data
+                .get("AppName")
+                .and_then(Value::as_str)
+                .filter(|name| is_valid_epic_identity(name))?
+                .to_owned();
+            let namespace = data
+                .get("CatalogNamespace")
+                .and_then(Value::as_str)
+                .filter(|name| is_valid_epic_identity(name))?
+                .to_owned();
+            let catalog_item_id = data
+                .get("CatalogItemId")
+                .and_then(Value::as_str)
+                .filter(|name| is_valid_epic_identity(name))?
+                .to_owned();
             let install_dir = PathBuf::from(data.get("InstallLocation")?.as_str()?);
             if !install_dir.is_dir() {
                 return None;
@@ -149,6 +192,15 @@ fn discover_epic() -> Vec<DetectedGame> {
                 title,
                 install_dir,
                 suggested_exe,
+                launch_strategy: LaunchStrategy {
+                    version: LAUNCH_STRATEGY_VERSION,
+                    method: LaunchMethod::EpicApp {
+                        launch_uri: epic_shortcut_uri(&namespace, &catalog_item_id, &app_name),
+                        namespace,
+                        catalog_item_id,
+                        app_name,
+                    },
+                },
             })
         })
         .collect()
@@ -162,6 +214,190 @@ fn is_under(path: &Path, root: &Path) -> bool {
         return false;
     };
     path.starts_with(root)
+}
+
+fn is_numeric_id(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn steam_app_id(filename: &str, pairs: &[(String, String)]) -> Option<String> {
+    let filename_id = filename
+        .strip_prefix("appmanifest_")?
+        .strip_suffix(".acf")?;
+    if !is_numeric_id(filename_id) {
+        return None;
+    }
+    match pairs
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("appid"))
+        .map(|(_, value)| value.as_str())
+    {
+        Some(manifest_id) if manifest_id == filename_id && is_numeric_id(manifest_id) => {
+            Some(manifest_id.to_owned())
+        }
+        Some(_) => None,
+        None => Some(filename_id.to_owned()),
+    }
+}
+
+fn is_valid_epic_identity(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+fn registry_string(key: &str, value: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_READ, REG_SZ,
+    };
+    let (hive, subkey): (HKEY, &str) = if let Some(subkey) = key.strip_prefix("HKCU\\") {
+        (HKEY_CURRENT_USER, subkey)
+    } else if let Some(subkey) = key.strip_prefix("HKLM\\") {
+        (HKEY_LOCAL_MACHINE, subkey)
+    } else {
+        return None;
+    };
+    let subkey: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let value_name: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut opened = std::ptr::null_mut();
+    if unsafe { RegOpenKeyExW(hive, subkey.as_ptr(), 0, KEY_READ, &mut opened) } != 0 {
+        return None;
+    }
+    let mut kind = 0;
+    let mut byte_count = 0;
+    let query_size = unsafe {
+        RegQueryValueExW(
+            opened,
+            value_name.as_ptr(),
+            std::ptr::null(),
+            &mut kind,
+            std::ptr::null_mut(),
+            &mut byte_count,
+        )
+    };
+    if query_size != 0 || kind != REG_SZ || byte_count < 2 || byte_count > 65536 {
+        unsafe { RegCloseKey(opened) };
+        return None;
+    }
+    let mut bytes = vec![0u8; byte_count as usize];
+    let read_result = unsafe {
+        RegQueryValueExW(
+            opened,
+            value_name.as_ptr(),
+            std::ptr::null(),
+            &mut kind,
+            bytes.as_mut_ptr(),
+            &mut byte_count,
+        )
+    };
+    unsafe { RegCloseKey(opened) };
+    if read_result != 0 || kind != REG_SZ || byte_count < 2 || byte_count > bytes.len() as u32 {
+        return None;
+    }
+    let text = bytes[..byte_count as usize]
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|unit| *unit != 0)
+        .collect::<Vec<_>>();
+    let value = String::from_utf16(&text).ok()?;
+    (!value.trim().is_empty()).then_some(value)
+}
+
+fn steam_registry_keys() -> [&'static str; 3] {
+    [
+        r"HKCU\Software\Valve\Steam",
+        r"HKLM\Software\Valve\Steam",
+        r"HKLM\Software\WOW6432Node\Valve\Steam",
+    ]
+}
+
+fn steam_launcher_exe() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    for key in steam_registry_keys() {
+        if let Some(path) = registry_string(key, "SteamExe") {
+            candidates.push(PathBuf::from(path));
+        }
+        for value in ["SteamPath", "InstallPath"] {
+            if let Some(path) = registry_string(key, value) {
+                candidates.push(PathBuf::from(path).join("steam.exe"));
+            }
+        }
+    }
+    if let Some(program_files) = env::var_os("ProgramFiles(x86)") {
+        candidates.push(PathBuf::from(program_files).join("Steam/steam.exe"));
+    }
+    if let Some(program_files) = env::var_os("ProgramFiles") {
+        candidates.push(PathBuf::from(program_files).join("Steam/steam.exe"));
+    }
+    if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local_app_data).join("Steam/steam.exe"));
+    }
+    candidates.into_iter().find_map(|path| {
+        if !path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("steam.exe"))
+            || !path.is_file()
+            || !path
+                .parent()
+                .is_some_and(|parent| parent.join("steamapps").is_dir())
+        {
+            return None;
+        }
+        path.canonicalize().ok()
+    })
+}
+
+fn epic_shortcut_uri(namespace: &str, catalog_item_id: &str, app_name: &str) -> Option<String> {
+    let mut roots = Vec::new();
+    if let Some(program_data) = env::var_os("PROGRAMDATA") {
+        roots.push(PathBuf::from(program_data));
+    }
+    if let Some(app_data) = env::var_os("APPDATA") {
+        roots.push(PathBuf::from(app_data));
+    }
+    for root in roots {
+        let shortcuts = root
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Epic Games");
+        let Ok(entries) = fs::read_dir(shortcuts) else {
+            continue;
+        };
+        for entry in entries.flatten().take(256) {
+            let path = entry.path();
+            if !path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("url"))
+            {
+                continue;
+            }
+            let Ok(contents) = fs::read_to_string(path) else {
+                continue;
+            };
+            for line in contents.lines() {
+                let Some((key, uri)) = line.split_once('=') else {
+                    continue;
+                };
+                if key.trim().eq_ignore_ascii_case("URL")
+                    && crate::config::valid_epic_shortcut_uri(
+                        uri.trim(),
+                        namespace,
+                        catalog_item_id,
+                        app_name,
+                    )
+                {
+                    return Some(uri.trim().to_owned());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn vdf_pairs(input: &str) -> Vec<(String, String)> {
@@ -225,7 +461,7 @@ fn vdf_tokens(input: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_under, vdf_pairs};
+    use super::{is_numeric_id, is_under, is_valid_epic_identity, steam_app_id, vdf_pairs};
     use std::path::Path;
 
     #[test]
@@ -256,5 +492,25 @@ mod tests {
         assert!(is_under(&exe, &game));
         assert!(!is_under(&exe, Path::new("C:\\not-a-game-folder")));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn launcher_identities_are_retained_only_when_valid() {
+        assert!(is_numeric_id("230410"));
+        assert!(!is_numeric_id("230410?run"));
+        assert!(is_valid_epic_identity("ExampleApp_01-x"));
+        assert!(!is_valid_epic_identity("../ExampleApp"));
+    }
+
+    #[test]
+    fn steam_manifest_app_identity_must_match_its_installed_manifest_filename() {
+        let correct = vec![("appid".to_owned(), "230410".to_owned())];
+        assert_eq!(
+            steam_app_id("appmanifest_230410.acf", &correct).as_deref(),
+            Some("230410")
+        );
+        let mismatched = vec![("appid".to_owned(), "570".to_owned())];
+        assert_eq!(steam_app_id("appmanifest_230410.acf", &mismatched), None);
+        assert_eq!(steam_app_id("appmanifest_../../x.acf", &[]), None);
     }
 }

@@ -1,5 +1,6 @@
 //! A bounded process tree and a disposable profile prototype. This is not a
 //! complete filesystem sandbox; see README before using third-party games.
+use crate::config::{validate_steam_launcher, LaunchMethod, LaunchStrategy};
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{c_void, OsStr, OsString};
@@ -7,6 +8,7 @@ use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, SetLastError, FILETIME, HANDLE, HWND, LPARAM, RECT,
@@ -23,11 +25,12 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, GetExitCodeProcess, GetProcessTimes, OpenProcess, ResumeThread,
-    TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    STARTUPINFOW,
+    CreateProcessW, GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+    ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED,
+    CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, STARTUPINFOW,
 };
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, EnumWindows, GetClientRect, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
@@ -59,17 +62,115 @@ impl GameProcess {
         executable: &Path,
         launch_args: &[String],
         window_process: Option<&str>,
+        launch_strategy: &LaunchStrategy,
+        install_root: Option<&Path>,
         session_id: &str,
         trusted_profile: bool,
     ) -> Result<Self> {
+        Self::launch_inner(
+            executable,
+            launch_args,
+            window_process,
+            launch_strategy,
+            install_root,
+            session_id,
+            trusted_profile,
+            None,
+        )
+    }
+
+    pub fn launch_cancellable(
+        executable: &Path,
+        launch_args: &[String],
+        window_process: Option<&str>,
+        launch_strategy: &LaunchStrategy,
+        install_root: Option<&Path>,
+        session_id: &str,
+        trusted_profile: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
+        Self::launch_inner(
+            executable,
+            launch_args,
+            window_process,
+            launch_strategy,
+            install_root,
+            session_id,
+            trusted_profile,
+            Some(cancel),
+        )
+    }
+
+    fn launch_inner(
+        executable: &Path,
+        launch_args: &[String],
+        window_process: Option<&str>,
+        launch_strategy: &LaunchStrategy,
+        install_root: Option<&Path>,
+        session_id: &str,
+        trusted_profile: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self> {
+        launch_strategy.validate()?;
+        if !store_launch_allowed_for_profile(&launch_strategy.method, trusted_profile) {
+            bail!("Steam and Epic store launches use the signed-in Windows profile and are available only for private, owner-only play on this PC");
+        }
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            bail!("Game launch was cancelled before it started");
+        }
         let executable = executable.canonicalize()?;
         let working_dir = executable
             .parent()
             .context("Executable has no parent directory")?;
         let display_profile = crate::display_profile::DisplayProfileGuard::prepare(&executable)?;
+        match &launch_strategy.method {
+            LaunchMethod::CustomExe => {}
+            LaunchMethod::SteamApp {
+                app_id,
+                launcher_exe,
+            } => {
+                validate_launcher_target(&executable, install_root)?;
+                let request = if let Some(launcher_exe) = launcher_exe {
+                    LauncherRequest::SteamApp(launcher_exe.clone(), app_id.clone())
+                } else {
+                    LauncherRequest::Uri(format!("steam://rungameid/{app_id}"))
+                };
+                return Self::launch_via_launcher(
+                    &executable,
+                    request,
+                    window_process,
+                    display_profile,
+                    Duration::from_secs(180),
+                    cancel,
+                );
+            }
+            LaunchMethod::EpicApp {
+                app_name,
+                launch_uri,
+                ..
+            } => {
+                validate_launcher_target(&executable, install_root)?;
+                let uri = launch_uri.clone().with_context(|| format!(
+                    "Epic found {app_name}, but there is no matching installed Epic shortcut. Create its launcher shortcut or choose Custom EXE in Advanced settings."
+                ))?;
+                return Self::launch_via_launcher(
+                    &executable,
+                    LauncherRequest::Uri(uri),
+                    window_process,
+                    display_profile,
+                    Duration::from_secs(180),
+                    cancel,
+                );
+            }
+        }
         if trusted_profile {
-            let mut game =
-                Self::launch_trusted(&executable, working_dir, launch_args, window_process)?;
+            let mut game = Self::launch_trusted(
+                &executable,
+                working_dir,
+                launch_args,
+                window_process,
+                cancel,
+            )?;
             game.display_profile = display_profile;
             return Ok(game);
         }
@@ -181,7 +282,63 @@ impl GameProcess {
             disposable_profile,
             display_profile,
         };
-        game.wait_for_window(Duration::from_secs(30), None, &HashMap::new())?;
+        game.wait_for_window(Duration::from_secs(30), None, &HashMap::new(), cancel)?;
+        Ok(game)
+    }
+
+    fn launch_via_launcher(
+        executable: &Path,
+        request: LauncherRequest,
+        window_process: Option<&str>,
+        display_profile: Option<crate::display_profile::DisplayProfileGuard>,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self> {
+        if let Some(process) = window_process {
+            if !Path::new(process).file_name().is_some_and(|name| {
+                name.eq_ignore_ascii_case(executable.file_name().unwrap_or_default())
+            }) {
+                bail!("Store launch tracks the selected game executable; clear the separate process override and try again");
+            }
+        }
+        let matcher = ProcessMatcher::ExactPath(executable.to_path_buf());
+        let existing = process_ids_matching(&matcher);
+        if !existing.is_empty() {
+            bail!("The selected game is already running. Close it and try again so the Host can attach only to the game session it starts.");
+        }
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            bail!("Game launch was cancelled before the launcher started");
+        }
+        match &request {
+            LauncherRequest::SteamApp(launcher, app_id) => launch_steam_app(launcher, app_id)?,
+            LauncherRequest::Uri(uri) => open_launcher_uri(uri)?,
+        }
+        let (hwnd, pid) = wait_for_external_game_window(&matcher, &existing, timeout, cancel)?;
+        let process = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if process.is_null() {
+            bail!(
+                "Could not track the game process started by its launcher: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let mut game = Self {
+            job: None,
+            process,
+            root_pid: pid,
+            window_process: None,
+            window_process_created: None,
+            hwnd,
+            window_pid: pid,
+            disposable_profile: None,
+            display_profile,
+        };
+        game.prepare_captured_window()?;
         Ok(game)
     }
 
@@ -190,6 +347,7 @@ impl GameProcess {
         working_dir: &Path,
         launch_args: &[String],
         window_process: Option<&str>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Self> {
         // Personal games are owner-only, so use the ordinary Windows process
         // launch path and inherit the owner's environment. Some games reject
@@ -237,6 +395,7 @@ impl GameProcess {
             Duration::from_secs(60),
             window_process,
             &existing_target_processes,
+            cancel,
         )?;
         Ok(game)
     }
@@ -291,9 +450,13 @@ impl GameProcess {
         timeout: Duration,
         window_process: Option<&str>,
         existing_processes: &HashMap<u32, u64>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<()> {
         let until = Instant::now() + timeout;
         while Instant::now() < until {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                bail!("Game launch was cancelled");
+            }
             if window_process.is_none() && !process_is_running(self.process) {
                 bail!("Game exited before opening a window");
             }
@@ -392,6 +555,274 @@ impl GameProcess {
             "No visible game window appeared within {} seconds",
             timeout.as_secs()
         )
+    }
+
+    fn prepare_captured_window(&mut self) -> Result<()> {
+        let mut requested_size = None;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(350));
+            }
+            match prepare_window_for_capture(self.hwnd) {
+                Ok(size) => {
+                    requested_size = Some(size);
+                    if self.client_size() == Some(size) {
+                        std::thread::sleep(Duration::from_millis(450));
+                        if self.client_size() == Some(size) {
+                            break;
+                        }
+                    }
+                }
+                Err(error) if attempt == 2 => {
+                    eprintln!("Could not set game to a bordered capture resolution: {error:#}");
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(size) = requested_size {
+            if self.client_size() != Some(size) {
+                eprintln!(
+                    "Game changed its window size during startup; requested {}x{}, actual {:?}",
+                    size.0,
+                    size.1,
+                    self.client_size()
+                );
+            } else {
+                eprintln!(
+                    "Game window prepared as a bordered {}x{} client",
+                    size.0, size.1
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_launcher_target(executable: &Path, install_root: Option<&Path>) -> Result<()> {
+    let root = install_root
+        .context("This store launch is missing its detected local game folder")?
+        .canonicalize()
+        .context("The detected game folder is no longer available")?;
+    if !executable.starts_with(&root) {
+        bail!("The selected game executable must be inside its detected installation folder");
+    }
+    Ok(())
+}
+
+fn store_launch_allowed_for_profile(method: &LaunchMethod, owner_private: bool) -> bool {
+    owner_private || matches!(method, LaunchMethod::CustomExe)
+}
+
+enum ProcessMatcher {
+    ExactPath(PathBuf),
+}
+
+enum LauncherRequest {
+    Uri(String),
+    SteamApp(PathBuf, String),
+}
+
+fn launch_steam_app(launcher_exe: &Path, app_id: &str) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let launcher = validate_steam_launcher(launcher_exe)?;
+    std::process::Command::new(&launcher)
+        .arg("-applaunch")
+        .arg(app_id)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .with_context(|| {
+            format!(
+                "Could not start the installed Steam client at {}",
+                launcher.display()
+            )
+        })?;
+    Ok(())
+}
+
+fn open_launcher_uri(uri: &str) -> Result<()> {
+    let open = wide(OsStr::new("open"));
+    let target = wide(OsStr::new(uri));
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            open.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if (result as isize) <= 32 {
+        bail!("The normal game launcher could not open this title. Sign in to its launcher, finish any required update, then retry.");
+    }
+    Ok(())
+}
+
+fn process_ids_matching(matcher: &ProcessMatcher) -> HashMap<u32, u64> {
+    process_entries()
+        .into_iter()
+        .filter_map(|(pid, _, _image)| {
+            let process = unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                    0,
+                    pid,
+                )
+            };
+            if process.is_null() {
+                return None;
+            }
+            let matches = match matcher {
+                ProcessMatcher::ExactPath(path) => process_image_path(process)
+                    .is_some_and(|image_path| same_windows_path(&image_path, path)),
+            };
+            let created = matches.then(|| process_creation_time(process)).flatten();
+            unsafe { CloseHandle(process) };
+            created.map(|created| (pid, created))
+        })
+        .collect()
+}
+
+fn process_image_path(process: HANDLE) -> Option<PathBuf> {
+    let mut buffer = vec![0u16; 32768];
+    let mut length = buffer.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length) } == 0 {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(
+        &buffer[..length as usize],
+    )))
+}
+
+fn same_windows_path(left: &Path, right: &Path) -> bool {
+    fn normalized(path: &Path) -> String {
+        let value = path
+            .canonicalize()
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .replace('/', "\\");
+        value
+            .strip_prefix("\\\\?\\")
+            .unwrap_or(&value)
+            .to_ascii_lowercase()
+    }
+    normalized(left) == normalized(right)
+}
+
+fn wait_for_external_game_window(
+    matcher: &ProcessMatcher,
+    existing: &HashMap<u32, u64>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<(HWND, u32)> {
+    let until = Instant::now() + timeout;
+    let mut prior_candidate: Option<(HWND, u32, i64, Instant)> = None;
+    let mut draining_cancelled_launch = false;
+    while Instant::now() < until {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            draining_cancelled_launch = true;
+        }
+        let matching = process_ids_matching(matcher);
+        if draining_cancelled_launch {
+            close_new_matching_processes(matcher, existing, &matching);
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        let pids: HashSet<u32> = matching
+            .into_iter()
+            .filter(|(pid, created)| existing.get(pid) != Some(created))
+            .map(|(pid, _)| pid)
+            .collect();
+        let mut windows: Vec<(HWND, i64)> = Vec::new();
+        unsafe { EnumWindows(Some(collect_window), &mut windows as *mut _ as LPARAM) };
+        let mut best: Option<(HWND, u32, i64)> = None;
+        for (hwnd, area) in windows {
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            if pids.contains(&pid)
+                && area >= 320 * 200
+                && best.is_none_or(|(_, _, best_area)| area > best_area)
+            {
+                best = Some((hwnd, pid, area));
+            }
+        }
+        if let Some((hwnd, pid, area)) = best {
+            match prior_candidate {
+                Some((previous, previous_pid, previous_area, since))
+                    if previous == hwnd
+                        && previous_pid == pid
+                        && previous_area == area
+                        && since.elapsed() >= Duration::from_secs(2) =>
+                {
+                    return Ok((hwnd, pid));
+                }
+                Some((previous, previous_pid, previous_area, since))
+                    if previous == hwnd && previous_pid == pid && previous_area == area =>
+                {
+                    prior_candidate = Some((previous, previous_pid, previous_area, since));
+                }
+                _ => prior_candidate = Some((hwnd, pid, area, Instant::now())),
+            }
+        } else {
+            prior_candidate = None;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    if draining_cancelled_launch {
+        bail!("Game launch was cancelled; its bounded launch watch has finished");
+    }
+    bail!("The normal launcher opened, but no new stable game window appeared within {} seconds. Sign in, finish any update, launch the game once manually if it requires a Play click, then retry.", timeout.as_secs())
+}
+
+fn close_new_matching_processes(
+    matcher: &ProcessMatcher,
+    existing: &HashMap<u32, u64>,
+    matching: &HashMap<u32, u64>,
+) {
+    for (&pid, &created) in matching {
+        if existing.get(&pid) == Some(&created) {
+            continue;
+        }
+        let process = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if process.is_null() {
+            continue;
+        }
+        let still_target = process_creation_time(process) == Some(created)
+            && match matcher {
+                ProcessMatcher::ExactPath(path) => process_image_path(process)
+                    .is_some_and(|actual| same_windows_path(&actual, path)),
+            };
+        if still_target {
+            let mut windows: Vec<(HWND, i64)> = Vec::new();
+            unsafe { EnumWindows(Some(collect_window), &mut windows as *mut _ as LPARAM) };
+            for (hwnd, _) in windows {
+                let mut window_pid = 0;
+                unsafe { GetWindowThreadProcessId(hwnd, &mut window_pid) };
+                if window_pid == pid {
+                    unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+                }
+            }
+            if unsafe { WaitForSingleObject(process, 2500) } != 0 {
+                if process_creation_time(process) == Some(created)
+                    && process_image_path(process).is_some_and(|actual| {
+                        matches!(matcher, ProcessMatcher::ExactPath(path) if same_windows_path(&actual, path))
+                    })
+                {
+                    unsafe {
+                        TerminateProcess(process, 0);
+                        WaitForSingleObject(process, 3000);
+                    }
+                }
+            }
+        }
+        unsafe { CloseHandle(process) };
     }
 }
 
@@ -760,7 +1191,12 @@ fn process_entries() -> Vec<(u32, u32, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{capture_dimensions, quote_windows_argument};
+    use super::{
+        capture_dimensions, quote_windows_argument, same_windows_path,
+        store_launch_allowed_for_profile,
+    };
+    use crate::config::LaunchMethod;
+    use std::path::Path;
 
     #[test]
     fn capture_size_uses_a_standard_resolution_that_fits_the_monitor() {
@@ -791,6 +1227,40 @@ mod tests {
             quote_windows_argument("C:\\Folder Name\\"),
             "\"C:\\Folder Name\\\\\""
         );
+    }
+
+    #[test]
+    fn process_image_matching_uses_exact_windows_path_case_insensitively() {
+        assert!(same_windows_path(
+            Path::new(r"C:\Games\Warframe\Warframe.x64.exe"),
+            Path::new(r"c:\games\warframe\WARFRAME.X64.EXE")
+        ));
+        assert!(!same_windows_path(
+            Path::new(r"C:\Games\Warframe\Warframe.x64.exe"),
+            Path::new(r"C:\Other\Warframe.x64.exe")
+        ));
+    }
+
+    #[test]
+    fn store_launches_fail_closed_for_non_private_sessions() {
+        let steam = LaunchMethod::SteamApp {
+            app_id: "230410".into(),
+            launcher_exe: None,
+        };
+        let epic = LaunchMethod::EpicApp {
+            namespace: "ns".into(),
+            catalog_item_id: "item".into(),
+            app_name: "Example".into(),
+            launch_uri: None,
+        };
+        assert!(store_launch_allowed_for_profile(
+            &LaunchMethod::CustomExe,
+            false
+        ));
+        assert!(!store_launch_allowed_for_profile(&steam, false));
+        assert!(!store_launch_allowed_for_profile(&epic, false));
+        assert!(store_launch_allowed_for_profile(&steam, true));
+        assert!(store_launch_allowed_for_profile(&epic, true));
     }
 }
 

@@ -1,9 +1,10 @@
-/** 100 centicoins = 1 displayed coin. Values are integer centicoins and have no cash value. */
+/** 100 centicoins = 1 displayed coin. Coin units never represent cash. */
 export const COIN_DISPLAY_SCALE = 100;
 
+/** Compatibility adapter for old coin rows stored in *_paise columns. */
 export function paiseToCoinUnits(paise: number): number {
   if (!Number.isSafeInteger(paise) || paise < 0) throw new Error("Paise must be a non-negative safe integer");
-  // Keep the existing locked host quote, with ₹1 represented by 100 internal units.
+  // Historical coin rows were stored as centicoins in paise-named columns.
   return paise;
 }
 

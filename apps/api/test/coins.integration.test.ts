@@ -64,6 +64,9 @@ integration("coin grants, transfers, reservation spending and usage settlement a
     const recipient = await signup("coin-recipient");
     const hostCookie = { cookie: host.cookie };
     const playerCookie = { cookie: player.cookie };
+    const recipientCookie = { cookie: recipient.cookie };
+    const emptyWallet = await app.inject({ method: "GET", url: "/coins/wallet", headers: playerCookie });
+    assert.equal(emptyWallet.json().balanceCoinUnits, 0, "ordinary verified signup does not mint coins");
     const machine = await app.inject({ method: "POST", url: "/host/machines", headers: hostCookie,
       payload: { name: "Coin test PC", gpu: "NVIDIA RTX 4060", basePricePerHourPaise: 2500 } });
     assert.equal(machine.statusCode, 201, machine.body);
@@ -138,21 +141,35 @@ integration("coin grants, transfers, reservation spending and usage settlement a
     await app.inject({ method: "PATCH", url: `/host/machines/${machineId}`, headers: agent, payload: { hostingEnabled: true } });
     await app.inject({ method: "POST", url: `/host/machines/${machineId}/heartbeat`, headers: agent, payload: {} });
 
-    const grantKey = randomUUID();
-    const grant = await app.inject({ method: "POST", url: "/admin/coins/grant", headers: { "x-admin-token": adminToken },
-      payload: { userId: player.id, amountUnits: 2000, reason: "integration test bootstrap", idempotencyKey: grantKey } });
-    assert.equal(grant.statusCode, 200, grant.body);
-    assert.equal(grant.json().balanceUnits, 2000);
-    const grantReplay = await app.inject({ method: "POST", url: "/admin/coins/grant", headers: { "x-admin-token": adminToken },
-      payload: { userId: player.id, amountUnits: 2000, reason: "integration test bootstrap", idempotencyKey: grantKey } });
-    assert.equal(grantReplay.statusCode, 200);
-    assert.equal(grantReplay.json().balanceUnits, 2000);
+    const inviteKey = randomUUID();
+    const invitation = await app.inject({ method: "POST", url: "/admin/coin-invites", headers: { "x-admin-token": adminToken },
+      payload: { email: `coin-player-${suffix}@example.test`, reason: "verified pilot participant", idempotencyKey: inviteKey } });
+    assert.equal(invitation.statusCode, 200, invitation.body);
+    assert.equal(invitation.json().amountCoinUnits, 3000);
+    assert.match(invitation.json().inviteUrl, /#invite=/);
+    const invitationReplay = await app.inject({ method: "POST", url: "/admin/coin-invites", headers: { "x-admin-token": adminToken },
+      payload: { email: `coin-player-${suffix}@example.test`, reason: "verified pilot participant", idempotencyKey: inviteKey } });
+    assert.equal(invitationReplay.statusCode, 200);
+    assert.equal(invitationReplay.json().inviteId, invitation.json().inviteId);
+    assert.equal(invitationReplay.json().inviteCode, null, "idempotent invitation replay never reveals a prior code");
+    const mismatchedInvite = await app.inject({ method: "POST", url: "/admin/coin-invites", headers: { "x-admin-token": adminToken },
+      payload: { email: `coin-recipient-${suffix}@example.test`, reason: "verified pilot participant", idempotencyKey: randomUUID() } });
+    assert.equal(mismatchedInvite.statusCode, 200);
+    const wrongEmailClaim = await app.inject({ method: "POST", url: "/coins/invites/redeem", headers: playerCookie,
+      payload: { code: mismatchedInvite.json().inviteCode } });
+    assert.equal(wrongEmailClaim.statusCode, 403, "starter code is bound to the invited email");
+    const claimPayload = { code: invitation.json().inviteCode as string };
+    const claims = await Promise.all([0, 1].map(() => app.inject({ method: "POST", url: "/coins/invites/redeem",
+      headers: playerCookie, payload: claimPayload })));
+    for (const claim of claims) assert.equal(claim.statusCode, 200, claim.body);
+    assert.equal(claims[0].json().grantId, claims[1].json().grantId, "racing retries resolve to one grant");
+    assert.equal((await app.inject({ method: "GET", url: "/coins/wallet", headers: playerCookie })).json().balanceCoinUnits, 3000);
 
     const transferKey = randomUUID();
-    const transferBody = { recipient: `coin-recipient-${suffix}@example.test`, amountUnits: 1000, idempotencyKey: transferKey };
+    const transferBody = { recipient: `coin-recipient-${suffix}@example.test`, amountCoinUnits: 1000, idempotencyKey: transferKey };
     const transfer = await app.inject({ method: "POST", url: "/coins/transfer", headers: playerCookie, payload: transferBody });
     assert.equal(transfer.statusCode, 200, transfer.body);
-    assert.equal(transfer.json().balanceUnits, 1000);
+    assert.equal(transfer.json().balanceCoinUnits, 2000);
     const transferReplay = await app.inject({ method: "POST", url: "/coins/transfer", headers: playerCookie, payload: transferBody });
     assert.equal(transferReplay.statusCode, 200, transferReplay.body);
     assert.equal(transferReplay.json().transferId, transfer.json().transferId);
@@ -161,9 +178,9 @@ integration("coin grants, transfers, reservation spending and usage settlement a
       const transferId = randomUUID();
       await negativeDebit.query("BEGIN");
       await negativeDebit.query(`INSERT INTO coin_transfers(id,sender_id,recipient_id,amount,idempotency_key)
-        VALUES($1,$2,$3,1001,$4)`, [transferId, player.id, recipient.id, randomUUID()]);
+        VALUES($1,$2,$3,2001,$4)`, [transferId, player.id, recipient.id, randomUUID()]);
       await negativeDebit.query(`INSERT INTO coin_ledger(id,user_id,delta,kind,transfer_id)
-        VALUES($1,$2,-1001,'transfer_sent',$3),($4,$5,1001,'transfer_received',$3)`,
+        VALUES($1,$2,-2001,'transfer_sent',$3),($4,$5,2001,'transfer_received',$3)`,
         [randomUUID(), player.id, transferId, randomUUID(), recipient.id]);
       await assert.rejects(negativeDebit.query("COMMIT"), /coin balance is outside the supported range/);
       await negativeDebit.query("ROLLBACK");
@@ -174,14 +191,16 @@ integration("coin grants, transfers, reservation spending and usage settlement a
     assert.equal(reserve.statusCode, 201, reserve.body);
     sessionId = reserve.json().session.id;
     const heldUnits = reserve.json().quote.amountCoinUnits as number;
-    assert.equal(heldUnits, reserve.json().session.prepayAmountPaise);
+    assert.equal(heldUnits, reserve.json().session.prepayCoinUnits);
+    assert.equal(reserve.json().quote.hardwareBaseCoinUnitsPerHour, 2500);
+    assert.equal(reserve.json().quote.currency, "COIN");
     const paid = await app.inject({ method: "POST", url: `/sessions/${sessionId}/payment/coins`, headers: playerCookie, payload: {} });
     assert.equal(paid.statusCode, 200, paid.body);
     assert.equal(paid.json().session.status, "payment_confirmed");
     const replay = await app.inject({ method: "POST", url: `/sessions/${sessionId}/payment/coins`, headers: playerCookie, payload: {} });
     assert.equal(replay.statusCode, 200, replay.body);
     const insufficient = await app.inject({ method: "POST", url: "/coins/transfer", headers: playerCookie,
-      payload: { recipient: recipient.id, amountUnits: 1001, idempotencyKey: randomUUID() } });
+      payload: { recipient: recipient.id, amountCoinUnits: 2000 - heldUnits + 1, idempotencyKey: randomUUID() } });
     assert.equal(insufficient.statusCode, 402);
 
     const service = new SessionService(config);
@@ -196,26 +215,32 @@ integration("coin grants, transfers, reservation spending and usage settlement a
     await pool.query("UPDATE sessions SET active_at=now()-interval '30 seconds' WHERE id=$1", [sessionId]);
     const ended = await service.end(sessionId, "player_end");
     assert.equal(ended.status, "settled");
-    const chargedUnits = ended.chargeAmountPaise ?? 0;
+    const chargedUnits = ended.chargeCoinUnits ?? 0;
     assert.ok(chargedUnits > 0 && chargedUnits < 100, `30 seconds should charge exact sub-coin usage, got ${chargedUnits}`);
     await service.settle(sessionId);
     const playerWallet = await app.inject({ method: "GET", url: "/coins/wallet", headers: playerCookie });
     const hostWallet = await app.inject({ method: "GET", url: "/coins/wallet", headers: hostCookie });
-    const recipientWallet = await app.inject({ method: "GET", url: "/coins/wallet", headers: { cookie: (await app.inject({
-      method: "POST", url: "/auth/login", payload: { email: `coin-recipient-${suffix}@example.test`, password: "coin-test-password-long" }
-    })).headers["set-cookie"] as string } });
-    assert.equal(playerWallet.json().balanceUnits, 1000 - chargedUnits);
-    assert.equal(hostWallet.json().balanceUnits, chargedUnits);
-    assert.equal(hostWallet.json().totalEarnedUnits, chargedUnits);
-    assert.equal(recipientWallet.json().balanceUnits, 1000);
+    const recipientWallet = await app.inject({ method: "GET", url: "/coins/wallet", headers: recipientCookie });
+    const hostShare = Math.floor(chargedUnits * 0.9);
+    const treasuryFee = chargedUnits - hostShare;
+    assert.equal(playerWallet.json().balanceCoinUnits, 2000 - chargedUnits);
+    assert.equal(hostWallet.json().balanceCoinUnits, hostShare);
+    assert.equal(hostWallet.json().earnedCoinUnits, hostShare);
+    assert.equal(recipientWallet.json().balanceCoinUnits, 1000);
     const rows = await pool.query("SELECT user_id,kind,delta FROM coin_ledger WHERE session_id=$1 ORDER BY kind", [sessionId]);
     assert.deepEqual(rows.rows.map((row) => [row.kind, Number(row.delta)]), [
-      ["session_earn", chargedUnits],
+      ["session_earn", hostShare],
       ["session_refund", heldUnits - chargedUnits],
       ["session_spend", -heldUnits]
     ]);
     await assert.rejects(pool.query("UPDATE coin_ledger SET delta=delta WHERE session_id=$1", [sessionId]), /append only/);
     await assert.rejects(pool.query("DELETE FROM coin_ledger WHERE session_id=$1", [sessionId]), /append only/);
+    const feeRow = await pool.query("SELECT delta FROM coin_treasury_ledger WHERE session_id=$1 AND kind='session_fee'", [sessionId]);
+    assert.equal(Number(feeRow.rows[0].delta), treasuryFee);
+    const firstReconciliation = await app.inject({ method: "GET", url: "/admin/coins/reconciliation", headers: { "x-admin-token": adminToken } });
+    assert.equal(firstReconciliation.statusCode, 200, firstReconciliation.body);
+    assert.equal(firstReconciliation.json().seedCoinUnits, 300000);
+    assert.equal(firstReconciliation.json().reconciles, true);
     const invalidCredit = await pool.connect();
     try {
       await invalidCredit.query("BEGIN");
@@ -224,6 +249,51 @@ integration("coin grants, transfers, reservation spending and usage settlement a
       await assert.rejects(invalidCredit.query("COMMIT"), /coin session credits exceed its reserved debit/);
       await invalidCredit.query("ROLLBACK");
     } finally { invalidCredit.release(); }
+
+    const playerBeforeStartupFault = playerWallet.json().balanceCoinUnits as number;
+    const treasuryBeforeStartupFault = firstReconciliation.json().treasuryBalanceCoinUnits as number;
+    const unusedReserve = await app.inject({ method: "POST", url: "/sessions/reserve", headers: playerCookie,
+      payload: { installationId: installation.json().installation.id, minutes: 15 } });
+    assert.equal(unusedReserve.statusCode, 201, unusedReserve.body);
+    const unusedId = unusedReserve.json().session.id as string;
+    const unusedHeld = unusedReserve.json().quote.amountCoinUnits as number;
+    const unusedPaid = await app.inject({ method: "POST", url: `/sessions/${unusedId}/payment/coins`, headers: playerCookie, payload: {} });
+    assert.equal(unusedPaid.statusCode, 200, unusedPaid.body);
+    const startupDeadline = await pool.query("SELECT startup_expires_at > now()+interval '230 seconds' AS at_least_230s FROM sessions WHERE id=$1", [unusedId]);
+    assert.equal(startupDeadline.rows[0].at_least_230s, true, "startup grace is four minutes from payment");
+    const startupFault = await service.end(unusedId, "startup_timeout");
+    assert.equal(startupFault.status, "settled");
+    assert.equal(startupFault.chargeCoinUnits, 0);
+    assert.equal(startupFault.refundCoinUnits, unusedHeld);
+    const afterStartupRefund = await app.inject({ method: "GET", url: "/coins/wallet", headers: playerCookie });
+    assert.equal(afterStartupRefund.json().balanceCoinUnits, playerBeforeStartupFault);
+    const noHostEarning = await pool.query("SELECT id FROM coin_ledger WHERE session_id=$1 AND kind='session_earn'", [unusedId]);
+    const noTreasuryFee = await pool.query("SELECT id FROM coin_treasury_ledger WHERE session_id=$1 AND kind='session_fee'", [unusedId]);
+    assert.equal(noHostEarning.rowCount, 0);
+    assert.equal(noTreasuryFee.rowCount, 0);
+    const afterRefundReconciliation = await app.inject({ method: "GET", url: "/admin/coins/reconciliation", headers: { "x-admin-token": adminToken } });
+    assert.equal(afterRefundReconciliation.json().treasuryBalanceCoinUnits, treasuryBeforeStartupFault);
+    assert.equal(afterRefundReconciliation.json().reconciles, true);
+
+    const emptyPoolGrant = await app.inject({ method: "POST", url: "/admin/coins/grant", headers: { "x-admin-token": adminToken },
+      payload: { userId: recipient.id, amountCoinUnits: treasuryBeforeStartupFault,
+        reason: "deplete treasury integration pool", idempotencyKey: randomUUID() } });
+    assert.equal(emptyPoolGrant.statusCode, 200, emptyPoolGrant.body);
+    assert.equal(emptyPoolGrant.json().treasuryBalanceCoinUnits, 0);
+    const exhaustedInvite = await app.inject({ method: "POST", url: "/admin/coin-invites", headers: { "x-admin-token": adminToken },
+      payload: { email: `coin-host-${suffix}@example.test`, reason: "verified pilot participant", idempotencyKey: randomUUID() } });
+    assert.equal(exhaustedInvite.statusCode, 200);
+    const exhaustedClaim = await app.inject({ method: "POST", url: "/coins/invites/redeem", headers: hostCookie,
+      payload: { code: exhaustedInvite.json().inviteCode } });
+    assert.equal(exhaustedClaim.statusCode, 409);
+    assert.match(exhaustedClaim.json().error, /pool is depleted/);
+    const zeroPoolGrant = await app.inject({ method: "POST", url: "/admin/coins/grant", headers: { "x-admin-token": adminToken },
+      payload: { userId: host.id, amountCoinUnits: 1, reason: "verify depleted treasury", idempotencyKey: randomUUID() } });
+    assert.equal(zeroPoolGrant.statusCode, 409);
+    const finalReconciliation = await app.inject({ method: "GET", url: "/admin/coins/reconciliation", headers: { "x-admin-token": adminToken } });
+    assert.equal(finalReconciliation.json().treasuryBalanceCoinUnits, 0);
+    assert.equal(finalReconciliation.json().totalSupplyCoinUnits, 300000);
+    assert.equal(finalReconciliation.json().reconciles, true);
   } finally {
     // Coin rows are append only. The integration runner drops this entire isolated schema afterward.
     await app.close();

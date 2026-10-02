@@ -1,9 +1,11 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ArrowRight, LockKeyhole, X } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { RecoveryCodeNotice } from "@/components/RecoveryCodeNotice";
+import { post } from "@/lib/api";
+import { clearInviteCodeFragment, inviteCodeFromFragment } from "@/lib/inviteCode";
 
 type AuthMode = "login" | "register" | "recover";
 
@@ -12,11 +14,16 @@ export function AuthModal({ onClose, onSuccess, initialMode = "login" }: { onClo
   const [mode, setMode] = useState<AuthMode>(initialMode);
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
+  const [inviteCode, setInviteCode] = useState("");
   const [password, setPassword] = useState("");
   const [recoveryCode, setRecoveryCode] = useState("");
   const [issuedCode, setIssuedCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [inviteNote, setInviteNote] = useState("");
+  const [inviteClaimed, setInviteClaimed] = useState(false);
+
+  useEffect(() => { const code = inviteCodeFromFragment(); if (code) setInviteCode(current => current || code); }, []);
 
   function changeMode(next: AuthMode) {
     setMode(next);
@@ -32,6 +39,20 @@ export function AuthModal({ onClose, onSuccess, initialMode = "login" }: { onClo
     try {
       if (mode === "register") {
         const code = await register(name.trim(), email.trim(), password);
+        if (inviteCode.trim()) {
+          try {
+            const grant = await post<{ amountCoinUnits: number; coinScale: number }>("/coins/invites/redeem", { code: inviteCode.trim() });
+            clearInviteCodeFragment(inviteCode.trim());
+            setInviteClaimed(true);
+            setInviteNote(`Invite redeemed. ${(grant.amountCoinUnits / grant.coinScale).toLocaleString(undefined, { maximumFractionDigits: 2 })} starter coins added.`);
+          } catch (cause) {
+            setInviteClaimed(false);
+            setInviteNote(`Account created. This invite could not be redeemed: ${cause instanceof Error ? cause.message : "please try again from your wallet"} You can retry it from Coins & transfers.`);
+          }
+        } else {
+          setInviteNote("");
+          setInviteClaimed(false);
+        }
         setIssuedCode(code);
         onSuccess?.();
       } else if (mode === "recover") {
@@ -60,6 +81,7 @@ export function AuthModal({ onClose, onSuccess, initialMode = "login" }: { onClo
       <div className="auth-mark"><LockKeyhole size={22}/></div>
       {needsCodeAcknowledgement ? <>
         <h2>Save your recovery code.</h2>
+        {inviteNote && <div className={inviteClaimed ? "picker-summary" : "inline-error"} role={inviteClaimed ? "status" : "alert"}>{inviteNote}</div>}
         <RecoveryCodeNotice code={issuedCode} onContinue={() => { setIssuedCode(""); onClose(); }}/>
       </> : <>
         <span className="eyebrow">YOUR PASS TO PLAY</span>
@@ -68,6 +90,7 @@ export function AuthModal({ onClose, onSuccess, initialMode = "login" }: { onClo
         <form onSubmit={submit} className="auth-form">
           {mode === "register" && <label>Full name<input autoComplete="name" required minLength={2} value={name} onChange={event => setName(event.target.value)} placeholder="Your name" disabled={busy}/></label>}
           <label>Email<input autoComplete="email" type="email" required value={email} onChange={event => setEmail(event.target.value)} placeholder="you@example.com" disabled={busy}/></label>
+          {mode === "register" && <label>University pilot invite code <span className="optional">Optional</span><input autoComplete="off" maxLength={160} value={inviteCode} onChange={event => setInviteCode(event.target.value)} placeholder="Enter a code if you received one" disabled={busy}/><span className="field-hint">Starter coins are only available to eligible participants with a valid invite.</span></label>}
           {mode === "recover" && <label>Account recovery code<input autoComplete="off" required value={recoveryCode} onChange={event => setRecoveryCode(event.target.value)} placeholder="Paste your saved code" disabled={busy}/></label>}
           <label>{mode === "recover" ? "New password" : "Password"}<input autoComplete={mode === "login" ? "current-password" : "new-password"} type="password" required minLength={mode === "login" ? undefined : 10} value={password} onChange={event => setPassword(event.target.value)} placeholder={mode === "login" ? "Your password" : "At least 10 characters"} disabled={busy}/></label>
           {error && <div className="inline-error" role="alert">{error}</div>}

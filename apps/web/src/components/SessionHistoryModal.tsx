@@ -2,18 +2,22 @@
 
 import { useEffect, useState } from "react";
 import { Clock3, Coins, RefreshCw, X } from "lucide-react";
-import { api, rupees } from "@/lib/api";
+import { api, legacyRupees } from "@/lib/api";
 
 type PlayerSession = {
   id: string;
   gameTitle: string;
   machineName: string;
   status: string;
-  paymentMode: string | null;
-  prepayCoinUnits: number;
+  currency: "COIN" | "INR" | null;
+  reservedCoinUnits: number | null;
   chargeCoinUnits: number | null;
+  refundCoinUnits: number | null;
+  hostEarningsCoinUnits: number | null;
+  rateCoinUnitsPerHour: number | null;
   coinScale: number;
-  prepayAmountPaise: number;
+  // Retained only to display records created by the historical cash flow.
+  prepayAmountPaise: number | null;
   hostEarningsPaise: number | null;
   refundAmountPaise: number | null;
   amountPaise: number | null;
@@ -62,12 +66,14 @@ export function SessionHistoryModal({ onClose }: { onClose: () => void }) {
         : loading ? <div className="earnings-empty surface">Loading your sessions…</div>
           : sessions.length ? <div className="earnings-table surface">{sessions.map(session => <article className="earnings-row" key={session.id} style={{ gridTemplateColumns: "1fr auto" }}>
             <span><strong>{session.gameTitle}</strong><small style={{ display: "block" }}>{session.machineName} · {session.status.replaceAll("_", " ")} · {sessionDate(session.createdAt)}{session.durationSeconds !== null ? ` · ${duration(session.durationSeconds)}` : ""}</small>
-              {session.paymentMode === "coins" ? <small style={{ display: "block" }}>Reserved {coinAmount(session.prepayCoinUnits, session.coinScale)} · Charged {session.chargeCoinUnits === null ? "pending" : coinAmount(session.chargeCoinUnits, session.coinScale)}{session.refundAmountPaise ? ` · Refunded ${coinAmount(session.refundAmountPaise, 100)}` : ""}{session.hostEarningsPaise !== null ? ` · Host earned ${coinAmount(session.hostEarningsPaise, 100)}` : ""}</small> : session.refundAmountPaise ? <small style={{ display: "block" }}>Refunded {rupees(session.refundAmountPaise, 2)}</small> : null}
+              {session.currency === "COIN" ? <small style={{ display: "block" }}>Reserved {coinAmount(session.reservedCoinUnits ?? 0, session.coinScale)} · Charged {session.chargeCoinUnits === null ? "pending" : coinAmount(session.chargeCoinUnits, session.coinScale)}{session.refundCoinUnits ? ` · Refunded ${coinAmount(session.refundCoinUnits, session.coinScale)}` : ""}{session.hostEarningsCoinUnits !== null ? ` · Host earned ${coinAmount(session.hostEarningsCoinUnits, session.coinScale)}` : ""}</small>
+                : session.currency === "INR" ? <small style={{ display: "block" }}>Historical cash session{session.refundAmountPaise ? ` · Refunded ${legacyRupees(session.refundAmountPaise, 2)}` : ""}</small>
+                  : null}
             </span>
-            <strong>{session.paymentMode === "coins" ? <><Coins size={14}/> {session.chargeCoinUnits === null ? "Pending" : coinAmount(session.chargeCoinUnits, session.coinScale)}</> : session.amountPaise === null ? "—" : rupees(session.amountPaise, 2)}</strong>
+            <strong>{session.currency === "COIN" ? session.chargeCoinUnits === null ? "Pending" : <><Coins size={14}/> {coinAmount(session.chargeCoinUnits, session.coinScale)}</> : session.currency === "INR" && session.amountPaise !== null ? legacyRupees(session.amountPaise, 2) : "—"}</strong>
           </article>)}</div>
             : <div className="earnings-empty surface">No play sessions yet. Choose an available game to get started.</div>}
-      <small className="field-hint" style={{ display: "block", marginTop: 12 }}>Coin sessions show the finalized charge when available; ongoing sessions show their reserved amount.</small>
+      <small className="field-hint" style={{ display: "block", marginTop: 12 }}>Coin sessions show the finalized charge when available. Historical sessions keep their original recorded currency.</small>
     </section>
   </div>;
 }

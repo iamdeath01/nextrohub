@@ -24,7 +24,7 @@ test("API boots and anonymous auth state is explicit", async () => {
     const version = await app.inject({ method: "GET", url: "/version" });
     assert.equal(version.statusCode, 200);
     assert.deepEqual(version.json(), {
-      service: "p2playr-api", version: "0.1.0",
+      service: "p2playr-api", version: "0.2.0",
       buildId: process.env.RENDER_GIT_COMMIT || process.env.P2PLAY_BUILD_ID || "unknown",
       protocolMajor: 1,
     });
@@ -47,7 +47,7 @@ test("production responses add HSTS without broad subdomain scope", async () => 
   }
 });
 
-test("platform config advertises only enabled checkout modes and never returns gateway credentials", async () => {
+test("platform config is coin-only regardless of gateway configuration", async () => {
   const fetchConfig = async (env: NodeJS.ProcessEnv) => {
     const app = await buildServer(configFromEnv(env));
     try {
@@ -57,17 +57,34 @@ test("platform config advertises only enabled checkout modes and never returns g
     } finally { await app.close(); }
   };
   assert.deepEqual(await fetchConfig({ NODE_ENV: "production" }), {
-    coinScale: 100, coinsEnabled: true, cashCheckoutEnabled: false
+    currency: "COIN", coinScale: 100, coinsEnabled: true, cashCheckoutEnabled: false,
+    starterCoinUnits: 3000, starterInviteRequired: true, hostShareBasisPoints: 9000, platformFeeBasisPoints: 1000
   });
   assert.deepEqual(await fetchConfig({ NODE_ENV: "production", RAZORPAY_KEY_ID: "rzp_test_not_live", RAZORPAY_KEY_SECRET: "test-secret" }), {
-    coinScale: 100, coinsEnabled: true, cashCheckoutEnabled: false
+    currency: "COIN", coinScale: 100, coinsEnabled: true, cashCheckoutEnabled: false,
+    starterCoinUnits: 3000, starterInviteRequired: true, hostShareBasisPoints: 9000, platformFeeBasisPoints: 1000
   });
   const configured = await fetchConfig({ NODE_ENV: "production", RAZORPAY_KEY_ID: "rzp_live_testkey", RAZORPAY_KEY_SECRET: "configured-secret" });
-  assert.deepEqual(configured, { coinScale: 100, coinsEnabled: true, cashCheckoutEnabled: true });
+  assert.deepEqual(configured, { currency: "COIN", coinScale: 100, coinsEnabled: true, cashCheckoutEnabled: false,
+    starterCoinUnits: 3000, starterInviteRequired: true, hostShareBasisPoints: 9000, platformFeeBasisPoints: 1000 });
   assert.ok(!JSON.stringify(configured).includes("configured-secret"));
   assert.deepEqual(await fetchConfig({ NODE_ENV: "test", MOCK_PAYMENTS: "true" }), {
-    coinScale: 100, coinsEnabled: true, cashCheckoutEnabled: true
+    currency: "COIN", coinScale: 100, coinsEnabled: true, cashCheckoutEnabled: false,
+    starterCoinUnits: 3000, starterInviteRequired: true, hostShareBasisPoints: 9000, platformFeeBasisPoints: 1000
   });
+});
+
+test("legacy cash verification and mock checkout are rejected", async () => {
+  const app = await buildServer(configFromEnv({ NODE_ENV: "test", MOCK_PAYMENTS: "true" }));
+  try {
+    const verify = await app.inject({ method: "POST", url: "/sessions/00000000-0000-4000-8000-000000000001/payment/verify",
+      payload: { razorpay_order_id: "legacy", razorpay_payment_id: "legacy", razorpay_signature: "legacy" } });
+    assert.equal(verify.statusCode, 409);
+    assert.match(verify.json().error, /Cash checkout is disabled/);
+    const mock = await app.inject({ method: "POST", url: "/sessions/00000000-0000-4000-8000-000000000001/payment/mock" });
+    assert.equal(mock.statusCode, 409);
+    assert.match(mock.json().error, /checkout are disabled/);
+  } finally { await app.close(); }
 });
 
 test("static site serving stays inside its configured root", async () => {

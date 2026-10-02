@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { AlertCircle, ArrowLeft, Check, Coins, Gamepad2, Info, LoaderCircle, Maximize2, MousePointer2, Radio, RotateCw, Settings2, Signal, Volume2, WifiOff, X } from "lucide-react";
-import { api, post, rupees, wsUrl, API_URL, type Session } from "@/lib/api";
+import { api, post, wsUrl, API_URL, type Session } from "@/lib/api";
 import { connectionLabel, formatDuration, gamepadMessage, InputArbiter, type InputMessage } from "@/lib/input";
 import { pointToVideo, videoGeometry, type VideoFit, type VideoGeometry } from "@/lib/videoGeometry";
 import { Fmp4Parser, type Fmp4Unit } from "@/lib/fmp4";
@@ -34,7 +34,16 @@ type Metrics = {
   resolution?: string;
   fps?: number;
 };
-type Diagnostics = { peer: string; ice: string; signal: string; answer: boolean; localIce: number; remoteIce: number };
+type RouteEvent = { at: string; message: string };
+type CandidatePairSummary = { state: string; selected: boolean; nominated: boolean; localType: string; remoteType: string; rttMs?: number };
+type InboundVideoSummary = { packetsReceived: number; bytesReceived: number; framesDecoded: number; packetsLost: number };
+type RouteStatsSample = { at: string; peer: string; ice: string; selectedPath: string | null; candidatePairs: CandidatePairSummary[]; inboundVideo: InboundVideoSummary | null };
+type Diagnostics = {
+  peer: string; ice: string; signal: string; answer: boolean; localIce: number; remoteIce: number;
+  routeReason: string; routeEvents: RouteEvent[]; selectedPath: string | null;
+  candidatePairs: CandidatePairSummary[]; inboundVideo: InboundVideoSummary | null;
+  lastStatsAt: string | null; samples: RouteStatsSample[];
+};
 type DisplayInfo = {
   geometry: VideoGeometry;
   stageLeft: number; stageTop: number; stageWidth: number; stageHeight: number;
@@ -53,6 +62,10 @@ type DisplayInfo = {
 };
 
 const terminalStatuses = new Set(["ENDED", "USAGE_FINALIZED", "SETTLED", "FAILED", "CANCELLED"]);
+
+function coinAmount(units: number, scale: number) {
+  return (units / (scale || 100)).toLocaleString(undefined, { maximumFractionDigits: 2 });
+}
 
 function stageText(status: string) {
   const normalized = status.toUpperCase();
@@ -73,7 +86,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [metrics, setMetrics] = useState<Metrics>({});
   const [details, setDetails] = useState(false);
-  const [diagnostics, setDiagnostics] = useState<Diagnostics>({ peer: "new", ice: "new", signal: "connecting", answer: false, localIce: 0, remoteIce: 0 });
+  const [diagnostics, setDiagnostics] = useState<Diagnostics>({ peer: "new", ice: "new", signal: "connecting", answer: false, localIce: 0, remoteIce: 0, routeReason: "Waiting for direct connection setup", routeEvents: [], selectedPath: null, candidatePairs: [], inboundVideo: null, lastStatsAt: null, samples: [] });
   const [gamepadName, setGamepadName] = useState("");
   const [touchShown, setTouchShown] = useState(playMode === "phone");
   const [tapAction, setTapAction] = useState("MouseLeft");
@@ -92,6 +105,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   const stageRef = useRef<HTMLDivElement>(null);
   const safeAreaRef = useRef<HTMLDivElement>(null);
   const peerRef = useRef<RTCPeerConnection | null>(null);
+  const routeEventWriterRef = useRef<(message: string) => void>(() => {});
   const wsRef = useRef<WebSocket | null>(null);
   const relayRef = useRef<WebSocket | null>(null);
   const inputRef = useRef<RTCDataChannel | null>(null);
@@ -429,6 +443,16 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
       try { wsRef.current.send(JSON.stringify({ type, sessionId, payload })); return true; }
       catch { return false; }
     };
+    const recordRouteEvent = (message: string) => {
+      if (!alive) return;
+      setDiagnostics(current => {
+      if (current.routeEvents.at(-1)?.message === message) return current;
+      const event = { at: new Date().toISOString(), message };
+      return { ...current, routeReason: message, routeEvents: [...current.routeEvents, event].slice(-12) };
+      });
+    };
+    routeEventWriterRef.current = recordRouteEvent;
+    recordRouteEvent("Starting direct WebRTC negotiation");
     const sendPlaybackReady = () => {
       const channel = transportType === "relay" ? relayRef.current : wsRef.current;
       if (channel?.readyState !== WebSocket.OPEN) return false;
@@ -455,8 +479,10 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
     };
     function connectRelay(reason?: string) {
       if (!alive || transportType === "relay") return;
+      recordRouteEvent(reason ? `${reason} Route: HTTPS relay.` : "Using HTTPS relay.");
       clearRtcFallback();
       transportType = "relay";
+      setDiagnostics(current => ({ ...current, selectedPath: "HTTPS relay" }));
       setTransport("relay");
       setConnection("reconnecting");
       setError(reason || "Switching to the compatible video route…");
@@ -633,6 +659,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         const peer = new RTCPeerConnection({ iceServers: config.iceServers || [],
           iceTransportPolicy: config.iceTransportPolicy || "all" });
         peerRef.current = peer;
+        recordRouteEvent("Peer connection created; gathering a route");
         const videoTransceiver = peer.addTransceiver("video", { direction: "recvonly" });
         peer.addTransceiver("audio", { direction: "recvonly" });
         // Press and release events must both arrive; losing either makes a tap
@@ -696,10 +723,15 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
             setDiagnostics(current => ({ ...current, localIce: current.localIce + 1 }));
           }
         };
-        peer.oniceconnectionstatechange = () => setDiagnostics(current => ({ ...current, ice: peer.iceConnectionState }));
+        peer.oniceconnectionstatechange = () => {
+          setDiagnostics(current => ({ ...current, ice: peer.iceConnectionState }));
+          recordRouteEvent(`ICE ${peer.iceConnectionState}`);
+        };
+        peer.onicegatheringstatechange = () => recordRouteEvent(`ICE gathering ${peer.iceGatheringState}`);
         peer.onconnectionstatechange = () => {
           if (!alive) return;
           setDiagnostics(current => ({ ...current, peer: peer.connectionState }));
+          recordRouteEvent(`Peer ${peer.connectionState}`);
           if (peer.connectionState === "connected") confirmRtcPlayback();
           if (peer.connectionState === "disconnected") {
             setConnection("reconnecting");
@@ -720,13 +752,15 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
             if (offer.sdp) {
               signal("offer", { sdp: offer.sdp, streamProfile: playMode });
               clearRtcFallback();
-              rtcFallbackTimer = window.setTimeout(() => fallbackToRelay("Direct stream did not start in time; switching to relay."), 12000);
+          rtcFallbackTimer = window.setTimeout(() => fallbackToRelay("Direct stream did not start in time; switching to relay."), 12000);
+              recordRouteEvent("Offer sent; waiting for an answer and inbound video");
             }
           } catch { offerSentRef.current = false; fallbackToRelay("Direct stream could not start; switching to relay."); }
         };
         offerRef.current = sendOffer;
         ws.onopen = () => {
           setDiagnostics(current => ({ ...current, signal: "open" }));
+          recordRouteEvent("Signalling connected");
           const video = videoRef.current;
           if (!playbackReadySent && video && !video.paused && video.currentTime > 0) playbackReadySent = sendPlaybackReady();
           if (["GAME_LAUNCHED", "PLAYER_CONNECTED", "ACTIVE"].includes(initialSession.status.toUpperCase())) void sendOffer();
@@ -741,6 +775,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
             try {
               await peer.setRemoteDescription({ type: "answer", sdp: message.payload.sdp });
               setDiagnostics(current => ({ ...current, answer: true }));
+              recordRouteEvent("Remote answer received; waiting for ICE route and media");
               for (const candidate of pendingIce.current.splice(0)) await peer.addIceCandidate(candidate);
             } catch { fallbackToRelay("The direct stream could not connect; switching to relay."); }
           }
@@ -784,6 +819,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
       clearRtcFallback();
       stopRef.current = true;
       offerRef.current = null;
+      if (routeEventWriterRef.current === recordRouteEvent) routeEventWriterRef.current = () => {};
       if (gamepadTimer.current !== null) window.clearTimeout(gamepadTimer.current);
       gamepadTimer.current = null;
       if (pointerFrame.current !== null) window.cancelAnimationFrame(pointerFrame.current);
@@ -877,16 +913,42 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
     let previousReceived = 0;
     let previousVideo: { id: string; timestamp: number; bytesReceived: number } | null = null;
     let previousBuffer: { id: string; emitted: number; delay: number; minimumDelay: number; framesDecoded: number; decodeTime: number; framesDropped: number } | null = null;
-    const interval = window.setInterval(async () => {
+    let active = true;
+    let collecting = false;
+    let lastSelectedPath = "";
+    let inboundVideoSeen = false;
+    const collectStats = async () => {
+      if (!active || collecting) return;
       const peer = peerRef.current;
-      if (!peer || peer.connectionState !== "connected") return;
-      const stats = await peer.getStats();
+      if (!peer) return;
+      collecting = true;
+      let stats: RTCStatsReport;
+      try { stats = await peer.getStats(); }
+      catch { collecting = false; return; }
+      if (!active || peerRef.current !== peer) { collecting = false; return; }
       const next: Metrics = {};
       const reports = [...stats.values()];
-      const byId = new Map(reports.map(report => [report.id, report as unknown as Record<string, number | string | boolean>]));
+      const byId = new Map(reports.map(report => [report.id, report as unknown as Record<string, unknown>]));
       const transportStats = reports.find(report => report.type === "transport" &&
         typeof (report as unknown as Record<string, unknown>).selectedCandidatePairId === "string") as RTCStats | undefined;
       const selectedPairId = (transportStats as unknown as Record<string, unknown> | undefined)?.selectedCandidatePairId;
+      const rawPairs = reports.filter(report => report.type === "candidate-pair");
+      const candidatePairs = rawPairs.map(report => {
+        const value = report as unknown as Record<string, unknown>;
+        const local = byId.get(String(value.localCandidateId));
+        const remote = byId.get(String(value.remoteCandidateId));
+        const localType = typeof local?.candidateType === "string" ? local.candidateType : "?";
+        const remoteType = typeof remote?.candidateType === "string" ? remote.candidateType : "?";
+        const selected = (typeof selectedPairId === "string" && report.id === selectedPairId) || value.selected === true;
+        return {
+          state: typeof value.state === "string" ? value.state : "unknown",
+          selected,
+          nominated: value.nominated === true,
+          localType,
+          remoteType,
+          ...(typeof value.currentRoundTripTime === "number" ? { rttMs: Math.round(value.currentRoundTripTime * 1000) } : {}),
+        } satisfies CandidatePairSummary;
+      }).sort((left, right) => Number(right.selected) - Number(left.selected) || Number(right.nominated) - Number(left.nominated)).slice(0, 6);
       const pair = reports.find(report => report.type === "candidate-pair" &&
         ((typeof selectedPairId === "string" && report.id === selectedPairId) ||
           (report as unknown as Record<string, unknown>).selected === true)) ??
@@ -900,16 +962,28 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         const remote = byId.get(String(value.remoteCandidateId));
         const localType = typeof local?.candidateType === "string" ? local.candidateType : "?";
         const remoteType = typeof remote?.candidateType === "string" ? remote.candidateType : "?";
-        next.networkPath = localType === "relay" || remoteType === "relay" ? "TURN relay" : `${localType} ↔ ${remoteType}`;
+        const pairName = `${localType} ↔ ${remoteType}`;
+        const selectedPath = localType === "relay" || remoteType === "relay" ? `${pairName} (TURN relay)` : pairName;
+        next.networkPath = selectedPath;
+        if (selectedPath !== lastSelectedPath) {
+          lastSelectedPath = selectedPath;
+          routeEventWriterRef.current(`Candidate route selected: ${selectedPath}`);
+        }
       }
       const inbound = reports.find(report => report.type === "inbound-rtp" &&
-        (report as unknown as Record<string, unknown>).kind === "video");
+        ((report as unknown as Record<string, unknown>).kind === "video" || (report as unknown as Record<string, unknown>).mediaType === "video"));
+      let inboundVideo: InboundVideoSummary | null = null;
       if (inbound) {
         const value = inbound as unknown as Record<string, unknown>;
         if (typeof value.frameWidth === "number" && typeof value.frameHeight === "number") next.resolution = `${value.frameWidth}×${value.frameHeight}`;
         if (typeof value.framesPerSecond === "number") next.fps = Math.round(value.framesPerSecond);
         if (typeof value.jitter === "number") next.jitterMs = Math.round(value.jitter * 1000);
         const lost = Number(value.packetsLost || 0), received = Number(value.packetsReceived || 0);
+        inboundVideo = { packetsReceived: received, bytesReceived: Number(value.bytesReceived || 0), framesDecoded: Number(value.framesDecoded || 0), packetsLost: lost };
+        if (received > 0 && !inboundVideoSeen) {
+          inboundVideoSeen = true;
+          routeEventWriterRef.current("Inbound video packets received");
+        }
         const lostDelta = lost >= previousLost ? lost - previousLost : lost;
         const receivedDelta = received >= previousReceived ? received - previousReceived : received;
         const packetDelta = lostDelta + receivedDelta;
@@ -944,8 +1018,15 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         resolution: next.resolution || current.resolution,
         fps: next.fps || current.fps,
       }));
-    }, 3000);
-    return () => window.clearInterval(interval);
+      const at = new Date().toISOString();
+      const selectedPath = next.networkPath || (lastSelectedPath || null);
+      const sample: RouteStatsSample = { at, peer: peer.connectionState, ice: peer.iceConnectionState, selectedPath, candidatePairs, inboundVideo };
+      setDiagnostics(current => ({ ...current, selectedPath, candidatePairs, inboundVideo, lastStatsAt: at, samples: [...current.samples, sample].slice(-12) }));
+      collecting = false;
+    };
+    const interval = window.setInterval(() => { void collectStats(); }, 2000);
+    void collectStats();
+    return () => { active = false; window.clearInterval(interval); };
   }, []);
 
   // Read the decoded track itself so iOS relay playback reports the same
@@ -1274,7 +1355,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         {connection === "failed" && <div className="loading-actions"><button className="button button-primary" onClick={() => void switchHost()}>Choose another host</button><button className="button button-ghost" onClick={() => { void endSession().finally(onReturn); }}>Back to games</button></div>}
       </div>}
       {audioBlocked && !showLoading && <button className="audio-unlock" onClick={() => { void videoRef.current?.play().then(() => setAudioBlocked(false)); }}><Volume2 size={17}/> Tap to enable game audio</button>}
-      {ended && <div className="player-ended"><div className="ended-icon"><Gamepad2 size={27}/></div><h2>Session ended</h2><p>{error || "Thanks for playing. Your play time has been finalized."}</p>{personalFree && <div className="player-final-bill"><span>Session</span><strong>Free personal play</strong></div>}{!personalFree && (session.amountPaise !== undefined && session.amountPaise !== null || session.paymentMode === "coins") && <div className="player-final-bill"><span>Final game time</span><strong>{session.durationSeconds !== undefined && session.durationSeconds !== null ? formatDuration(session.durationSeconds) : session.startedAt ? formatDuration(elapsedSeconds) : "Playback start not confirmed"}</strong>{session.paymentMode === "coins" ? <><span>Reserved for this session</span><strong><Coins size={15}/> {((session.prepayCoinUnits ?? 0) / (session.coinScale || 100)).toLocaleString(undefined, { maximumFractionDigits: 2 })} coins</strong><span>Final charge</span><strong>{session.chargeCoinUnits === null || session.chargeCoinUnits === undefined ? "Finalizing" : <><Coins size={15}/> {(session.chargeCoinUnits / (session.coinScale || 100)).toLocaleString(undefined, { maximumFractionDigits: 2 })} coins</>}</strong>{session.refundAmountPaise ? <><span>Refunded to wallet</span><strong><Coins size={15}/> {(session.refundAmountPaise / 100).toLocaleString(undefined, { maximumFractionDigits: 2 })} coins</strong></> : null}{session.hostEarningsPaise !== null && session.hostEarningsPaise !== undefined ? <><span>Host earned</span><strong><Coins size={15}/> {(session.hostEarningsPaise / 100).toLocaleString(undefined, { maximumFractionDigits: 2 })} coins</strong></> : null}</> : <><span>Final charge</span><strong>{rupees(session.amountPaise!, 2)}</strong>{session.refundAmountPaise ? <><span>Refunded</span><strong>{rupees(session.refundAmountPaise, 2)}</strong></> : null}</>}</div>}<button className="button button-primary" onClick={onReturn}>Explore more games <ArrowLeft size={18}/></button></div>}
+      {ended && <div className="player-ended"><div className="ended-icon"><Gamepad2 size={27}/></div><h2>Session ended</h2><p>{error || "Thanks for playing. Your play time has been finalized."}</p>{personalFree && <div className="player-final-bill"><span>Session</span><strong>Free personal play</strong></div>}{!personalFree && (session.currency === "COIN" || session.paymentMode === "coins") && <div className="player-final-bill"><span>Final game time</span><strong>{session.durationSeconds !== undefined && session.durationSeconds !== null ? formatDuration(session.durationSeconds) : session.startedAt ? formatDuration(elapsedSeconds) : "Playback start not confirmed"}</strong><span>Reserved for this session</span><strong><Coins size={15}/> {coinAmount(session.reservedCoinUnits ?? session.prepayCoinUnits ?? 0, session.coinScale || 100)} coins</strong><span>Final charge</span><strong>{session.chargeCoinUnits === null || session.chargeCoinUnits === undefined ? "Finalizing" : <><Coins size={15}/> {coinAmount(session.chargeCoinUnits, session.coinScale || 100)} coins</>}</strong>{session.refundCoinUnits ? <><span>Refunded to wallet</span><strong><Coins size={15}/> {coinAmount(session.refundCoinUnits, session.coinScale || 100)} coins</strong></> : null}{session.hostEarningsCoinUnits !== null && session.hostEarningsCoinUnits !== undefined ? <><span>Host earned</span><strong><Coins size={15}/> {coinAmount(session.hostEarningsCoinUnits, session.coinScale || 100)} coins</strong></> : null}</div>}<button className="button button-primary" onClick={onReturn}>Explore more games <ArrowLeft size={18}/></button></div>}
       {!ended && connection === "connected" && playMode === "phone" && <VirtualGamepad key={gameTitle} gameTitle={gameTitle} send={sendVirtualInput} show={touchShown} onToggle={() => setTouchShown(current => !current)} tapAction={tapAction} onTapActionChange={changeTapAction} fit={videoFit} onFitChange={setVideoFit} overlayStyle={overlayStyle}/>}
     </div>
 
@@ -1328,7 +1409,12 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         <dt>Input</dt><dd>{controlReady ? "Ready" : "Connecting"}</dd>
         <dt>Peer</dt><dd>{diagnostics.peer}</dd><dt>ICE</dt><dd>{diagnostics.ice}</dd><dt>Signalling</dt><dd>{diagnostics.signal}</dd>
         <dt>Answer</dt><dd>{diagnostics.answer ? "Received" : "Waiting"}</dd><dt>Candidates</dt><dd>{diagnostics.localIce} sent · {diagnostics.remoteIce} received</dd>
+        <dt>Selected route</dt><dd>{diagnostics.selectedPath || "No candidate pair selected"}</dd>
+        <dt>Recent RTC pairs</dt><dd>{diagnostics.candidatePairs.length ? diagnostics.candidatePairs.slice(0, 3).map(pair => `${pair.state} ${pair.localType} ↔ ${pair.remoteType}${pair.rttMs === undefined ? "" : ` · ${pair.rttMs} ms RTT`}${pair.selected ? " · selected" : ""}`).join("; ") : "None reported yet"}</dd>
+        <dt>Inbound video</dt><dd>{diagnostics.inboundVideo ? `${diagnostics.inboundVideo.packetsReceived.toLocaleString()} packets · ${diagnostics.inboundVideo.framesDecoded.toLocaleString()} decoded` : "No video stats yet"}</dd>
+        <dt>Last RTC sample</dt><dd>{diagnostics.lastStatsAt ? new Date(diagnostics.lastStatsAt).toLocaleTimeString() : "Waiting for stats"}</dd>
       </dl>
+      <details style={{ margin: "12px 0", fontSize: 11 }}><summary style={{ cursor: "pointer", color: "#c9d9c9" }}>Connection timeline ({diagnostics.routeEvents.length})</summary><ol style={{ display: "grid", gap: 7, paddingLeft: 20, margin: "10px 0", overflowWrap: "anywhere" }}>{diagnostics.routeEvents.map((event, index) => <li key={`${event.at}-${index}`}><time>{new Date(event.at).toLocaleTimeString()}</time> · {event.message}</li>)}</ol><small>Candidate addresses and session credentials are excluded.</small></details>
       <button className="button button-outline" type="button" onClick={() => void copyDisplayReport()}>{reportCopied ? "Display report copied" : reportCopyFailed ? "Copy failed · select report below" : "Copy display report"}</button>
       <pre className="display-diagnostics-report">{displayReport}</pre>
     </div>}

@@ -7,14 +7,21 @@ export type User = {
   role?: string;
 };
 
+export type CoinCurrency = "COIN" | "INR" | null;
+
 export type Game = {
   id: string;
   title: string;
   imageUrl?: string | null;
-  fromPricePaise: number | null;
+  fromPriceCoinUnits: number | null;
   availableHosts: number;
   activePlayers: number;
-  surgePaise: number;
+  surgeCoinUnits: number;
+  baseRateCoinUnitsPerHour?: number;
+  gameReferencePriceCoinUnits?: number | null;
+  gameValueMultiplierBps?: number;
+  demandMultiplierBps?: number;
+  demandReservations15m?: number;
   isDemoFree: boolean;
   personalOnly?: boolean;
   sharedFree?: boolean;
@@ -27,10 +34,17 @@ export type Host = {
   hostDisplayName?: string;
   gpu: string;
   ramGb?: number;
-  pricePerHourPaise: number;
-  basePricePerHourPaise: number;
-  surgePaise: number;
-  potentialHostEarningsPerHourPaise: number;
+  rateCoinUnitsPerHour: number;
+  baseRateCoinUnitsPerHour: number;
+  hardwareBaseCoinUnitsPerHour?: number;
+  gameReferencePriceCoinUnits?: number | null;
+  surgeCoinUnits?: number;
+  hostShareBasisPoints?: number;
+  platformFeeBasisPoints?: number;
+  potentialHostEarningsCoinUnitsPerHour: number;
+  gameValueMultiplierBps?: number;
+  demandMultiplierBps?: number;
+  demandReservations15m?: number;
   activePlayers: number;
   reliability?: number;
   latencyMs?: number | null;
@@ -46,24 +60,37 @@ export type Session = {
   gameTitle?: string;
   startedAt?: string | null;
   endedAt?: string | null;
+  currency?: CoinCurrency;
+  reservedCoinUnits?: number;
+  chargeCoinUnits?: number | null;
+  refundCoinUnits?: number | null;
+  hostEarningsCoinUnits?: number | null;
+  rateCoinUnitsPerHour?: number;
+  coinScale?: number;
+  // Historical INR fields are present only for legacy cash sessions.
   amountPaise?: number | null;
   durationSeconds?: number | null;
-  pricePerHourPaise?: number;
   paymentMode?: string | null;
   prepayCoinUnits?: number;
-  chargeCoinUnits?: number | null;
-  coinScale?: number;
   refundAmountPaise?: number | null;
   hostEarningsPaise?: number | null;
   reason?: string | null;
 };
 
 export type Quote = {
-  amountPaise: number;
-  pricePerHourPaise: number;
-  basePricePerHourPaise: number;
-  surgePaise: number;
+  currency: "COIN";
+  amountCoinUnits: number;
+  rateCoinUnitsPerHour: number;
+  baseRateCoinUnitsPerHour: number;
+  hardwareBaseCoinUnitsPerHour: number;
+  gameReferencePriceCoinUnits: number | null;
+  gameValueMultiplierBps: number;
+  demandMultiplierBps: number;
+  demandReservations15m: number;
+  hostShareBasisPoints: number;
+  platformFeeBasisPoints: number;
   minutes: number;
+  coinScale: number;
 };
 
 export type Machine = {
@@ -75,12 +102,12 @@ export type Machine = {
   cpu?: string;
   ramGb?: number;
   bandwidthMbps?: number;
-  basePricePerHourPaise: number;
+  baseRateCoinUnitsPerHour: number;
   hostingEnabled: boolean;
   online: boolean;
   reliability?: number;
-  earningsPaise?: number;
-  potentialHostEarningsPerHourPaise?: number;
+  earnedCoinUnits?: number;
+  potentialHostEarningsCoinUnitsPerHour?: number;
   marketActivePlayers?: number;
   currentSession?: { id: string; status: string; gameTitle?: string; startedAt?: string } | null;
 };
@@ -131,7 +158,7 @@ export function patch<T>(path: string, body: unknown) {
   return api<T>(path, { method: "PATCH", body: JSON.stringify(body) });
 }
 
-export function rupees(paise?: number | null, digits = 0) {
+export function legacyRupees(paise?: number | null, digits = 0) {
   if (paise === undefined || paise === null) return "—";
   return `₹${(paise / 100).toLocaleString("en-IN", { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
 }
