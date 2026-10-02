@@ -45,6 +45,8 @@ The server's quote is the price to show before a paid session. Host base rates a
 
 The server adds 1% per 25 reference coins, up to a 25% game-value multiplier. It also adds 5% for each paid coin reservation measured in the preceding 15 minutes, up to 20% demand adjustment. Null or zero game reference adds no game-value adjustment; the host base rate remains the floor. Together these caps bound the hourly rate to at most 1.5 times the host base rate. The server returns the component values and reservation count in the quote, rounds to integer coin units, and locks the quote for that reservation. Later demand changes do not reprice an existing reservation or session.
 
+Demand counts active paid coin reservations that occupy host capacity and finalized sessions with a positive coin charge. Fully refunded sessions that never played, zero-charge finalized sessions, and failed sessions do not raise later quotes. The catalog, host list, host dashboard, and reservation quote use this same rule.
+
 For a **10-coin reservation** that ends after **3 coins** of play, the player receives 7 unused coins back. Of the 3-coin charge, the host receives 2.70 coins and the treasury receives 0.30 coins. For a full 30-coin charge, the host receives 27 coins and the treasury receives 3 coins. The host share is 90% and the platform fee is the exact remainder (10%); integer rounding is done in coin units. If the host is at fault, the session charge is zero and the reserved amount is refunded. Unused reservation value is returned to the player's wallet when a session ends.
 
 ## Game reference review

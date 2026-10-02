@@ -70,7 +70,7 @@ function coinAmount(units: number, scale: number) {
 function stageText(status: string) {
   const normalized = status.toUpperCase();
   if (["CREATED", "RESERVED", "PAYMENT_CONFIRMED"].includes(normalized)) return "Finding the fastest route";
-  if (normalized === "HOST_CONNECTED") return "Preparing the gaming PC";
+  if (normalized === "HOST_CONNECTED") return "The PC owner may need to finish game updates or sign in, then press Play on the PC.";
   if (normalized === "GAME_LAUNCHED") return "Starting your game";
   if (normalized === "PLAYER_CONNECTED") return "Optimizing your stream";
   return "Connecting to your game";
@@ -431,10 +431,12 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
     stopRef.current = false;
     offerSentRef.current = false;
     const sessionId = session.id;
-    const finishFromServer = (reason: unknown) => {
+    const finishFromServer = (reason: unknown, endedAt?: unknown) => {
       const alreadyStopping = stopRef.current;
       stopRef.current = true;
       if (!alreadyStopping) releaseAllInputs();
+      const reportedEndedAt = typeof endedAt === "string" && Number.isFinite(Date.parse(endedAt)) ? endedAt : undefined;
+      setSession(current => ({ ...current, endedAt: current.endedAt || reportedEndedAt || new Date().toISOString() }));
       setEnded(true);
       if (reason !== "player_end" || !alreadyStopping) setError(sessionEndMessage(reason));
     };
@@ -635,10 +637,10 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
           const status = message.payload?.status;
           if (typeof status === "string") {
             setSession(current => ({ ...current, ...message.payload, status }));
-            if (terminalStatuses.has(status.toUpperCase())) finishFromServer(message.payload?.reason);
+            if (terminalStatuses.has(status.toUpperCase())) finishFromServer(message.payload?.reason, message.payload?.endedAt);
           }
         }
-        if (message.type === "stop") finishFromServer(message.payload?.reason);
+        if (message.type === "stop") finishFromServer(message.payload?.reason, message.payload?.endedAt);
       };
       socket.onclose = () => {
         if (alive && !stopRef.current) { setControlReady(false); setConnection("failed"); setError("The video relay disconnected. Please retry the session."); }
@@ -792,10 +794,10 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
             if (nextStatus) {
               setSession(current => ({ ...current, ...payload, status: nextStatus }));
               if (["GAME_LAUNCHED", "PLAYER_CONNECTED", "ACTIVE"].includes(nextStatus.toUpperCase())) void sendOffer();
-              if (terminalStatuses.has(nextStatus.toUpperCase())) finishFromServer(payload.reason);
+              if (terminalStatuses.has(nextStatus.toUpperCase())) finishFromServer(payload.reason, payload.endedAt);
             }
           }
-          if (message.type === "stop") finishFromServer(message.payload?.reason);
+          if (message.type === "stop") finishFromServer(message.payload?.reason, message.payload?.endedAt);
         };
         ws.onerror = () => { if (alive) fallbackToRelay("Direct signalling is unavailable; trying relay."); };
         ws.onclose = event => {
@@ -879,6 +881,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
           stopRef.current = true;
           if (!alreadyStopping) releaseAllInputs();
           setEnded(true);
+          setSession(current => ({ ...current, endedAt: current.endedAt || result.session.endedAt || new Date().toISOString() }));
           if (result.session.reason !== "player_end" || !alreadyStopping) setError(sessionEndMessage(result.session.reason));
         }
       } catch { /* WebSocket remains the primary status source. */ }
@@ -902,11 +905,12 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   }, [session.status]);
 
   useEffect(() => {
-    const updateElapsed = () => setElapsedSeconds(elapsedSessionSeconds(session.startedAt, Date.now()) ?? 0);
+    const updateElapsed = () => setElapsedSeconds(elapsedSessionSeconds(session.startedAt, Date.now(), session.endedAt) ?? 0);
     updateElapsed();
+    if (session.endedAt) return;
     const timer = window.setInterval(updateElapsed, 1000);
     return () => window.clearInterval(timer);
-  }, [session.startedAt]);
+  }, [session.startedAt, session.endedAt]);
 
   useEffect(() => {
     let previousLost = 0;
@@ -1130,6 +1134,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
     releaseAllInputs();
     try { const result = await post<{ session: Session }>(`/sessions/${session.id}/end`); setSession(result.session); }
     catch { sendInput({ type: "stop" }); /* Ask the host to stop if the API is unreachable. */ }
+    setSession(current => ({ ...current, endedAt: current.endedAt || new Date().toISOString() }));
     peerRef.current?.close(); wsRef.current?.close(); relayRef.current?.close(); setEnded(true);
   }
 

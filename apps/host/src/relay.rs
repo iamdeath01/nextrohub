@@ -247,7 +247,7 @@ impl RelayEncoder {
                 // Preserve capture timestamps. CFR duplication can enqueue old
                 // frames after a game stalls; it also hides its real frame rate.
                 "-fps_mode:v",
-                "passthrough",
+                "vfr",
                 "-c:v",
                 "h264_nvenc",
                 "-preset",

@@ -47,6 +47,7 @@ export function WalletModal({ onClose }: { onClose: () => void }) {
   const [amount, setAmount] = useState("");
   const [inviteCode, setInviteCode] = useState("");
   const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState("");
   const [message, setMessage] = useState("");
   const idempotencyKey = useRef("");
 
@@ -54,9 +55,9 @@ export function WalletModal({ onClose }: { onClose: () => void }) {
     setLoading(true);
     try {
       setWallet(await api<Wallet>("/coins/wallet"));
-      setError("");
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not load your wallet.");
+      setLoadError("");
+    } catch {
+      setLoadError("Could not load your wallet balance or activity.");
     } finally {
       setLoading(false);
     }
@@ -118,6 +119,7 @@ export function WalletModal({ onClose }: { onClose: () => void }) {
         <span className="eyebrow">AVAILABLE BALANCE</span>
         <strong style={{ display: "flex", alignItems: "center", gap: 9, fontSize: 32, marginTop: 8 }}><Coins size={24}/>{loading ? "…" : wallet ? coinAmount(wallet.balanceCoinUnits, wallet.coinScale) : "—"}</strong>
         {wallet && <small className="field-hint" style={{ display: "block", marginTop: 5 }}>Earned from hosting: {coinAmount(wallet.earnedCoinUnits, wallet.coinScale)} coins</small>}
+        {loadError && <div className="picker-summary" role="alert" style={{ marginTop: 12 }}><span>{loadError}</span><button className="button button-outline" type="button" onClick={() => void refresh()} disabled={loading || busy}>Retry wallet</button></div>}
       </div>
       <form className="setup-form" onSubmit={event => void claimStarterCoins(event)}>
         <div><strong>Claim starter coins</strong><p className="field-hint">Starter coins are limited to eligible participants with a one-time university pilot invite.</p></div>

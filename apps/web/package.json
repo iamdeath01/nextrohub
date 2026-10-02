@@ -8,7 +8,7 @@
     "build": "next build",
     "start": "next start --hostname 0.0.0.0",
     "typecheck": "next typegen && tsc --noEmit",
-    "test": "node --test src/lib/input.test.mjs src/lib/videoGeometry.test.mjs src/lib/fmp4.test.mjs src/lib/accountState.test.mjs src/lib/authMutations.test.mjs src/lib/checkoutOptions.test.mjs src/lib/inviteCode.test.mjs src/lib/hostPairing.test.mjs src/lib/sessionTimer.test.mjs src/lib/sessionEndMessage.test.mjs"
+    "test": "node --test src/lib/input.test.mjs src/lib/videoGeometry.test.mjs src/lib/fmp4.test.mjs src/lib/accountState.test.mjs src/lib/authMutations.test.mjs src/lib/checkoutOptions.test.mjs src/lib/inviteCode.test.mjs src/lib/hostPairing.test.mjs src/lib/sessionTimer.test.mjs src/lib/sessionEndMessage.test.mjs src/lib/hostFirstTimeFlow.test.mjs"
   },
   "dependencies": {
     "next": "^15.5.0",

@@ -9,6 +9,8 @@ import { useAuth } from "@/components/AuthProvider";
 import { WalletModal } from "@/components/WalletModal";
 import { RecoveryCodeModal } from "@/components/RecoveryCodeModal";
 import { hostPairingUiState, pairingExpiryDescription, parseHostPairingUrl } from "@/lib/hostPairing";
+import { loadHostDashboardSections } from "@/lib/hostDashboard";
+import { beginHostSetupIntent, finishHostSetupAuth, markHostSetupAuthenticated } from "@/lib/hostSetupIntent";
 import type { PlatformPaymentConfig } from "@/lib/checkoutOptions";
 
 type CoinWalletSummary = { balanceCoinUnits: number; earnedCoinUnits: number; coinScale: number };
@@ -30,10 +32,14 @@ function coinRate(units: number, scale: number) { return `${(units / (scale || 1
 export default function HostPage() {
   const { user, loading: authLoading, logout } = useAuth();
   const [machines, setMachines] = useState<Machine[]>([]);
+  const [machinesLoaded, setMachinesLoaded] = useState(false);
+  const [machineLoadError, setMachineLoadError] = useState("");
   const [earnings, setEarnings] = useState<HostEarnings | null>(null);
   const [coinWallet, setCoinWallet] = useState<CoinWalletSummary | null>(null);
   const [platformConfig, setPlatformConfig] = useState<PlatformPaymentConfig | null>(null);
   const [personalGames, setPersonalGames] = useState<Game[]>([]);
+  const [gamesLoaded, setGamesLoaded] = useState(false);
+  const [gamesLoadError, setGamesLoadError] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [authOpen, setAuthOpen] = useState(false);
@@ -53,23 +59,44 @@ export default function HostPage() {
   const requestRevision = useRef(0);
   const previousUserId = useRef<string | null | undefined>(undefined);
   const latestUserId = useRef(user?.id);
+  const setupIntent = useRef({ addPcAfterAuth: false, authenticated: false });
   latestUserId.current = user?.id;
 
   const refresh = useCallback(async () => {
     const revision = ++requestRevision.current;
     if (!user) { setLoading(false); return; }
     try {
-      const [machineResult, earningResult, personalResult, walletResult] = await Promise.all([
-        api<{ machines: Machine[] }>("/host/machines"),
-        api<HostEarnings>("/host/earnings").catch(() => null),
-        api<{ games: Game[] }>("/me/games"),
-        api<CoinWalletSummary>("/coins/wallet").catch(() => null),
-      ]);
+      const result = await loadHostDashboardSections({
+        machines: async () => {
+          const value = await api<{ machines?: Machine[] }>("/host/machines");
+          if (!Array.isArray(value.machines)) throw new Error("The PC list could not be confirmed.");
+          return { machines: value.machines };
+        },
+        earnings: () => api<HostEarnings>("/host/earnings"),
+        games: async () => {
+          const value = await api<{ games?: Game[] }>("/me/games");
+          if (!Array.isArray(value.games)) throw new Error("The game list could not be confirmed.");
+          return { games: value.games };
+        },
+        wallet: () => api<CoinWalletSummary>("/coins/wallet"),
+      });
       if (revision !== requestRevision.current) return;
-      setMachines(machineResult.machines);
-      setEarnings(earningResult);
-      setPersonalGames(personalResult.games);
-      setCoinWallet(walletResult);
+      if (result.machines.status === "loaded") {
+        setMachines(result.machines.value.machines);
+        setMachinesLoaded(true);
+        setMachineLoadError("");
+      } else {
+        setMachineLoadError(result.machines.error instanceof Error ? result.machines.error.message : "Could not load your PCs.");
+      }
+      setEarnings(result.earnings.status === "loaded" ? result.earnings.value : null);
+      if (result.games.status === "loaded") {
+        setPersonalGames(result.games.value.games);
+        setGamesLoaded(true);
+        setGamesLoadError("");
+      } else {
+        setGamesLoadError(result.games.error instanceof Error ? result.games.error.message : "Could not load your installed games.");
+      }
+      setCoinWallet(result.wallet.status === "loaded" ? result.wallet.value : null);
       setError("");
     } catch (cause) { if (revision === requestRevision.current) setError(cause instanceof Error ? cause.message : "Could not load your host dashboard."); }
     finally { if (revision === requestRevision.current) setLoading(false); }
@@ -81,7 +108,9 @@ export default function HostPage() {
     if (oldUserId !== undefined && oldUserId !== nextUserId) {
       requestRevision.current += 1;
       setMachines([]); setEarnings(null); setPersonalGames([]); setCoinWallet(null); setError("");
-      setPairing(null); setWalletOpen(false); setRecoveryOpen(false); setSetupOpen(false);
+      setMachinesLoaded(false); setMachineLoadError(""); setGamesLoaded(false); setGamesLoadError("");
+      setPairing(null); setWalletOpen(false); setRecoveryOpen(false);
+      if (!nextUserId) setSetupOpen(false);
       setPriceEditing(null); setStopConfirm(null);
       setNewMachine({ name: "My Gaming PC", publicHostName: "" });
     }
@@ -152,6 +181,26 @@ export default function HostPage() {
     finally { setBusyGameId(""); }
   }
 
+  function beginAddPc() {
+    const result = beginHostSetupIntent(Boolean(user));
+    setupIntent.current = result.intent;
+    if (result.openSetup) setSetupOpen(true);
+    if (result.openAuth) setAuthOpen(true);
+  }
+
+  function onHostAuthSuccess() {
+    setupIntent.current = markHostSetupAuthenticated(setupIntent.current);
+    setLoading(true);
+    void refresh();
+  }
+
+  function closeHostAuth() {
+    setAuthOpen(false);
+    const result = finishHostSetupAuth(setupIntent.current);
+    setupIntent.current = result.intent;
+    if (result.openSetup) setSetupOpen(true);
+  }
+
   const exeDownloadUrl = HOST_AGENT_SETUP_URL;
   const onlineCount = machines.filter(machine => machine.online && machine.hostingEnabled).length;
   const activeSessions = machines.filter(machine => machine.currentSession);
@@ -160,14 +209,15 @@ export default function HostPage() {
   return <>
     <div className="site-wrap host-page"><header className="site-header"><Link href="/" className="brand"><span className="brand-mark"><Gamepad2 size={21}/></span><span>P2Playr</span></Link><nav><Link href="/">Explore</Link><Link href="/host" className="nav-active">Host a PC</Link></nav><div className="header-right"><Link href="/" className="host-back"><ArrowLeft size={16}/> Back to games</Link>{user ? <><button className="button button-outline" onClick={() => setWalletOpen(true)}><Coins size={16}/> Wallet</button><button className="icon-button" onClick={() => setRecoveryOpen(true)} aria-label="Account recovery code" title="Account recovery code"><KeyRound size={17}/></button><button className="account-button" onClick={() => void logout()}><UserRound size={16}/>{user.name.split(" ")[0]} · Sign out</button></> : <button className="button button-outline sign-in" onClick={() => setAuthOpen(true)}>Sign in <ArrowRight size={16}/></button>}</div></header>
 
-      <main className="host-main"><section className="host-hero"><div><span className="eyebrow"><span className="eyebrow-line"/> THE HOST SIDE</span><h1>Your PC works<br/><em>when you don’t.</em></h1><p>Share approved games from your Windows gaming PC. You choose when it’s online, what players can access, and your hourly rate.</p><div className="host-hero-actions"><button className="button button-primary" onClick={() => user ? setSetupOpen(true) : setAuthOpen(true)}><Plus size={18}/> Add a gaming PC</button><a className="button button-outline" href={exeDownloadUrl} download><Download size={17}/> Install Host Agent</a></div></div><div className="host-hero-art" aria-hidden="true"><div className="host-art-ring"/><div className="host-art-tower"><div className="tower-light"/><div className="tower-vent"/><div className="tower-vent"/><div className="tower-vent"/></div><div className="host-art-badge"><span className="live-dot"/> YOUR MACHINE. YOUR RULES.</div></div></section>
+      <main className="host-main"><section className="host-hero"><div><span className="eyebrow"><span className="eyebrow-line"/> THE HOST SIDE</span><h1>Your PC works<br/><em>when you don’t.</em></h1><p>Share approved games from your Windows gaming PC. You choose when it’s online, what players can access, and your hourly rate.</p><div className="host-hero-actions"><button className="button button-primary" onClick={beginAddPc}><Plus size={18}/> Add a gaming PC</button><a className="button button-outline" href={exeDownloadUrl} download><Download size={17}/> Install Host Agent</a></div></div><div className="host-hero-art" aria-hidden="true"><div className="host-art-ring"/><div className="host-art-tower"><div className="tower-light"/><div className="tower-vent"/><div className="tower-vent"/><div className="tower-vent"/></div><div className="host-art-badge"><span className="live-dot"/> YOUR MACHINE. YOUR RULES.</div></div></section>
 
       {!user && !authLoading ? <section className="host-gate surface"><div className="gate-icon"><ShieldCheck size={28}/></div><h2>Sign in to manage your PC</h2><p>Your dashboard keeps availability, coin rates, active sessions, and wallet activity in one place.</p><button className="button button-primary" onClick={() => setAuthOpen(true)}>Sign in or create an account <ArrowRight size={17}/></button></section> : <>
         <section className="dashboard-heading"><div><span className="eyebrow">YOUR DASHBOARD</span><h2>My gaming PCs</h2><p>Stay in control of every session.</p></div><button className="button button-outline" onClick={() => void refresh()}><RefreshCw size={16}/> Refresh</button></section>
         {error && <div className="inline-error dashboard-error" role="alert">{error}</div>}
         {loading ? <div className="dashboard-skeleton surface"/> : <>
-          <div className="host-stats"><div className="host-stat surface"><span><MonitorPlay size={18}/> MACHINES</span><strong>{machines.length}</strong><small>{onlineCount} hosting now</small></div><div className="host-stat surface"><span><Radio size={18}/> LIVE SESSIONS</span><strong>{activeSessions.length}</strong><small>{activeSessions.length ? "Players are connected" : "No one playing right now"}</small></div><div className="host-stat surface"><span><Coins size={18}/> COINS EARNED</span><strong>{earnings ? coinRate(earnings.totalCoinUnits, earnings.coinScale).replace(" coins", "") : coinWallet ? coinRate(coinWallet.earnedCoinUnits, coinWallet.coinScale).replace(" coins", "") : "—"}</strong><small>{coinWallet ? `Balance ${coinRate(coinWallet.balanceCoinUnits, coinWallet.coinScale)}` : "Wallet unavailable"}</small></div></div>
-          {machines.length === 0 ? <div className="machines-empty surface"><div className="gate-icon"><Laptop2 size={28}/></div><h3>Let’s get your PC ready.</h3><p>Add your PC, open the Host app, connect your account, then choose an installed game to test and host.</p><button className="button button-primary" onClick={() => setSetupOpen(true)}>Add your first PC <ArrowRight size={17}/></button></div> : <div className="machine-list">{machines.map(machine => <section className="machine-card surface" key={machine.id}>
+          <div className="host-stats"><div className="host-stat surface"><span><MonitorPlay size={18}/> MACHINES</span><strong>{machinesLoaded ? machines.length : "—"}</strong><small>{machinesLoaded ? `${onlineCount} hosting now` : machineLoadError ? "Could not load PCs" : "Loading PCs…"}</small></div><div className="host-stat surface"><span><Radio size={18}/> LIVE SESSIONS</span><strong>{activeSessions.length}</strong><small>{activeSessions.length ? "Players are connected" : "No one playing right now"}</small></div><div className="host-stat surface"><span><Coins size={18}/> COINS EARNED</span><strong>{earnings ? coinRate(earnings.totalCoinUnits, earnings.coinScale).replace(" coins", "") : coinWallet ? coinRate(coinWallet.earnedCoinUnits, coinWallet.coinScale).replace(" coins", "") : "—"}</strong><small>{coinWallet ? `Balance ${coinRate(coinWallet.balanceCoinUnits, coinWallet.coinScale)}` : "Wallet unavailable"}</small></div></div>
+          {machinesLoaded && machineLoadError && <div className="dashboard-error picker-summary" role="alert"><span>Could not refresh your PCs: {machineLoadError}</span><button className="button button-outline" onClick={() => void refresh()} disabled={loading}>Retry PCs</button></div>}
+          {!machinesLoaded ? <div className="catalog-empty surface">{machineLoadError ? <><h3>Your PCs could not be loaded</h3><p>We can’t tell whether you already have a PC connected.</p><button className="button button-secondary" onClick={() => void refresh()} disabled={loading}>Retry</button></> : <div className="dashboard-skeleton"/>}</div> : machines.length === 0 ? <div className="machines-empty surface"><div className="gate-icon"><Laptop2 size={28}/></div><h3>Let’s get your PC ready.</h3><p>Add your PC, open the Host app, connect your account, then choose an installed game to test and host.</p><button className="button button-primary" onClick={beginAddPc}>Add your first PC <ArrowRight size={17}/></button></div> : <div className="machine-list">{machines.map(machine => <section className="machine-card surface" key={machine.id}>
             <div className="machine-card-top"><div className="machine-name"><div className="machine-icon"><MonitorPlay size={23}/></div><div><h3>{machine.name}</h3><span className="machine-public-name">Public host name: {machine.publicHostName || "Community host"}</span><span className={`machine-status ${machine.online && machine.hostingEnabled ? "online" : "offline"}`}><span/>{machine.online ? machine.hostingEnabled ? "Online · hosting" : "Online · paused" : "Agent offline"}</span></div></div><span className="machine-gpu">{machine.gpu}</span></div>
             <div className="machine-details"><div><span>BASE RATE</span><strong>{coinRate(machine.baseRateCoinUnitsPerHour, platformConfig?.coinScale ?? 100)}<em>/hr</em></strong><button onClick={() => { setPriceEditing(machine.id); setPriceValue(machine.baseRateCoinUnitsPerHour / (platformConfig?.coinScale ?? 100)); }}>Edit rate <ArrowRight size={13}/></button></div><div><span>CONNECTION</span><strong><Signal size={19}/>{machine.online ? "Ready" : "Offline"}</strong><small>{machine.bandwidthMbps ? `${machine.bandwidthMbps} Mbps upload` : "Agent reports connection"}</small></div><div><span>RELIABILITY SCORE</span><strong>{machine.reliability === undefined ? "New host" : `${Math.round(machine.reliability)}/100`}</strong><small>Based on session history</small></div></div>
             <div className="machine-market"><span><Radio size={15}/> {machine.marketActivePlayers || 0} players active in your games</span><span><TrendingUp size={15}/> Potential host share: {coinRate(machine.potentialHostEarningsCoinUnitsPerHour || 0, platformConfig?.coinScale ?? 100)}/hr estimate</span></div>
@@ -180,16 +230,17 @@ export default function HostPage() {
             </div>
             {earnings?.legacyCashEarnings.length ? <><div className="section-heading" style={{ padding: "22px 0 10px" }}><div><h3>Historical cash records (INR)</h3><p>These records retain the currency recorded when those sessions took place.</p></div></div><div className="earnings-table surface">{earnings.legacyCashEarnings.slice(0, 12).map(item => <div className="earnings-row" key={`legacy-${item.sessionId}`} style={{ gridTemplateColumns: "1fr auto" }}><span><strong>{machines.find(machine => machine.id === item.machineId)?.name || "Hosted game session"}</strong><small style={{ display: "block" }}>{dateLabel(item.createdAt)} · Historical INR · {item.status.replaceAll("_", " ")}</small></span><strong>{legacyRupees(item.amountPaise, 2)}</strong></div>)}</div></> : null}
           </section>
-          <section className="earnings-section" id="personal-games"><div className="section-heading"><div><span className="eyebrow">YOUR PC GAMES</span><h2>Installed games</h2><p>Choose installed Steam, Epic, or custom games in the Host app. Add them privately, test them, then start hosting.</p></div></div>
+          <section className="earnings-section" id="personal-games"><div className="section-heading"><div><span className="eyebrow">YOUR PC GAMES</span><h2>Installed games</h2><p>Choose installed Steam, Epic, or custom games in the Host app. Add them privately, test them, then start hosting. Public PC access and game visibility are separate: share each eligible title below, and only titles you have permission to stream.</p></div></div>
             <div className="surface" style={{ padding: 24 }}>
-              {personalGames.length > 0 ? personalGames.map(game => <div key={game.id} style={{ marginTop: 12 }}><strong>{game.title}</strong><small className="field-hint" style={{ display: "block", marginTop: 8 }}>{game.availableHosts ? "Ready to play" : "Private on your PC"}</small><div className="personal-game-sharing"><span>{game.sharedFree ? "Visible to every account · free" : "Only you can see this game"}</span><button className={`button ${game.sharedFree ? "button-outline" : "button-secondary"}`} type="button" disabled={busyGameId === game.id} onClick={() => void updateGameSharing(game, !game.sharedFree)}>{busyGameId === game.id ? "Saving…" : game.sharedFree ? "Make private" : "Share free with everyone"}</button></div><small className="field-hint">Share only games you have permission to stream. Public sharing remains subject to rights review.</small></div>) : <p className="muted">Your private game list appears here after you add a game in the Host app.</p>}
+              {gamesLoadError && <div className="picker-summary" role="alert"><span>Could not load your installed games: {gamesLoadError}</span><button className="button button-outline" type="button" onClick={() => void refresh()} disabled={loading}>Retry games</button></div>}
+              {!gamesLoaded ? <p className="muted">{gamesLoadError ? "Your game list is unavailable until it loads." : "Loading your installed games…"}</p> : personalGames.length > 0 ? personalGames.map(game => <div key={game.id} style={{ marginTop: 12 }}><strong>{game.title}</strong><small className="field-hint" style={{ display: "block", marginTop: 8 }}>{game.availableHosts ? "Ready to play" : "Private on your PC"}</small><div className="personal-game-sharing"><span>{game.sharedFree ? "Visible to every account · free" : "Only you can see this game"}</span><button className={`button ${game.sharedFree ? "button-outline" : "button-secondary"}`} type="button" disabled={busyGameId === game.id} onClick={() => void updateGameSharing(game, !game.sharedFree)}>{busyGameId === game.id ? "Saving…" : game.sharedFree ? "Make private" : "Share free with everyone"}</button></div><small className="field-hint">Share only games you have permission to stream. Public sharing remains subject to rights review.</small></div>) : <p className="muted">Your private game list appears here after you add a game in the Host app.</p>}
               <p className="muted">Game files and paths stay on this PC. Discovery does not guarantee every title is compatible.</p>
             </div></section>
         </>}
       </>}
       </main><footer className="site-footer"><Link href="/" className="brand"><span className="brand-mark"><Gamepad2 size={18}/></span><span>P2Playr</span></Link><span>Your gaming PC. Your rules.</span><Link href="/">Explore games <ArrowRight size={14}/></Link></footer>
     </div>
-    {authOpen && <AuthModal onClose={() => setAuthOpen(false)} onSuccess={() => { setLoading(true); void refresh(); }}/>}
+    {authOpen && <AuthModal onClose={closeHostAuth} onSuccess={onHostAuthSuccess}/>}
     {walletOpen && <WalletModal onClose={() => setWalletOpen(false)}/>}
     {recoveryOpen && <RecoveryCodeModal onClose={() => setRecoveryOpen(false)}/>}
     {setupOpen && <div className="modal-backdrop" onMouseDown={() => setSetupOpen(false)}><section className="setup-modal surface" role="dialog" aria-modal="true" aria-label="Add a gaming PC" onMouseDown={event => event.stopPropagation()}><div className="modal-heading"><div><span className="eyebrow">ADD YOUR PC</span><h2>Name this gaming PC</h2><p>The Host app detects its hardware after you connect it.</p></div><button className="icon-button" onClick={() => setSetupOpen(false)}><X size={21}/></button></div><form onSubmit={event => void createMachine(event)} className="setup-form"><label>PC name<input required maxLength={100} value={newMachine.name} onChange={event => setNewMachine(current => ({ ...current, name: event.target.value }))} placeholder="My Gaming PC"/></label><label>Public host name <span className="optional">Optional</span><input maxLength={60} value={newMachine.publicHostName} onChange={event => setNewMachine(current => ({ ...current, publicHostName: event.target.value }))} placeholder="Shown to players — e.g. Campus Gamer"/><span className="field-hint">Leave blank to use a private alias. Your email stays private.</span></label>{error && <div className="inline-error">{error}</div>}<button className="button button-primary full" disabled={creating}>{creating ? "Adding your PC…" : "Create PC and connect Host app"}<ArrowRight size={17}/></button></form></section></div>}

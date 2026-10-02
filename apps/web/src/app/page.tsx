@@ -12,6 +12,7 @@ import { SessionHistoryModal } from "@/components/SessionHistoryModal";
 import { RecoveryCodeModal } from "@/components/RecoveryCodeModal";
 import { loadPlayMode, savePlayMode, type PlayMode } from "@/lib/playModePreference";
 import { checkoutOptions, type PlatformPaymentConfig } from "@/lib/checkoutOptions";
+import { checkoutWalletAction } from "@/lib/checkoutWalletAction";
 
 function savedPlayMode(): PlayMode {
   if (typeof window === "undefined") return "pc";
@@ -64,12 +65,14 @@ function HostPicker({ game, onClose, onPlay, coinScale }: { game: Game; onClose:
   </section></div>;
 }
 
-function Checkout({ game, host, onClose, onStarted, platformConfig, paymentConfigLoading, paymentConfigError, paymentConfigRetry }: { game: Game; host: Host; onClose: () => void; onStarted: (session: Session, playMode: PlayMode) => void; platformConfig: PlatformPaymentConfig | null; paymentConfigLoading: boolean; paymentConfigError: string; paymentConfigRetry: () => Promise<void> }) {
+function Checkout({ game, host, onClose, onStarted, onOpenWallet, walletRevision, platformConfig, paymentConfigLoading, paymentConfigError, paymentConfigRetry }: { game: Game; host: Host; onClose: () => void; onStarted: (session: Session, playMode: PlayMode) => void; onOpenWallet: () => void; walletRevision: number; platformConfig: PlatformPaymentConfig | null; paymentConfigLoading: boolean; paymentConfigError: string; paymentConfigRetry: () => Promise<void> }) {
   const { user } = useAuth();
   const [minutes, setMinutes] = useState<15 | 30 | 60>(30);
   const [playMode, setPlayMode] = useState<PlayMode>(savedPlayMode);
   const [coinBalanceUnits, setCoinBalanceUnits] = useState<number | null>(null);
   const [walletScale, setWalletScale] = useState<number>(100);
+  const [walletLoading, setWalletLoading] = useState(true);
+  const [walletError, setWalletError] = useState("");
   const [reviewQuote, setReviewQuote] = useState<Quote | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -79,12 +82,22 @@ function Checkout({ game, host, onClose, onStarted, platformConfig, paymentConfi
   const paymentOptions = checkoutOptions(game.personalOnly === true && !game.sharedFree, game.isDemoFree || game.sharedFree === true, platformConfig);
   const coinScale = currentQuote?.coinScale ?? platformConfig?.coinScale ?? walletScale;
   const estimatedCoinUnits = isFree ? 0 : currentQuote?.amountCoinUnits ?? Math.ceil(host.rateCoinUnitsPerHour * minutes / 60);
+  const walletAction = checkoutWalletAction({ isFree, quoteConfirmed: currentQuote !== null, walletLoading, balanceCoinUnits: coinBalanceUnits, requiredCoinUnits: estimatedCoinUnits });
   const coinDisplay = (units: number) => coinAmount(units, coinScale);
-  useEffect(() => {
-    let current = true;
-    if (user) void api<{ balanceCoinUnits: number; coinScale: number }>("/coins/wallet").then(wallet => { if (current) { setCoinBalanceUnits(wallet.balanceCoinUnits); setWalletScale(wallet.coinScale); } }).catch(() => { if (current) setCoinBalanceUnits(null); });
-    return () => { current = false; };
+  const refreshWallet = useCallback(async () => {
+    if (!user?.id) { setWalletLoading(false); setCoinBalanceUnits(null); return; }
+    setWalletLoading(true);
+    setWalletError("");
+    try {
+      const wallet = await api<{ balanceCoinUnits: number; coinScale: number }>("/coins/wallet");
+      setCoinBalanceUnits(wallet.balanceCoinUnits);
+      setWalletScale(wallet.coinScale);
+    } catch {
+      setCoinBalanceUnits(null);
+      setWalletError("We couldn’t check your coin balance.");
+    } finally { setWalletLoading(false); }
   }, [user?.id]);
+  useEffect(() => { void refreshWallet(); }, [refreshWallet, walletRevision]);
 
   function setAndSaveMode(mode: PlayMode) {
     setPlayMode(mode);
@@ -136,7 +149,7 @@ function Checkout({ game, host, onClose, onStarted, platformConfig, paymentConfi
   return <div className="modal-backdrop" onMouseDown={onClose}><section className="checkout-modal surface" role="dialog" aria-modal="true" aria-label="Start game" onMouseDown={event => event.stopPropagation()}>
     <div className="checkout-top"><span className="eyebrow">READY TO PLAY?</span><button className="icon-button" onClick={onClose} aria-label="Close"><X size={21}/></button></div>
     <h2>{game.personalOnly && !game.sharedFree ? "Play from your PC." : "One step to game time."}</h2><p className="muted">{isFree ? "Choose your play time. No coins are needed." : "Choose your play time. The coin quote is locked before your session starts."}</p>
-    <div className="checkout-game"><span className="checkout-game-icon"><Gamepad2 size={22}/></span><div><strong>{game.title}</strong><span>{host.gpu} · {host.connectionQuality || "Available connection"}</span></div></div>
+    <div className="checkout-game"><span className="checkout-game-icon"><Gamepad2 size={22}/></span><div><strong>{game.title}</strong><span>{!(host.gpu || "").trim() || host.gpu.trim().toLowerCase() === "unknown" ? "Gaming PC" : host.gpu} · {host.connectionQuality || "Available connection"}</span></div></div>
     <div className="play-mode-picker" role="group" aria-label="Choose how you will play">
       <button type="button" className={playMode === "phone" ? "selected" : ""} aria-pressed={playMode === "phone"} onClick={() => setAndSaveMode("phone")}><Smartphone size={20}/><span><strong>Phone</strong><small>Touch controls · landscape recommended</small></span></button>
       <button type="button" className={playMode === "pc" ? "selected" : ""} aria-pressed={playMode === "pc"} onClick={() => setAndSaveMode("pc")}><MonitorPlay size={20}/><span><strong>PC</strong><small>Keyboard and mouse</small></span></button>
@@ -156,7 +169,9 @@ function Checkout({ game, host, onClose, onStarted, platformConfig, paymentConfi
       {currentQuote && <small className="field-hint">Host receives {currentQuote.hostShareBasisPoints / 100}% of each settled charge; {currentQuote.platformFeeBasisPoints / 100}% goes to the platform treasury. The split is included in the price.</small>}
     </div>}
     {error && <div className="inline-error" role="alert">{error}</div>}{quoteNotice && <div className="picker-summary" role="status">{quoteNotice}</div>}
-      {(paymentOptions.showPlay || paymentOptions.showCoins) && <button className="button button-primary full checkout-pay" onClick={() => void startSession()} disabled={busy || (!isFree && currentQuote !== null && (coinBalanceUnits === null || coinBalanceUnits < estimatedCoinUnits))} title={!isFree && currentQuote !== null && coinBalanceUnits === null ? "Wallet balance unavailable" : undefined}>{!isFree && <Coins size={17} />}{busy ? "Starting your session…" : isFree ? game.personalOnly && !game.sharedFree ? "Play from my PC" : "Start free session" : currentQuote === null ? "Review live coin quote" : coinBalanceUnits === null ? "Wallet unavailable" : coinBalanceUnits < estimatedCoinUnits ? `Need ${coinDisplay(estimatedCoinUnits)} coins · balance ${coinDisplay(coinBalanceUnits)}` : `Use ${coinDisplay(estimatedCoinUnits)} coins`}<ArrowRight size={19}/></button>}
+      {(paymentOptions.showPlay || paymentOptions.showCoins) && <button className="button button-primary full checkout-pay" onClick={() => void startSession()} disabled={busy || (!isFree && currentQuote !== null && (walletLoading || coinBalanceUnits === null || coinBalanceUnits < estimatedCoinUnits))} title={!isFree && currentQuote !== null && coinBalanceUnits === null && !walletLoading ? "Wallet balance unavailable" : undefined}>{!isFree && <Coins size={17} />}{busy ? "Starting your session…" : isFree ? game.personalOnly && !game.sharedFree ? "Play from my PC" : "Start free session" : currentQuote === null ? "Review live coin quote" : walletLoading ? "Checking wallet…" : coinBalanceUnits === null ? "Wallet unavailable" : coinBalanceUnits < estimatedCoinUnits ? `Need ${coinDisplay(estimatedCoinUnits)} coins · balance ${coinDisplay(coinBalanceUnits)}` : `Use ${coinDisplay(estimatedCoinUnits)} coins`}<ArrowRight size={19}/></button>}
+      {walletAction === "retry" && <div className="picker-summary" role="alert"><span>{walletError || "Your wallet balance is unavailable."}</span><button className="button button-outline" type="button" onClick={() => void refreshWallet()} disabled={walletLoading}>Retry balance</button><button className="button button-outline" type="button" onClick={onOpenWallet}>Open wallet</button></div>}
+      {walletAction === "open" && <div className="picker-summary" role="status"><span>Not enough coins. Open your wallet to claim an eligible invite, then return here.</span><button className="button button-outline" type="button" onClick={onOpenWallet}>Open wallet</button></div>}
       {paymentOptions.paidPublic && !platformConfig && <div className={paymentConfigError ? "inline-error" : "picker-summary"} role={paymentConfigError ? "alert" : "status"}>{paymentConfigLoading ? "Checking coin availability…" : paymentConfigError ? <>Coin pricing could not be checked. Paid play is paused. <button className="button button-outline" type="button" onClick={() => void paymentConfigRetry()} disabled={paymentConfigLoading}>Retry</button></> : "Checking coin availability…"}</div>}
       {paymentOptions.paidPublic && platformConfig && !paymentOptions.showCoins && <div className="picker-summary" role="status">Coin play is unavailable for this game right now.</div>}
       {!isFree && <small className="field-hint" style={{ display: "block", textAlign: "center" }}>Your wallet reserves the quoted amount before play. Unused coins are returned when the session ends.</small>}
@@ -176,6 +191,7 @@ export default function HomePage() {
   const [selectedHost, setSelectedHost] = useState<Host | null>(null);
   const [authOpen, setAuthOpen] = useState(false);
   const [walletOpen, setWalletOpen] = useState(false);
+  const [walletRevision, setWalletRevision] = useState(0);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [recoveryOpen, setRecoveryOpen] = useState(false);
   const [pendingHost, setPendingHost] = useState<Host | null>(null);
@@ -264,9 +280,9 @@ export default function HomePage() {
       <footer className="site-footer"><Link href="/" className="brand" aria-label="P2Playr home"><span className="brand-mark"><Gamepad2 size={18}/></span><span>P2Playr</span></Link><span>Play PC games from wherever you are.</span><Link href="/host">Host a PC <ArrowUpRight size={14}/></Link></footer>
     </div>
     {selectedGame && !selectedHost && <HostPicker game={selectedGame} onClose={() => setSelectedGame(null)} onPlay={chooseHost} coinScale={platformConfig?.coinScale ?? 100}/>}
-    {selectedGame && selectedHost && !player && <Checkout game={selectedGame} host={selectedHost} platformConfig={platformConfig} paymentConfigLoading={paymentConfigLoading} paymentConfigError={paymentConfigError} paymentConfigRetry={loadPlatformConfig} onClose={() => setSelectedHost(null)} onStarted={(session, playMode) => { setPlayer({ session, game: selectedGame, playMode }); setSelectedHost(null); setSelectedGame(null); }}/>}
+    {selectedGame && selectedHost && !player && <Checkout game={selectedGame} host={selectedHost} platformConfig={platformConfig} paymentConfigLoading={paymentConfigLoading} paymentConfigError={paymentConfigError} paymentConfigRetry={loadPlatformConfig} walletRevision={walletRevision} onOpenWallet={() => setWalletOpen(true)} onClose={() => setSelectedHost(null)} onStarted={(session, playMode) => { setPlayer({ session, game: selectedGame, playMode }); setSelectedHost(null); setSelectedGame(null); }}/>}
     {authOpen && <AuthModal onClose={() => { setAuthOpen(false); setPendingHost(null); }} onSuccess={authSuccess}/>}
-    {walletOpen && <WalletModal onClose={() => setWalletOpen(false)}/>}
+    {walletOpen && <WalletModal onClose={() => { setWalletOpen(false); setWalletRevision(current => current + 1); }}/>}
     {historyOpen && <SessionHistoryModal onClose={() => setHistoryOpen(false)}/>}
     {recoveryOpen && <RecoveryCodeModal onClose={() => setRecoveryOpen(false)}/>}
     {player && <PlayerStage session={player.session} gameTitle={player.game.title} playMode={player.playMode} personalFree={player.game.personalOnly === true && !player.game.sharedFree} onReturn={() => { setPlayer(null); void loadGames(); }} onSwitchHost={() => { setSelectedGame(player.game); setPlayer(null); }}/ >}

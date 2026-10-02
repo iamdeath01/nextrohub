@@ -138,7 +138,7 @@ impl Media {
                 // Send fresh captured frames with their original timing rather
                 // than generating a backlog of duplicate frames after a stall.
                 "-fps_mode:v",
-                "passthrough",
+                "vfr",
                 "-c:v",
                 "h264_nvenc",
                 "-preset",
