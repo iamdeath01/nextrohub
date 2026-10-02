@@ -1,32 +1,32 @@
 {
   "product": "P2Playr Host",
   "version": "0.2.0",
-  "release": "v0.2.0-8f5b3d31f20944c6",
-  "sourceCommit": "f23d966fed8b9c836902cc1ef2f84ed92ab12b6e",
-  "sourceDigest": "8f5b3d31f20944c6",
-  "buildId": "f23d966fed8b9c836902cc1ef2f84ed92ab12b6e-8f5b3d31f20944c6",
-  "generatedAtUtc": "2026-10-02T08:49:02Z",
+  "release": "v0.2.0-a2e71cedf58f96f7",
+  "sourceCommit": "8cce2b73a754abe497c478e4c12425b507208925",
+  "sourceDigest": "a2e71cedf58f96f7",
+  "buildId": "8cce2b73a754abe497c478e4c12425b507208925-a2e71cedf58f96f7",
+  "generatedAtUtc": "2026-10-02T09:06:47Z",
   "platform": "windows-x64",
   "runtime": "Windows 11; NVIDIA NVENC and compatible FFmpeg required",
   "artifacts": {
     "exe": {
       "file": "P2PlayrHost.exe",
-      "versionedFile": "P2PlayrHost-v0.2.0-8f5b3d31f20944c6.exe",
-      "sha256": "b1c5619a0524d6e2b7c7d6cf235971938fdf19c3a976e6bc39250f1cc7bb82cb"
+      "versionedFile": "P2PlayrHost-v0.2.0-a2e71cedf58f96f7.exe",
+      "sha256": "efd2d42c261f5341b8096332ae35fab879b7a5b0e6091f8a7ad78c3cc8c0efa4"
     },
     "zip": {
       "file": "P2PlayrHost.zip",
-      "versionedFile": "P2PlayrHost-v0.2.0-8f5b3d31f20944c6.zip",
-      "sha256": "88988366ee66cd7cda922edb8e2f014014738fd33a39cb94ae768a22049be050"
+      "versionedFile": "P2PlayrHost-v0.2.0-a2e71cedf58f96f7.zip",
+      "sha256": "145c634d2dec7daff165e46bbc26831cc1cbf7e4b088481fe958a219a8b20425"
     },
     "installer": {
       "file": "P2PlayrHostSetup.exe",
-      "versionedFile": "P2PlayrHost-v0.2.0-8f5b3d31f20944c6-Setup.exe",
-      "sha256": "3005d95ae1412df6739ad10f74d543babb405eedc9eb0dbc41a9b9bd578ea344"
+      "versionedFile": "P2PlayrHost-v0.2.0-a2e71cedf58f96f7-Setup.exe",
+      "sha256": "b66fef11a7ea4716c32e7e48a5f32363719c4e2d39d2df6e79dddde117aa64c7"
     },
     "readme": {
       "file": "P2PlayrHost-README.txt",
-      "sha256": "43420506904a97072173e7c2c186c984b7a8e91f85a13aef41f9f4059fe3ea3e"
+      "sha256": "bfe6bfcfe226e0bff049effc91c872c1bbb5a186115714a08b9ed0f9602a437d"
     }
   },
   "signature": "unsigned; verify SHA-256 against this release manifest"
