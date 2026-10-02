@@ -976,10 +976,17 @@ export async function buildServer(config: Config) {
   app.post<{ Params: { id: string } }>("/sessions/:id/payment/free", async (request) => {
     const user = await requireUser(request);
     const id = uuid(request.params.id, "session ID");
-    const order = await pool.query(`SELECT o.provider_order_id,o.provider FROM payment_orders o
-      JOIN sessions s ON s.id=o.session_id WHERE s.id=$1 AND s.player_id=$2`, [id, user.id]);
-    if (!order.rowCount || order.rows[0].provider !== "free") throw new AppError(409, "Create a free play order first");
-    return { session: await sessions.confirmPayment(id, order.rows[0].provider_order_id, `free_pay_${id}`) };
+    const existing = await pool.query(`SELECT o.provider_order_id,o.provider FROM sessions s
+      LEFT JOIN payment_orders o ON o.session_id=s.id WHERE s.id=$1 AND s.player_id=$2`, [id, user.id]);
+    if (existing.rowCount && existing.rows[0].provider && existing.rows[0].provider !== "free") {
+      throw new AppError(409, "Cash checkout is disabled; use coin checkout for this reservation");
+    }
+    // The current web checkout verifies a zero-cost owner-personal session directly.
+    // Ensure its idempotent free order here; the explicit /payment/order call remains supported.
+    const freeOrder = existing.rowCount && existing.rows[0].provider === "free"
+      ? { orderId: existing.rows[0].provider_order_id as string }
+      : await sessions.paymentOrder(id, user.id);
+    return { session: await sessions.confirmPayment(id, freeOrder.orderId, `free_pay_${id}`) };
   });
   app.post<{ Params: { id: string } }>("/sessions/:id/payment/verify", async () => {
     throw new AppError(409, "Cash checkout is disabled; pay with coins or use free personal play");

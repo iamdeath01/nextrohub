@@ -79,6 +79,9 @@ integration("PostgreSQL coin-only public quotes, free own-PC sessions, rights ga
     assert.equal(legacyMock.statusCode, 409);
     const noWalletPayment = await app.inject({ method: "POST", url: `/sessions/${publicSessionId}/payment/coins`, headers: { cookie: player.cookie }, payload: {} });
     assert.equal(noWalletPayment.statusCode, 402);
+    const rejectedPaidFreeVerify = await app.inject({ method: "POST", url: `/sessions/${publicSessionId}/payment/free`, headers: { cookie: player.cookie } });
+    assert.equal(rejectedPaidFreeVerify.statusCode, 409);
+    assert.match(rejectedPaidFreeVerify.json().error, /Cash checkout is disabled/);
     const cancelPublic = await app.inject({ method: "POST", url: `/sessions/${publicSessionId}/end`, headers: { cookie: player.cookie }, payload: {} });
     assert.equal(cancelPublic.statusCode, 200, cancelPublic.body);
     assert.equal(cancelPublic.json().session.status, "usage_finalized");
@@ -99,12 +102,6 @@ integration("PostgreSQL coin-only public quotes, free own-PC sessions, rights ga
     assert.equal(freeReserve.statusCode, 201, freeReserve.body);
     sessionId = freeReserve.json().session.id;
     assert.equal(freeReserve.json().quote.amountCoinUnits, 0, "the machine owner can play their personal game free");
-    const freeOrder = await app.inject({ method: "POST", url: `/sessions/${sessionId}/payment/order`, headers: { cookie: host.cookie } });
-    assert.equal(freeOrder.statusCode, 200);
-    assert.equal(freeOrder.json().mode, "free");
-    const freePayment = await app.inject({ method: "POST", url: `/sessions/${sessionId}/payment/free`, headers: { cookie: host.cookie } });
-    assert.equal(freePayment.statusCode, 200, freePayment.body);
-
     const queryOnlyClose = await new Promise<number>((resolve, reject) => {
       const queryOnly = new WebSocket(`${wsBase}/ws/host?machineId=${machineId}&token=${agentToken}`);
       const timer = setTimeout(() => { queryOnly.terminate(); reject(new Error("Query-token connection stayed open")); }, 2000);
@@ -116,6 +113,12 @@ integration("PostgreSQL coin-only public quotes, free own-PC sessions, rights ga
     const hostSignals: any[] = [];
     hostWs.on("message", (data) => hostSignals.push(JSON.parse(data.toString())));
     await new Promise<void>((resolve, reject) => { hostWs!.once("open", resolve); hostWs!.once("error", reject); });
+
+    const freeOrder = await app.inject({ method: "POST", url: `/sessions/${sessionId}/payment/order`, headers: { cookie: host.cookie } });
+    assert.equal(freeOrder.statusCode, 200);
+    assert.equal(freeOrder.json().mode, "free");
+    const freePayment = await app.inject({ method: "POST", url: `/sessions/${sessionId}/payment/free`, headers: { cookie: host.cookie } });
+    assert.equal(freePayment.statusCode, 200, freePayment.body);
     await waitFor(() => hostSignals.some((message) => message.type === "session_start"));
     assert.equal(hostSignals.find((message) => message.type === "session_start").payload.installationId, personalInstallationId);
     playerWs = new WebSocket(`${wsBase}/ws/player?sessionId=${sessionId}`, {

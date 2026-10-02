@@ -65,9 +65,12 @@ integration("owner-only game stays hidden, reserves free and rejects other accou
       headers: { cookie: owner.cookie }, payload: { installationId, minutes: 15 } });
     assert.equal(legacyOwnerReserve.statusCode, 201, legacyOwnerReserve.body);
     const legacySessionId = legacyOwnerReserve.json().session.id as string;
-    const legacyOrder = await app.inject({ method: "POST", url: `/sessions/${legacySessionId}/payment/order`, headers: { cookie: owner.cookie } });
-    assert.equal(legacyOrder.json().mode, "free");
-    assert.equal((await app.inject({ method: "POST", url: `/sessions/${legacySessionId}/payment/free`, headers: { cookie: owner.cookie } })).statusCode, 200);
+    const legacyFreeVerify = await app.inject({ method: "POST", url: `/sessions/${legacySessionId}/payment/free`, headers: { cookie: owner.cookie } });
+    assert.equal(legacyFreeVerify.statusCode, 200, legacyFreeVerify.body);
+    assert.equal(legacyFreeVerify.json().session.currency, "COIN");
+    const implicitFreeOrder = await pool.query("SELECT provider,amount_coin_units FROM payment_orders WHERE session_id=$1", [legacySessionId]);
+    assert.equal(implicitFreeOrder.rows[0].provider, "free");
+    assert.equal(Number(implicitFreeOrder.rows[0].amount_coin_units), 0);
     assert.equal((await app.inject({ method: "POST", url: `/sessions/${legacySessionId}/end`, headers: { cookie: owner.cookie } })).statusCode, 200);
     await pool.query("DELETE FROM payment_orders WHERE session_id=$1", [legacySessionId]);
     await pool.query("DELETE FROM sessions WHERE id=$1", [legacySessionId]);
