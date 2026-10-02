@@ -49,6 +49,7 @@ const ID_MANUAL_CONNECT: i32 = 122;
 const ID_ADVANCED: i32 = 123;
 const ID_PAIR_CODE: i32 = 124;
 const ID_USE_CUSTOM: i32 = 125;
+const ID_SUBTITLE: i32 = 126;
 const TIMER_ID: usize = 7;
 
 #[derive(Debug)]
@@ -150,8 +151,9 @@ pub fn run(runtime: Handle) -> Result<()> {
             pending_after_video_install: None,
             pairing_poll_at: Instant::now(),
             close_after_stop: false,
-            status: "Ready. Connect your account, add a local game, test it, then start hosting."
-                .into(),
+            status:
+                "Connect your account, then refresh games, add a game, and test before hosting."
+                    .into(),
         });
         GUI_STATE = &mut *state;
         let title = wide("P2Playr Host");
@@ -199,15 +201,17 @@ unsafe extern "system" fn window_proc(
             }
             SetTimer(hwnd, TIMER_ID, 150, None);
             set_status(
-                "Ready. Connect your account, add a local game, test it, then start hosting.",
+                "Connect your account, then refresh games, add a game, and test before hosting.",
             );
+            set_connection_copy(false);
             if let Ok(config) = config::load() {
                 if let Some(state) = state_mut() {
                     state.paired_machine_id = Some(config.machine_id.clone());
                     state.paired_config_stamp = pairing_config_stamp();
                 }
+                set_connection_copy(true);
                 set_status(
-                    "Connected. Refresh games, add one on this PC, test it, then start hosting.",
+                    "Connected. 1. Refresh games  2. Add a game  3. Test it and start hosting.",
                 );
             }
             set_manual_connect_visible(false);
@@ -252,10 +256,10 @@ unsafe extern "system" fn window_proc(
 unsafe fn create_controls(hwnd: HWND) -> Result<()> {
     let instance = GetModuleHandleW(std::ptr::null());
     label(hwnd, instance, "P2Playr Host", 22, 14, 750, 34, 22)?;
-    label(
+    let subtitle = label(
         hwnd,
         instance,
-        "Connect account opens the dashboard. Use its one-time link or paste a five-minute code here.",
+        "Connect your account, then refresh games, add a game, and test before hosting.",
         24,
         48,
         750,
@@ -378,7 +382,7 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
         0,
     )?;
     multiline_edit(hwnd, instance, ID_LAUNCH_ARGS, 24, 390, 485, 56)?;
-    label(
+    let window_process_label = label(
         hwnd,
         instance,
         "Game process (.exe, optional)",
@@ -495,6 +499,7 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
         .controls
         .insert(ID_STATUS, status);
     let state = state_mut().context("Missing GUI state")?;
+    state.controls.insert(ID_SUBTITLE, subtitle);
     state.manual_connect_controls = vec![
         code_label,
         state.controls[&ID_PAIR_CODE],
@@ -507,6 +512,7 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
         state.controls[&ID_EXECUTABLE],
         state.controls[&ID_LAUNCH_ARGS],
         process_label,
+        window_process_label,
         state.controls[&ID_WINDOW_PROCESS],
         state.controls[&ID_USE_CUSTOM],
     ];
@@ -806,6 +812,34 @@ unsafe fn set_manual_connect_visible(visible: bool) {
     }
 }
 
+unsafe fn set_connection_copy(connected: bool) {
+    let Some(state) = state_mut() else {
+        return;
+    };
+    if let Some(button) = state.controls.get(&ID_DASHBOARD) {
+        SetWindowTextW(
+            *button,
+            wide(if connected {
+                "Open dashboard"
+            } else {
+                "Connect account"
+            })
+            .as_ptr(),
+        );
+    }
+    if let Some(subtitle) = state.controls.get(&ID_SUBTITLE) {
+        SetWindowTextW(
+            *subtitle,
+            wide(if connected {
+                "1. Refresh games   2. Add a game on this PC   3. Test it, then start hosting."
+            } else {
+                "Connect your account, then refresh games, add a game, and test before hosting."
+            })
+            .as_ptr(),
+        );
+    }
+}
+
 unsafe fn toggle_advanced() {
     let visible = state_mut().is_some_and(|state| !state.advanced_visible);
     set_advanced_visible(visible);
@@ -860,10 +894,11 @@ unsafe fn poll_pairing_state() {
         }
     });
     if changed {
+        set_connection_copy(true);
         clear_field(ID_PAIR_CODE);
         set_manual_connect_visible(false);
         refresh_installed();
-        set_status("Connected to your account. Refresh games, add one on this PC, test it, then start hosting.");
+        set_status("Connected. 1. Refresh games  2. Add a game  3. Test it and start hosting.");
     }
 }
 

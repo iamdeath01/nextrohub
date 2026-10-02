@@ -26,8 +26,35 @@ pub fn discover_games() -> Vec<DetectedGame> {
     games.extend(discover_steam());
     games.extend(discover_epic());
     games.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
-    games.dedup_by(|a, b| a.install_dir == b.install_dir);
+    deduplicate_detected_games(&mut games);
     games
+}
+
+fn deduplicate_detected_games(games: &mut Vec<DetectedGame>) {
+    let mut seen = BTreeSet::new();
+    games.retain(|game| {
+        let store_identity = match &game.launch_strategy.method {
+            LaunchMethod::SteamApp { app_id, .. } => format!("steam:{app_id}"),
+            LaunchMethod::EpicApp {
+                namespace,
+                catalog_item_id,
+                app_name,
+                ..
+            } => format!("epic:{namespace}:{catalog_item_id}:{app_name}"),
+            LaunchMethod::CustomExe => format!("{}:{}", game.store, game.title),
+        }
+        .to_lowercase();
+        let install_path = normalized_install_path(&game.install_dir);
+        seen.insert((game.store.to_lowercase(), store_identity, install_path))
+    });
+}
+
+fn normalized_install_path(path: &Path) -> String {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_lowercase()
 }
 
 fn discover_steam() -> Vec<DetectedGame> {
@@ -461,8 +488,12 @@ fn vdf_tokens(input: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_numeric_id, is_under, is_valid_epic_identity, steam_app_id, vdf_pairs};
-    use std::path::Path;
+    use super::{
+        deduplicate_detected_games, is_numeric_id, is_under, is_valid_epic_identity, steam_app_id,
+        vdf_pairs, DetectedGame,
+    };
+    use crate::config::{LaunchMethod, LaunchStrategy, LAUNCH_STRATEGY_VERSION};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn steam_vdf_parser_reads_nested_paths_and_install_dirs() {
@@ -512,5 +543,47 @@ mod tests {
         let mismatched = vec![("appid".to_owned(), "570".to_owned())];
         assert_eq!(steam_app_id("appmanifest_230410.acf", &mismatched), None);
         assert_eq!(steam_app_id("appmanifest_../../x.acf", &[]), None);
+    }
+
+    #[test]
+    fn duplicate_store_games_ignore_path_case_and_separator_spelling() {
+        let root = std::env::temp_dir()
+            .join(format!("p2playr-dedup-probe-{}", std::process::id()))
+            .join("Warframe");
+        let variant = PathBuf::from(
+            root.to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_uppercase(),
+        );
+        let game = |install_dir: PathBuf, app_id: &str| DetectedGame {
+            store: "Steam",
+            title: "Warframe".into(),
+            install_dir,
+            suggested_exe: None,
+            launch_strategy: LaunchStrategy {
+                version: LAUNCH_STRATEGY_VERSION,
+                method: LaunchMethod::SteamApp {
+                    app_id: app_id.into(),
+                    launcher_exe: None,
+                },
+            },
+        };
+        let mut games = vec![
+            game(root.clone(), "230410"),
+            game(variant, "230410"),
+            game(root.with_file_name("Warframe copy"), "230410"),
+            game(root, "570"),
+        ];
+
+        deduplicate_detected_games(&mut games);
+
+        assert_eq!(games.len(), 3);
+        assert!(games.iter().any(|game| {
+            matches!(&game.launch_strategy.method, LaunchMethod::SteamApp { app_id, .. } if app_id == "230410")
+                && game.install_dir.ends_with("Warframe copy")
+        }));
+        assert!(games.iter().any(|game| {
+            matches!(&game.launch_strategy.method, LaunchMethod::SteamApp { app_id, .. } if app_id == "570")
+        }));
     }
 }
