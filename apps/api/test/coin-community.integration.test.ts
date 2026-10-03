@@ -118,11 +118,18 @@ integration("community publication keeps personal titles private until owner app
     assert.equal(publicTitle.communityPublished, true);
     assert.equal(publicTitle.rightsStatus, "pending");
     assert.equal(publicTitle.isDemoFree, false, "a shared title does not advertise free playback");
+    assert.equal(publicTitle.installedMachines, undefined, "public discovery does not expose private PC names");
     assert.ok(!publicCatalog.json().games.some((game: any) => [privateGameId, blockedGameId].includes(game.id)));
     const ownerLibrary = await app.inject({ method: "GET", url: "/me/games", headers: ownerCookie });
     assert.equal(ownerLibrary.json().games.filter((game: any) => game.id === communityGameId).length, 1,
       "the owner still sees one copy of the published title in their library");
     assert.equal(ownerLibrary.json().games.find((game: any) => game.id === communityGameId).communityPublished, true);
+    assert.deepEqual(ownerLibrary.json().games.find((game: any) => game.id === communityGameId).installedMachines,
+      [{ id: ownerMachineId, name: `Community owner PC ${suffix}` }],
+      "the account library lists its own installation and excludes a malformed cross-owner installation");
+    const playerLibrary = await app.inject({ method: "GET", url: "/me/games", headers: playerCookie });
+    assert.ok(!playerLibrary.json().games.some((game: any) => game.id === communityGameId),
+      "a community title does not become the player's privately owned title");
     const pendingLibrary = await app.inject({ method: "GET", url: "/me/games?includePending=1", headers: ownerCookie });
     assert.ok(pendingLibrary.json().games.some((game: any) => game.id === privateGameId));
 

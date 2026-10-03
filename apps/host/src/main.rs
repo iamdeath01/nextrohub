@@ -25,6 +25,8 @@ mod power;
 #[cfg(windows)]
 mod relay;
 #[cfg(windows)]
+mod stream_quality;
+#[cfg(windows)]
 mod rtc;
 #[cfg(windows)]
 mod window_target;

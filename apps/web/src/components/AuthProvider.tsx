@@ -58,6 +58,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [refresh]);
 
   const login = useCallback(async (email: string, password: string) => {
+    // Hide account-owned dashboard data as soon as a different sign-in starts.
+    setUser(null);
     await runAuthMutation(
       () => post<{ user: User }>("/auth/login", { email, password }),
       (result) => setUser(result.user),
@@ -66,6 +68,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [runAuthMutation]);
 
   const register = useCallback(async (name: string, email: string, password: string) => {
+    setUser(null);
     const result = await runAuthMutation(
       () => post<{ user: User; recoveryCode: string }>("/auth/register", { name, email, password }),
       (response) => setUser(response.user),
@@ -75,6 +78,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [runAuthMutation]);
 
   const logout = useCallback(async () => {
+    // Sign out locally immediately so another account's data cannot linger
+    // while the server clears the session cookie.
+    setUser(null);
     await runAuthMutation(
       () => post("/auth/logout"),
       () => setUser(null),
@@ -83,6 +89,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [runAuthMutation]);
 
   const recover = useCallback(async (email: string, recoveryCode: string, newPassword: string) => {
+    setUser(null);
     const result = await runAuthMutation(
       () => post<{ user: User; recoveryCode: string }>("/auth/recover", { email, recoveryCode, newPassword }),
       (response) => setUser(response.user),

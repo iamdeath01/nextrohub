@@ -14,6 +14,7 @@ import { elapsedSessionSeconds } from "@/lib/sessionTimer";
 import { sessionEndMessage } from "@/lib/sessionEndMessage";
 import { togglePlayerFullscreen } from "@/lib/playerFullscreen";
 import { relayPlaybackPlan, receiverBufferTarget } from "@/lib/livePlayback";
+import { streamQualityFeedback, readStreamQualityPreference, streamQualityLabel, type StreamQualityPreference } from "@/lib/streamQuality";
 
 type Signal = { type: string; sessionId: string; id?: number; payload?: Record<string, unknown> };
 export type PlayMode = "phone" | "pc";
@@ -96,6 +97,20 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   const [session, setSession] = useState(initialSession);
   const [connection, setConnection] = useState<"connecting" | "connected" | "reconnecting" | "failed">("connecting");
   const [transport, setTransport] = useState<"webrtc" | "relay" | null>(null);
+  const [qualityPreference, setQualityPreference] = useState<StreamQualityPreference>("auto");
+  const qualityPreferenceRef = useRef<StreamQualityPreference>("auto");
+  const [encoderQuality, setEncoderQuality] = useState<{ bitrateMbps: number; adaptive: boolean; reason: string } | null>(null);
+  useEffect(() => {
+    // Accessing the storage object itself can fail in restricted browsers.
+    try {
+      const preference = readStreamQualityPreference(localStorage);
+      setQualityPreference(preference); qualityPreferenceRef.current = preference;
+    } catch { /* Auto is the safe default when browser storage is unavailable. */ }
+  }, []);
+  const changeQualityPreference = (value: StreamQualityPreference) => {
+    setQualityPreference(value); qualityPreferenceRef.current = value;
+    try { localStorage.setItem("p2playr-stream-quality", value); } catch { /* Private browsing may deny storage. */ }
+  };
   const [controlReady, setControlReady] = useState(false);
   const [error, setError] = useState("");
   const [ended, setEnded] = useState(false);
@@ -836,7 +851,11 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         };
         input.onmessage = event => {
           try {
-            const message = JSON.parse(String(event.data)) as { type?: string; id?: number };
+            const message = JSON.parse(String(event.data)) as { type?: string; id?: number; bitrateMbps?: number; adaptive?: boolean; reason?: string };
+            if (message.type === "quality_status" && typeof message.bitrateMbps === "number" && Number.isFinite(message.bitrateMbps) && message.bitrateMbps > 0 && message.bitrateMbps <= 16) {
+              setEncoderQuality({ bitrateMbps: message.bitrateMbps, adaptive: message.adaptive === true, reason: typeof message.reason === "string" ? message.reason.slice(0,160) : "Automatic quality" });
+              return;
+            }
             if (message.type === "input_overflow") { warnInputOverflow(); return; }
             if (message.type !== "probe_ack" || typeof message.id !== "number") return;
             const sentAt = pendingProbes.current.get(message.id);
@@ -1086,6 +1105,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
       catch { collecting = false; return; }
       if (!active || peerRef.current !== peer) { collecting = false; return; }
       const next: Metrics = {};
+      let sampleMs = 0;
       const reports = [...stats.values()];
       const byId = new Map(reports.map(report => [report.id, report as unknown as Record<string, unknown>]));
       const transportStats = reports.find(report => report.type === "transport" &&
@@ -1168,6 +1188,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         const timestamp = inbound.timestamp;
         const bytesReceived = Number(value.bytesReceived || 0);
         if (previousVideo && previousVideo.id === inbound.id && timestamp > previousVideo.timestamp && bytesReceived >= previousVideo.bytesReceived) {
+          sampleMs = timestamp - previousVideo.timestamp;
           next.bitrateMbps = Math.round((bytesReceived - previousVideo.bytesReceived) * 8 /
             ((timestamp - previousVideo.timestamp) * 1000) * 100) / 100;
         }
@@ -1177,6 +1198,11 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         resolution: next.resolution || current.resolution,
         fps: next.fps || current.fps,
       }));
+      const feedback = streamQualityFeedback(next, qualityPreferenceRef.current, sampleMs);
+      const channel = inputRef.current;
+      if (feedback && peer.connectionState === "connected" && channel?.readyState === "open" && channel.bufferedAmount < 4096 && !videoRef.current?.paused && document.visibilityState === "visible") {
+        try { channel.send(JSON.stringify(feedback)); } catch { /* A channel may close between the readiness check and send. */ }
+      }
       const at = new Date().toISOString();
       const bufferTarget = receiverBufferTarget(next.jitterMs, next.packetLoss);
       for (const trackReceiver of peer.getReceivers()) {
@@ -1570,6 +1596,8 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
       <div><strong>Connection details</strong><button className="icon-button" onClick={() => setDetails(false)}><X size={18}/></button></div>
       <dl>
         <dt>Quality</dt><dd>{quality}</dd>
+        <dt>Picture quality</dt><dd><select aria-label="Picture quality" value={qualityPreference} onChange={event => changeQualityPreference(event.target.value as StreamQualityPreference)} style={{ background: "#18251f", color: "#f0f6f2", border: "1px solid #40564a", borderRadius: 8, padding: "6px 8px", maxWidth: "100%" }}><option value="auto">Auto · follows your connection</option><option value="standard">Standard · lower data use</option><option value="clear">Sharper · higher data use</option></select></dd>
+        <dt>Encoder</dt><dd>{transport === "relay" ? "Relay profile · 720p" : encoderQuality ? `${encoderQuality.bitrateMbps} Mbps · ${streamQualityLabel(encoderQuality.reason)}` : "Standard profile · checking host support"}</dd>
         <dt>Transport</dt><dd>{transport === "relay" ? "HTTPS relay · higher delay" : transport === "webrtc" ? "Direct WebRTC" : "Connecting"}</dd>
         <dt>Network path</dt><dd>{transport === "relay" ? "HTTPS relay" : metrics.networkPath || "Measuring…"}</dd>
         <dt>Network RTT</dt><dd>{transport === "relay" ? "Unavailable on relay" : metrics.rttMs === undefined ? "Measuring…" : `${metrics.rttMs} ms`}</dd>

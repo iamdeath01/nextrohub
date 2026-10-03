@@ -20,7 +20,8 @@ import { iceServers } from "./rtc.js";
 import { isCapturedPayment } from "./payments.js";
 import { isInitMediaSegment, isKeyframeMediaSegment } from "./relay-media.js";
 import { RelayInputBudget } from "./relayInputBudget.js";
-import { COIN_DISPLAY_SCALE, STARTER_COIN_UNITS, validCoinUnits } from "./coins.js";
+import { registerHostSignin } from "./host-signin.js";
+import { COIN_DISPLAY_SCALE, ownerSignupCoinBonusUnits, STARTER_COIN_UNITS, validCoinUnits } from "./coins.js";
 import { issueCoinAllocation } from "./coin-issuance.js";
 import { PAID_COIN_DEMAND_PREDICATE } from "./demand.js";
 import { API_VERSION, PROTOCOL_MAJOR, apiBuildId, isCompatibleProtocolMajor, protocolMismatchMessage } from "./build-info.js";
@@ -180,6 +181,7 @@ export async function buildServer(config: Config) {
     if (!user) throw new AppError(401, "Sign in required");
     return user;
   }
+  registerHostSignin(app, requireUser, (id) => hostSockets.get(id)?.close(1008, "Host signed in again"));
   async function agentMachine(request: FastifyRequest, machineId: string): Promise<boolean> {
     const bearer = request.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
     if (typeof bearer !== "string" || !bearer) return false;
@@ -280,6 +282,17 @@ export async function buildServer(config: Config) {
           idempotencyKey: `signup-starter-v1:${id}`,
           actorTokenHash: tokenHash("system:signup-starter-v1")
         });
+        const ownerBonusUnits = ownerSignupCoinBonusUnits(email);
+        if (ownerBonusUnits > 0) {
+          await issueCoinAllocation(client, {
+            recipientId: id,
+            units: ownerBonusUnits,
+            reason: "Owner launch coin allocation",
+            source: "operator",
+            idempotencyKey: `owner-launch-v1:${id}`,
+            actorTokenHash: tokenHash("system:owner-launch-v1")
+          });
+        }
         await client.query("INSERT INTO auth_sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+($3::integer * interval '1 day'))",
           [tokenHash(sessionToken), id, AUTH_SESSION_TTL_DAYS]);
       });
@@ -509,6 +522,8 @@ export async function buildServer(config: Config) {
       g.gameplay_mode,g.library_hidden,g.community_published,
       CASE WHEN g.rights_status='cleared' THEN g.shared_free ELSE false END AS shared_free,g.rights_status,
       g.reference_price_status,
+      coalesce(jsonb_agg(DISTINCT jsonb_build_object('id',m.id,'name',m.name))
+        FILTER (WHERE m.id IS NOT NULL),'[]'::jsonb) AS installed_machines,
       count(i.id) FILTER (WHERE g.gameplay_mode='offline' AND i.enabled AND m.hosting_enabled AND m.last_seen>now()-interval '30 seconds'
         AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.machine_id=m.id AND s.status=ANY($2::text[])))::integer AS available_hosts,
       0 AS from_price_coin_units,0 AS base_rate_coin_units_per_hour,0 AS active_players,0 AS surge_coin_units,
@@ -522,7 +537,7 @@ export async function buildServer(config: Config) {
         AND ($4::boolean OR NOT g.library_hidden)
       GROUP BY g.id ORDER BY g.created_at DESC`,
       [user.id, LIVE_STATUSES, includePending, includeHidden]);
-    return { games: result.rows.map((row) => gamePublic({ ...row, session_price_coin_units: 0 }, config.freePlayEnabled)) };
+    return { games: result.rows.map((row) => ({ ...gamePublic({ ...row, session_price_coin_units: 0 }, config.freePlayEnabled), installedMachines: row.installed_machines })) };
   });
   app.post("/me/games", async (request, reply) => {
     const user = await requireUser(request);

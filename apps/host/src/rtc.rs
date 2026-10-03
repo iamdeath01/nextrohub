@@ -1,12 +1,13 @@
 use crate::input::{InputEvent, InputQueueResult, InputWorker};
 use crate::media::{current_client_size, fit_capture_canvas, Media, StreamProfile};
+use crate::stream_quality::{StreamFeedback, StreamQualityStatus};
 use crate::window_target::GameWindowTarget;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
 use webrtc::api::setting_engine::SettingEngine;
@@ -391,6 +392,7 @@ pub struct RtcSession {
     media: Media,
     _input: InputWorker,
     capture_watch: tokio::task::JoinHandle<()>,
+    quality_watch: tokio::task::JoinHandle<()>,
 }
 
 impl RtcSession {
@@ -508,6 +510,9 @@ impl RtcSession {
         let input = InputWorker::start_scoped(target.clone());
         let input_queue = input.queue();
         let release_flag = input.release_requested.clone();
+        let (quality_feedback, quality_feedback_rx) = watch::channel::<Option<StreamFeedback>>(None);
+        let (quality_report, quality_report_rx) = watch::channel::<Option<StreamQualityStatus>>(None);
+        let feedback_clock = Arc::new(std::sync::Mutex::new(Instant::now() - Duration::from_secs(2)));
         let stop_tx = session_stop.clone();
         peer.on_data_channel(Box::new(move |channel| {
             let input_queue = input_queue.clone();
@@ -515,6 +520,9 @@ impl RtcSession {
             let stop_tx = stop_tx.clone();
             let label = channel.label().to_owned();
             let reply_channel = channel.clone();
+            let quality_feedback = quality_feedback.clone();
+            let quality_report_rx = quality_report_rx.clone();
+            let feedback_clock = feedback_clock.clone();
             channel.on_close(Box::new(move || {
                 release_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 Box::pin(async {})
@@ -529,11 +537,33 @@ impl RtcSession {
                     let stop_tx = stop_tx.clone();
                     let reply_channel = reply_channel.clone();
                     let label = label.clone();
+                    let quality_feedback = quality_feedback.clone();
+                    let quality_report_rx = quality_report_rx.clone();
+                    let feedback_clock = feedback_clock.clone();
                     Box::pin(async move {
                         if message.data.len() > 2048 {
                             return;
                         }
                         if let Ok(value) = serde_json::from_slice::<Value>(&message.data) {
+                            if value.get("type").and_then(Value::as_str) == Some("quality_feedback") {
+                                let allowed = feedback_clock.lock().map(|mut clock| {
+                                    if clock.elapsed() < Duration::from_millis(1500) { return false; }
+                                    *clock = Instant::now(); true
+                                }).unwrap_or(false);
+                                if allowed {
+                                    if let Some(feedback) = StreamFeedback::from_value(&value) {
+                                        let _ = quality_feedback.send(Some(feedback));
+                                        let report = quality_report_rx.borrow().clone();
+                                        if let Some(report) = report {
+                                            if let Ok(Value::Object(mut payload)) = serde_json::to_value(report) {
+                                                payload.insert("type".into(), json!("quality_status"));
+                                                let _ = reply_channel.send_text(Value::Object(payload).to_string()).await;
+                                            }
+                                        }
+                                    }
+                                }
+                                return;
+                            }
                             if value.get("type").and_then(Value::as_str) == Some("probe") {
                                 if let Some(id) = value.get("id").and_then(Value::as_u64) {
                                     let _ = reply_channel
@@ -657,7 +687,7 @@ impl RtcSession {
             .sdp;
         eprintln!("WebRTC {session_id}: answer created ({} bytes)", sdp.len());
         log_answer_timing(session_id, "media_start_begin", answer_started);
-        let media = Media::start(
+        let mut media = Media::start(
             session_id,
             hwnd as usize,
             pid,
@@ -666,6 +696,19 @@ impl RtcSession {
             profile,
         )
         .await?;
+        let mut quality_status = media.enable_quality(quality_feedback_rx);
+        let quality_outgoing = outgoing.clone();
+        let quality_session_id = session_id.to_owned();
+        let quality_watch = tokio::spawn(async move {
+            loop {
+                if quality_status.borrow().bitrate_mbps == 0 {
+                    let _ = quality_outgoing.send(Envelope::new("transport_failed", &quality_session_id, json!({"reason":"adaptive_encoder_failed"})));
+                    break;
+                }
+                let _ = quality_report.send(Some(quality_status.borrow().clone()));
+                if quality_status.changed().await.is_err() { break; }
+            }
+        });
         // Watch the canvas actually configured in the encoder. A size read
         // before SDP negotiation (or even a separate read just before capture)
         // can become stale while the game completes its startup resize.
@@ -759,6 +802,7 @@ impl RtcSession {
                 media,
                 _input: input,
                 capture_watch,
+                quality_watch,
             },
             sdp,
         ))
@@ -799,6 +843,7 @@ impl RtcSession {
 
     pub async fn stop(mut self) {
         self.capture_watch.abort();
+        self.quality_watch.abort();
         self.media.stop();
         let _ = self.peer.close().await;
     }

@@ -354,6 +354,49 @@ pub(crate) async fn pair_from_code(code: &str) -> Result<()> {
         .json()
         .await
         .context("P2Playr returned an invalid pairing response")?;
+    save_host_identity(&payload)?;
+    println!("This PC is connected to your P2Playr account.");
+    Ok(())
+}
+
+// Passwords and registration stay in the user's browser. Only this app receives
+// the one-time device polling secret, then a DPAPI-protected host credential.
+pub(crate) async fn sign_in_pc(open_browser: impl Fn(String) + Send) -> Result<String> {
+    let client = pairing_http_client()?;
+    let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Gaming PC".into());
+    let mut request = client.post("https://p2playr.com/host/signin/start").json(&json!({"name": name}));
+    if let Ok(existing) = config::load() {
+        request = client.post("https://p2playr.com/host/signin/start")
+            .bearer_auth(&existing.agent_token).json(&json!({"name": name, "machineId": existing.machine_id}));
+    }
+    let started: Value = request.send().await?.error_for_status()?.json().await?;
+    let poll_token = started.get("pollToken").and_then(Value::as_str).context("Invalid sign-in response")?;
+    validate_pairing_code(poll_token)?;
+    let browser_url = started.get("browserUrl").and_then(Value::as_str).context("Missing sign-in link")?;
+    let parsed = Url::parse(browser_url)?;
+    anyhow::ensure!(parsed.scheme() == "https" && parsed.host_str() == Some("p2playr.com") && parsed.path() == "/host/signin", "Invalid sign-in website");
+    open_browser(browser_url.to_owned());
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+    while std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let response = match client.post("https://p2playr.com/host/signin/poll").json(&json!({"pollToken": poll_token})).send().await {
+            Ok(response) => response,
+            Err(_) => continue,
+        };
+        if response.status() == reqwest::StatusCode::ACCEPTED || response.status().is_server_error() || response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS { continue; }
+        if !response.status().is_success() {
+            let body: Value = response.json().await.unwrap_or_default();
+            bail!("{}", body.get("error").and_then(Value::as_str).unwrap_or("Sign-in expired. Click Sign in and try again."));
+        }
+        let payload: Value = response.json().await?;
+        save_host_identity(&payload)?;
+        let account = payload.pointer("/account/email").and_then(Value::as_str).unwrap_or("your account");
+        return Ok(format!("Connected to {account}. Choose a game to share and start hosting."));
+    }
+    bail!("Sign-in expired. Click Sign in to try again.")
+}
+
+fn save_host_identity(payload: &Value) -> Result<()> {
     let machine_id = payload
         .get("machineId")
         .and_then(Value::as_str)
@@ -382,7 +425,6 @@ pub(crate) async fn pair_from_code(code: &str) -> Result<()> {
         agent_token: token,
         installations,
     })?;
-    println!("This PC is connected to your P2Playr account.");
     Ok(())
 }
 

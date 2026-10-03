@@ -14,25 +14,32 @@ test("signed-out library never includes personal games", () => {
   const publicGames = [game("public", "Public game")];
   const personalGames = [game("private", "Private game", { personalOnly: true })];
 
-  assert.deepEqual(mergeLibraryGames(publicGames, personalGames, false), publicGames);
+  const merged = mergeLibraryGames(publicGames, personalGames, false);
+  assert.deepEqual(merged.map(item => item.id), ["public"]);
+  assert.equal(merged[0].accountOwned, false);
 });
 
-test("signed-in library combines public and personal games without search filtering", () => {
+test("community games stay visible to every account and private games are account scoped", () => {
   const publicGames = [game("public-a", "Public Alpha"), game("public-b", "Public Beta")];
   const personalGames = [game("private", "Private Gamma", { personalOnly: true })];
 
-  assert.deepEqual(
-    mergeLibraryGames(publicGames, personalGames, true).map(item => item.title),
-    ["Public Alpha", "Public Beta", "Private Gamma"],
-  );
+  const signedOut = mergeLibraryGames(publicGames, personalGames, false);
+  const signedIn = mergeLibraryGames(publicGames, personalGames, true);
+  assert.deepEqual(signedOut.map(item => item.id), ["public-a", "public-b"]);
+  assert.deepEqual(signedIn.map(item => item.id), ["public-a", "public-b", "private"]);
+  assert.equal(signedIn.find(item => item.id === "private").accountOwned, true);
+  assert.equal(signedIn.find(item => item.id === "public-a").accountOwned, false);
 });
 
-test("personal game values replace duplicate public entries", () => {
-  const publicGames = [game("shared", "Public title"), game("public", "Other public title")];
-  const personalGames = [game("shared", "Personal latest title", { personalOnly: true })];
+test("owned community games are marked without replacing shared listing details", () => {
+  const publicGames = [game("shared", "Community title", { availableHosts: 4, sessionPriceCoinUnits: 500 }), game("public", "Other public title")];
+  const personalGames = [game("shared", "Account copy", { personalOnly: true, availableHosts: 1, sessionPriceCoinUnits: 0 })];
 
   const merged = mergeLibraryGames(publicGames, personalGames, true);
-  assert.deepEqual(merged.map(item => item.title), ["Personal latest title", "Other public title"]);
+  assert.deepEqual(merged.map(item => item.title), ["Community title", "Other public title"]);
+  assert.equal(merged[0].accountOwned, true);
+  assert.equal(merged[0].availableHosts, 4);
+  assert.equal(merged[0].sessionPriceCoinUnits, 500);
 });
 
 test("online, unknown, and hidden games are excluded", () => {

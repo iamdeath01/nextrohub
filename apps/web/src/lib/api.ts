@@ -13,6 +13,7 @@ export type CoinPricingMode = "fixed_per_session" | "legacy_hourly";
 export type Game = {
   id: string;
   title: string;
+  installedMachines?: Array<{ id: string; name: string }>;
   gameplayMode?: "unknown" | "offline" | "online";
   libraryHidden?: boolean;
   imageUrl?: string | null;

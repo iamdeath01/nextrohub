@@ -79,6 +79,8 @@ static mut UI_FONTS: *mut HashMap<i32, HFONT> = std::ptr::null_mut();
 #[derive(Debug)]
 enum Completion {
     Status(String),
+    SigninBrowser(String),
+    SignedIn(std::result::Result<String, String>),
     Discovered(Vec<DetectedGame>),
     Added(std::result::Result<String, String>),
     TestDone(String),
@@ -124,6 +126,7 @@ struct GuiState {
     advanced_visible: bool,
     paired_machine_id: Option<String>,
     paired_config_stamp: Option<(SystemTime, u64)>,
+    signing_in: bool,
     host_child: Option<Child>,
     host_stdin: Option<ChildStdin>,
     stop_started: Option<Instant>,
@@ -184,6 +187,7 @@ pub fn run(runtime: Handle) -> Result<()> {
             installing_ffmpeg: false,
             pending_after_video_install: None,
             pairing_poll_at: Instant::now(),
+            signing_in: false,
             close_after_stop: false,
             status:
                 "Connect your account to start sharing your games."
@@ -347,7 +351,7 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
     let instance = GetModuleHandleW(std::ptr::null());
     label(hwnd, instance, "P2Playr", 32, 22, 220, 38, 30)?;
     let subtitle = label(hwnd, instance, "HOST / YOUR COMMUNITY GAMING PC", 34, 64, 550, 22, 13)?;
-    button(hwnd, instance, ID_MANUAL_CONNECT, "Pairing code", 614, 32, 150, 40, false)?;
+    button(hwnd, instance, ID_MANUAL_CONNECT, "Connection help", 614, 32, 150, 40, false)?;
     button(hwnd, instance, ID_DASHBOARD, "Connect account", 780, 32, 188, 40, false)?;
 
     let hero = label(hwnd, instance, "Make room for more players.", 56, 128, 600, 36, 26)?;
@@ -833,7 +837,7 @@ unsafe fn toggle_manual_connect() {
     set_status(if visible {
         "Paste the dashboard's single-use pairing code. It expires after five minutes."
     } else {
-        "Use Connect account to open the dashboard and create a short-lived pairing link."
+        "Click Sign in to connect your account in your browser."
     });
 }
 
@@ -849,7 +853,7 @@ unsafe fn set_manual_connect_visible(visible: bool) {
                 wide(if visible {
                     "Hide code"
                 } else {
-                    "Pairing code"
+                    "Connection help"
                 })
                 .as_ptr(),
             );
@@ -867,7 +871,7 @@ unsafe fn set_connection_copy(connected: bool) {
             wide(if connected {
                 "Open dashboard"
             } else {
-                "Connect account"
+                "Sign in"
             })
             .as_ptr(),
         );
@@ -1521,8 +1525,26 @@ unsafe fn request_stop() {
 }
 
 unsafe fn open_dashboard() {
+    if config::load().is_err() {
+        let Some(state) = state_mut() else { return; };
+        if state.signing_in { set_status("Finish signing in in your browser. The app will connect automatically."); return; }
+        state.signing_in = true;
+        let tx = state.tx.clone();
+        state.runtime.spawn(async move {
+            let browser_tx = tx.clone();
+            let result = app::sign_in_pc(move |url| { let _ = browser_tx.send(Completion::SigninBrowser(url)); }).await
+                .map_err(|error| format!("Could not sign in: {error:#}"));
+            let _ = tx.send(Completion::SignedIn(result));
+        });
+        set_status("Opening sign-in… New here? Create your account on the same page.");
+        return;
+    }
+    open_browser_url("https://p2playr.com/host");
+}
+
+unsafe fn open_browser_url(url: &str) {
     let operation = wide("open");
-    let url = wide("https://p2playr.com/host");
+    let url = wide(url);
     ShellExecuteW(
         state_mut()
             .map(|state| state.hwnd)
@@ -1542,6 +1564,14 @@ unsafe fn pump_completions() {
             Some(Err(TryRecvError::Empty | TryRecvError::Disconnected)) | None => break,
         };
         match completion {
+            Completion::SigninBrowser(url) => { open_browser_url(&url); set_status("Sign in in your browser, then click Connect this PC. This window will update automatically."); }
+            Completion::SignedIn(result) => {
+                if let Some(state) = state_mut() { state.signing_in = false; }
+                match result {
+                    Ok(message) => { refresh_installed(); set_connection_copy(true); set_status(&message); }
+                    Err(message) => set_status(&message),
+                }
+            }
             Completion::Status(message) => set_status(&message),
             Completion::Discovered(games) => {
                 if let Some(state) = state_mut() {

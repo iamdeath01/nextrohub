@@ -172,3 +172,49 @@ body.player-open{overflow:hidden}.player-shell{position:fixed;z-index:70;inset:0
 .player-shell,.player-shell *{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 .player-shell .player-video{-webkit-user-drag:none;touch-action:none}
 .player-shell input:not([type=range]),.player-shell textarea,.player-shell [contenteditable="true"]{-webkit-user-select:text!important;user-select:text!important;-webkit-touch-callout:default}
+
+/* Account ownership cues in the website game catalog. */
+.game-owner-badge{display:inline-flex;align-items:center;gap:6px;align-self:flex-start;padding:6px 8px;border:1px solid #9ad18c99;border-radius:6px;background:#17301edb;color:#d9f4cf;font-size:9px;font-weight:900;letter-spacing:.1em}
+.private-library-empty,.account-library-error{display:flex;align-items:center;gap:12px;padding:15px 17px;border:1px solid #49644a;border-radius:10px;background:#17251a;color:#c9dac8;font-size:13px;line-height:1.5}
+.private-library-empty svg{flex:none;color:var(--accent)}
+.account-library-error{justify-content:space-between;border-color:#80574d;background:#2b1d19;color:#ecd0c7}
+.account-library-error .button{flex:none}
+.account-library-loading{grid-template-columns:repeat(2,minmax(0,1fr))}
+.account-library-loading .game-card-skeleton{height:235px}
+@media(max-width:600px){.private-library-empty,.account-library-error{align-items:flex-start;flex-wrap:wrap;font-size:12px}.account-library-error .button{width:100%;justify-content:center}.account-library-loading{grid-template-columns:1fr}.account-library-loading .game-card-skeleton{height:208px}}
+
+/* Host browser sign-in page. */
+.host-signin-page{min-height:100dvh;background:radial-gradient(circle at 50% 30%,#203b29 0,#101713 45%,#090c0a 100%);display:flex;flex-direction:column}
+.host-signin-header{height:76px;padding:0 clamp(20px,5vw,70px);display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #344039;background:#0c110ed9}
+.host-signin-dashboard{display:flex;align-items:center;gap:7px;color:#d8e8d6;font-size:13px;font-weight:700}
+.host-signin-dashboard:hover,.host-signin-footer a:hover{color:var(--accent)}
+.host-signin-main{flex:1;display:grid;place-items:center;padding:48px 20px}
+.host-signin-card{width:min(100%,510px);padding:38px;border:1px solid #435849;border-radius:18px;box-shadow:0 24px 70px #0008}
+.host-signin-icon{width:52px;height:52px;display:grid;place-items:center;border:1px solid #6e966e;border-radius:14px;background:#203626;color:var(--accent);margin-bottom:22px}
+.host-signin-icon.is-connected{background:var(--accent);color:#142519;border-color:var(--accent)}
+.host-signin-card h1{font-size:clamp(27px,5vw,38px);line-height:1.12;letter-spacing:-.05em;margin:10px 0 24px}
+.host-signin-device{display:flex;align-items:center;gap:13px;padding:16px;border:1px solid #4b654d;border-radius:11px;background:#18251b;margin-bottom:19px}
+.host-signin-device>svg{flex:none;color:var(--accent)}
+.host-signin-device>div,.host-signin-account>div{display:flex;flex-direction:column;gap:4px;min-width:0}
+.host-signin-device span,.host-signin-account span{font-size:10px;color:#a3b7a3;text-transform:uppercase;letter-spacing:.1em;font-weight:850}
+.host-signin-device strong{font-size:16px;overflow-wrap:anywhere}
+.host-signin-account{display:flex;align-items:center;gap:10px;padding:14px 0;color:#e9f4e7}
+.host-signin-account>svg{color:var(--accent);flex:none}
+.host-signin-account>div{flex:1}
+.host-signin-account strong{font-size:13px;overflow-wrap:anywhere}
+.host-signin-account .text-switch{flex:none}
+.host-signin-copy{font-size:13px;line-height:1.6;color:#b9c9ba;margin:9px 0 18px}
+.host-signin-state,.host-signin-success{display:flex;align-items:center;gap:10px;padding:14px;border:1px solid #455b49;border-radius:10px;background:#17231a;color:#d5e5d3;font-size:13px;line-height:1.5;margin:8px 0 18px}
+.host-signin-state>svg,.host-signin-success>svg{flex:none;color:var(--accent)}
+.host-signin-state button{margin-left:auto;flex:none}
+.host-signin-error{border-color:#80574d;background:#2b1d19;color:#ecd0c7}
+.host-signin-error>svg{color:#edaa9e}
+.host-signin-success{align-items:flex-start;border-color:#527450;background:#1a2d1e}
+.host-signin-expired p{font-size:13px;line-height:1.6;color:#c1d0c1;margin:0 0 18px}
+.host-signin-footer{display:flex;justify-content:center;gap:10px;margin-top:24px;color:#829285;font-size:11px}
+.host-signin-footer a{color:#c2d1c1}
+@media(max-width:600px){.host-signin-header{height:65px;padding:0 17px}.host-signin-dashboard{font-size:11px}.host-signin-main{padding:24px 12px;align-items:start}.host-signin-card{padding:27px 20px;border-radius:15px}.host-signin-account{align-items:flex-start;flex-wrap:wrap}.host-signin-account>div{flex:1 1 calc(100% - 40px)}.host-signin-account .text-switch{margin-left:28px}.host-signin-state{flex-wrap:wrap}.host-signin-state button{margin-left:0;width:100%}}
+.pairing-manual-fallback{margin:14px 0;padding:13px 15px;border:1px solid #3f5443;border-radius:9px;background:#151f18;color:#cbd9ca}
+.pairing-manual-fallback summary{cursor:pointer;color:#dcebd8;font-size:12px;font-weight:800}
+.pairing-manual-fallback>p{margin:11px 0;color:#aebeae;font-size:12px;line-height:1.5}
+.pairing-manual-fallback .token-box{margin:0}
