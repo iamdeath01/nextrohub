@@ -13,9 +13,9 @@ and FFmpeg with the gfxcapture filter, h264_nvenc encoder, and libopus encoder.
    that expires in five minutes. Permanent credentials stay encrypted for
    this Windows account. If the link cannot open, paste the short-lived code
    into Enter pairing details... in the app and choose Connect this PC.
-2. Refresh installed games and select a Steam or Epic title. Choose its actual
+2. Refresh installed games and select an offline Steam or Epic title. Choose its actual
    game executable when needed. Use Add custom game... for a custom .exe, then
-   choose Add game on this PC. Test selected
+   confirm This game supports offline play, then choose Add game on this PC. Test selected
    game verifies launch and capture before enabling that local installation.
    Store launchers may require their own sign-in, update or Play click locally.
    The Host captures the selected game, never the launcher's account screen.
@@ -23,6 +23,11 @@ and FFmpeg with the gfxcapture filter, h264_nvenc encoder, and libopus encoder.
    mode. Stop hosting ends active sessions and makes this PC unavailable.
    Host requests that Windows keep the PC running while hosting is enabled.
    Keep laptops plugged in; lid-close, manual sleep and battery policies still apply.
+4. Run Host in background minimizes the setup app while hosting stays on.
+   Reopening Host restores the same app. The game uses this Windows desktop.
+   Switching to another app pauses remote keyboard/mouse input; returning to
+   the game resumes it. An independent game desktop requires a separate
+   supported Windows/graphics session or another PC.
 
 If the app requests its video component, use Install video component. PC setup checks
 the required capture, video and audio components. The optional virtual
@@ -39,7 +44,7 @@ RE9 has a backed-up, reversible display profile. Fit preserves the whole
 game picture; optional Fill crops its edges. Touch bindings are editable.
 
 The Host download does not bundle FFmpeg. The optional winget package is GPL-3.0.
-Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-0c775c2dc1362b22.exe. If the
+Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-c03ae000a9a8dd02.exe. If the
 app reports a missing filter, encoder, or NVIDIA device, use a Windows FFmpeg
 build containing all three required components and check again. Host
 logs are saved beside the per-user P2Playr Host configuration as host.log.
@@ -48,4 +53,4 @@ Protected or anti-cheat games, exclusive fullscreen, remote use, and publishers'
 licensing may prevent use. VALORANT is not supported. The process job is not a
 security sandbox; do not host untrusted games on an account with personal data.
 
-Release source: 09cdffb37f779537f24d9ca9b89bade059788b39-0c775c2dc1362b22
+Release source: 2bc5ab009028398ab0d4e49b3fd3b29ca02725a9-c03ae000a9a8dd02
