@@ -1464,7 +1464,7 @@ unsafe fn test_game(game: LocalGame) {
         let message = app::test_installation(game.id)
             .await
             .map(|_| format!(
-                "{} passed the local capture test. It is enabled for your private play on this PC; public lending requires rights clearance.",
+                "{} passed the local capture test. Play privately, or publish it from the website to earn coins while this PC is idle.",
                 game.title
             ))
             .unwrap_or_else(|error| format!("Local capture test needs attention: {error:#}"));
@@ -1694,7 +1694,7 @@ unsafe fn pump_completions() {
                     if count == 0 {
                         set_status("No installed Steam or Epic games were found. Choose a local .exe to add a private entry.");
                     } else {
-                        set_status(&format!("Found {count} installed game(s). Select one, choose its exact game EXE, then add and test it. Imported games stay private unless rights-cleared."));
+                        set_status(&format!("Found {count} installed game(s). Select one, choose its exact game EXE, then add and test it. Games stay private until you publish them on the website."));
                     }
                 }
                 clear_offline_confirmation();
