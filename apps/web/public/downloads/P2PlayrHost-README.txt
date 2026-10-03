@@ -7,12 +7,11 @@ with no personal files or signed-in personal apps.
 Requirements: Windows 11, a current NVIDIA driver and supported NVIDIA GPU,
 and FFmpeg with the gfxcapture filter, h264_nvenc encoder, and libopus encoder.
 
-1. Install and open P2Playr Host, then sign in at https://p2playr.com/host.
-   Create or select this PC, then choose Open Host app and connect. The link
-   opens the Host app with a single-use code
-   that expires in five minutes. Permanent credentials stay encrypted for
-   this Windows account. If the link cannot open, paste the short-lived code
-   into Enter pairing details... in the app and choose Connect this PC.
+1. Install and open P2Playr Host, then click Sign in in the app.
+   Your browser opens P2Playr. Sign in or create an account, then click
+   Connect this PC. The app connects automatically and remembers your PC.
+   Permanent credentials stay encrypted for this Windows account. Connection
+   help provides a manual fallback when browser connection is unavailable.
 2. Refresh installed games and select an offline Steam or Epic title. Choose its actual
    game executable when needed. Use Add custom game... for a custom .exe, then
    confirm This game supports offline play, then choose Add game. Test
@@ -43,13 +42,18 @@ Publishing approves use of your signed-in Windows/game profile while you are
 idle. The current process management is not a Windows security sandbox.
 Use a dedicated gaming account without personal files for community hosting.
 Check the game's streaming permission before publishing it.
-On another Windows account, pair again; credentials use Windows DPAPI.
+On another Windows account, sign in again; credentials use Windows DPAPI.
 
 RE9 and PRAGMATA have backed-up, reversible windowed display profiles. Capture
 and encoding stay on the NVIDIA GPU. Fit preserves the whole game picture;
 optional Fill crops its edges. Phone mode uses screen swipes for relative mouse
 looking. Use the Look/Cursor toggle for aiming versus tapping game menus. Look
-speed is adjustable from 1 to 200, and the right look stick is optional.
+speed is adjustable from 1 to 2000, and the right look stick is optional.
+Picture quality follows your connection in Auto mode. Standard caps data use;
+Sharper probes more detail when the connection is healthy. Direct WebRTC adjusts
+bitrate without changing the game frame size. A rate change briefly restarts
+the video encoder at a keyframe; audio and input stay connected.
+
 In Touch settings, Custom buttons adds labeled keyboard or left/right/middle
 mouse actions. A new button opens placement mode immediately: drag it and press
 Done, or use its saved position sliders. Each game remembers its own layout.
@@ -58,7 +62,7 @@ someone plays needs a separate gaming computer or a supported isolated gaming
 session with its own graphics and input; hiding the Host app does not create it.
 
 The Host download does not bundle FFmpeg. The optional winget package is GPL-3.0.
-Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-8d9da455d25953ec.exe. If the
+Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-8e5aacc95f08bbd7.exe. If the
 app reports a missing filter, encoder, or NVIDIA device, use a Windows FFmpeg
 build containing all three required components and check again. Host
 logs are saved beside the per-user P2Playr Host configuration as host.log.
@@ -67,4 +71,4 @@ Protected or anti-cheat games, exclusive fullscreen, remote use, and publishers'
 licensing may prevent use. VALORANT is not supported. The process job is not a
 security sandbox; do not host untrusted games on an account with personal data.
 
-Release source: 71c566b987c37718faab7d83913bbb662c2b4880-8d9da455d25953ec
+Release source: 5efe7b669abfe483aca3c5cb5a4ddc192f298ed3-8e5aacc95f08bbd7
