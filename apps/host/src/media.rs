@@ -60,6 +60,8 @@ impl StreamProfile {
 
 pub struct Media {
     session_id: String,
+    capture_client_size: (i32, i32),
+    capture_canvas: (u32, u32),
     started_at: Instant,
     stopped: bool,
     video: Child,
@@ -291,6 +293,8 @@ impl Media {
         };
         let mut media = Self {
             session_id: session_id.to_owned(),
+            capture_client_size: client_size,
+            capture_canvas: (capture_width, capture_height),
             started_at: Instant::now(),
             stopped: false,
             video,
@@ -309,6 +313,10 @@ impl Media {
             bail!("Game audio/Opus exited immediately with {status}");
         }
         Ok(media)
+    }
+
+    pub(crate) fn capture_geometry(&self) -> ((i32, i32), (u32, u32)) {
+        (self.capture_client_size, self.capture_canvas)
     }
 
     pub fn packet_counts(&self) -> (u64, u64) {

@@ -150,6 +150,23 @@ fn capture_surface_requires_recovery(
     observed != Some(initial)
 }
 
+fn capture_surface_description(
+    hwnd_id: Option<usize>,
+    client_size: Option<(i32, i32)>,
+    signature: Option<CaptureSurfaceSignature>,
+) -> String {
+    let hwnd = hwnd_id.map_or_else(|| "unavailable".into(), |id| format!("0x{id:x}"));
+    let client = client_size.map_or_else(
+        || "unavailable".into(),
+        |(width, height)| format!("{width}x{height}"),
+    );
+    let canvas = signature.map_or_else(
+        || "unavailable".into(),
+        |surface| format!("{}x{}", surface.output_canvas.0, surface.output_canvas.1),
+    );
+    format!("HWND {hwnd}, client {client}, canvas {canvas}")
+}
+
 #[cfg(test)]
 mod host_ice_normalization_tests {
     use super::{
@@ -388,9 +405,6 @@ impl RtcSession {
 
         let target = GameWindowTarget::new(pid, hwnd)?;
         let hwnd = target.current();
-        let initial_surface =
-            capture_surface_signature(hwnd as usize, current_client_size(hwnd)?, profile)
-                .context("Invalid initial game capture surface")?;
         let input = InputWorker::start_scoped(target.clone());
         let input_queue = input.queue();
         let release_flag = input.release_requested.clone();
@@ -552,24 +566,51 @@ impl RtcSession {
             profile,
         )
         .await?;
+        // Watch the canvas actually configured in the encoder. A size read
+        // before SDP negotiation (or even a separate read just before capture)
+        // can become stale while the game completes its startup resize.
+        let (initial_client_size, initial_canvas) = media.capture_geometry();
+        let initial_surface = CaptureSurfaceSignature {
+            hwnd_id: hwnd as usize,
+            output_canvas: initial_canvas,
+        };
         log_answer_timing(session_id, "media_start_complete", answer_started);
         eprintln!("WebRTC {session_id}: window video and process audio started");
         let watch_id = session_id.to_owned();
+        let initial_hwnd_id = hwnd as usize;
         let capture_watch = tokio::spawn(async move {
             let mut poll = tokio::time::interval(Duration::from_millis(500));
             let mut changed_since: Option<(bool, Instant)> = None;
+            let mut mismatch_logged = false;
             loop {
                 poll.tick().await;
-                let surface = match target.refresh() {
-                    Ok(Some(window)) => current_client_size(window)
-                        .ok()
-                        .and_then(|size| capture_surface_signature(window as usize, size, profile)),
-                    Ok(None) => None,
-                    Err(_) => None,
+                let (observed_hwnd, observed_client_size, surface) = match target.refresh() {
+                    Ok(Some(window)) => match current_client_size(window) {
+                        Ok(size) => (
+                            Some(window as usize),
+                            Some(size),
+                            capture_surface_signature(window as usize, size, profile),
+                        ),
+                        Err(_) => (Some(window as usize), None, None),
+                    },
+                    Ok(None) | Err(_) => (None, None, None),
                 };
                 if !capture_surface_requires_recovery(initial_surface, surface) {
                     changed_since = None;
+                    mismatch_logged = false;
                     continue;
+                }
+                if !mismatch_logged {
+                    eprintln!(
+                        "WebRTC {watch_id}: capture surface mismatch; initial [{}], observed [{}]",
+                        capture_surface_description(
+                            Some(initial_hwnd_id),
+                            Some(initial_client_size),
+                            Some(initial_surface),
+                        ),
+                        capture_surface_description(observed_hwnd, observed_client_size, surface,)
+                    );
+                    mismatch_logged = true;
                 }
                 let unavailable = surface.is_none();
                 let since = match changed_since {
@@ -590,7 +631,18 @@ impl RtcSession {
                 };
                 if since.elapsed() >= grace {
                     eprintln!(
-                        "WebRTC {watch_id}: game capture surface changed; recovering through relay"
+                        "WebRTC {watch_id}: capture surface recovery after {} ms; initial [{}], observed [{}]",
+                        grace.as_millis(),
+                        capture_surface_description(
+                            Some(initial_hwnd_id),
+                            Some(initial_client_size),
+                            Some(initial_surface),
+                        ),
+                        capture_surface_description(
+                            observed_hwnd,
+                            observed_client_size,
+                            surface,
+                        )
                     );
                     let _ = outgoing.send(Envelope::new(
                         "transport_failed",
