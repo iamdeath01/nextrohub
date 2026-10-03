@@ -1,33 +1,33 @@
 {
-  "product": "P2Playr Host",
-  "version": "0.2.0",
-  "release": "v0.2.0-bec9b9fc53c7de11",
-  "sourceCommit": "5f983f00172cd5e29e4976596169149b46e95340",
-  "sourceDigest": "bec9b9fc53c7de11",
-  "buildId": "5f983f00172cd5e29e4976596169149b46e95340-bec9b9fc53c7de11",
-  "generatedAtUtc": "2026-10-03T13:16:31Z",
-  "platform": "windows-x64",
-  "runtime": "Windows 11; NVIDIA NVENC and compatible FFmpeg required",
-  "artifacts": {
-    "exe": {
-      "file": "P2PlayrHost.exe",
-      "versionedFile": "P2PlayrHost-v0.2.0-bec9b9fc53c7de11.exe",
-      "sha256": "8b816962643a52fa26904c28bbd0808cbf8fbed5f9f65405505c022ba45b3431"
-    },
-    "zip": {
-      "file": "P2PlayrHost.zip",
-      "versionedFile": "P2PlayrHost-v0.2.0-bec9b9fc53c7de11.zip",
-      "sha256": "7bc830d80c7a7b040de55dc0d1081b4baa5a319ad6b27ed2c45b2d1b9c2a4693"
-    },
-    "installer": {
-      "file": "P2PlayrHostSetup.exe",
-      "versionedFile": "P2PlayrHost-v0.2.0-bec9b9fc53c7de11-Setup.exe",
-      "sha256": "9f24a103e6af5040a14063f69cc1b8d5b515adbdee42fa90b6e03955763a2759"
-    },
-    "readme": {
-      "file": "P2PlayrHost-README.txt",
-      "sha256": "7c73e28f3855a496e58c4edfab9f02f48d34d4000b2ecd35785a93ed35ab7eda"
-    }
-  },
-  "signature": "unsigned; verify SHA-256 against this release manifest"
+    "product":  "P2Playr Host",
+    "version":  "0.2.0",
+    "release":  "v0.2.0-11341d9e644d9228",
+    "sourceCommit":  "d21fd3ec33cfdcbd1d8425e30f4ec19ba402d3a8",
+    "sourceDigest":  "11341d9e644d9228",
+    "buildId":  "d21fd3ec33cfdcbd1d8425e30f4ec19ba402d3a8-11341d9e644d9228",
+    "generatedAtUtc":  "2026-10-03T14:46:21Z",
+    "platform":  "windows-x64",
+    "runtime":  "Windows 11; NVIDIA NVENC and compatible FFmpeg required",
+    "artifacts":  {
+                      "exe":  {
+                                  "file":  "P2PlayrHost.exe",
+                                  "versionedFile":  "P2PlayrHost-v0.2.0-11341d9e644d9228.exe",
+                                  "sha256":  "aec6a87c9ddc5ea0922b63c8da8df9debee2cc0b68c5c30b6a38b0a77497a459"
+                              },
+                      "zip":  {
+                                  "file":  "P2PlayrHost.zip",
+                                  "versionedFile":  "P2PlayrHost-v0.2.0-11341d9e644d9228.zip",
+                                  "sha256":  "4f32aa53d93f3503bbf3c2faa73c7022a646c31b548bfef6c1e8495c6f126f71"
+                              },
+                      "installer":  {
+                                        "file":  "P2PlayrHostSetup.exe",
+                                        "versionedFile":  "P2PlayrHost-v0.2.0-11341d9e644d9228-Setup.exe",
+                                        "sha256":  "1f65bded121c7a494f006b1bf1fa7e44f876701fa9d65d43d1b6d2950713a55b"
+                                    },
+                      "readme":  {
+                                     "file":  "P2PlayrHost-README.txt",
+                                     "sha256":  "c8922cb633e8f5ab2cb4454d5edcae119f38adec710415a4314a9e9fb0a7e9d8"
+                                 }
+                  },
+    "signature":  "unsigned; verify SHA-256 against this release manifest"
 }

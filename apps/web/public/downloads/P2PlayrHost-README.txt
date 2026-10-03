@@ -1,4 +1,4 @@
-P2Playr Host for Windows (0.2.0)
+﻿P2Playr Host for Windows (0.2.0)
 
 This package contains the Windows desktop host app and command-line tools. It
 does not include a game or FFmpeg. Use a dedicated standard Windows account
@@ -47,7 +47,7 @@ RE9 has a backed-up, reversible display profile. Fit preserves the whole
 game picture; optional Fill crops its edges. Touch bindings are editable.
 
 The Host download does not bundle FFmpeg. The optional winget package is GPL-3.0.
-Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-bec9b9fc53c7de11.exe. If the
+Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-11341d9e644d9228.exe. If the
 app reports a missing filter, encoder, or NVIDIA device, use a Windows FFmpeg
 build containing all three required components and check again. Host
 logs are saved beside the per-user P2Playr Host configuration as host.log.
@@ -56,4 +56,4 @@ Protected or anti-cheat games, exclusive fullscreen, remote use, and publishers'
 licensing may prevent use. VALORANT is not supported. The process job is not a
 security sandbox; do not host untrusted games on an account with personal data.
 
-Release source: 5f983f00172cd5e29e4976596169149b46e95340-bec9b9fc53c7de11
+Release source: d21fd3ec33cfdcbd1d8425e30f4ec19ba402d3a8-11341d9e644d9228
