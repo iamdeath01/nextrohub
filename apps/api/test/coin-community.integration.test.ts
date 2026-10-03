@@ -42,8 +42,9 @@ integration("community publication keeps personal titles private until owner app
       const id = response.json().machine.id as string;
       const agent = { authorization: `Bearer ${response.json().agentToken}` };
       const configured = await app.inject({ method: "PATCH", url: `/host/machines/${id}`,
-        headers: { cookie: user.cookie }, payload: { personalOnly: true, hostingEnabled: true } });
+        headers: { cookie: user.cookie }, payload: { hostingEnabled: true } });
       assert.equal(configured.statusCode, 200, configured.body);
+      assert.equal(configured.json().machine.personalOnly, false, "community sharing does not require the machine's private-play toggle");
       const heartbeat = await app.inject({ method: "POST", url: `/host/machines/${id}/heartbeat`, headers: agent, payload: {} });
       assert.equal(heartbeat.statusCode, 200, heartbeat.body);
       return { id, agent };
@@ -99,6 +100,17 @@ integration("community publication keeps personal titles private until owner app
     await pool.query(`INSERT INTO installations(id,machine_id,game_id,type,controller_supported,keyboard_supported,
         mouse_supported,enabled) VALUES($1,$2,$3,'steam',true,true,true,true)`,
       [crossOwnerInstallationId, playerMachine.id, communityGameId]);
+    const foreignOnlyCreated = await app.inject({ method: "POST", url: "/me/games", headers: ownerCookie,
+      payload: { title: `Foreign machine only title ${suffix}`, offlinePlayable: true } });
+    assert.equal(foreignOnlyCreated.statusCode, 201, foreignOnlyCreated.body);
+    const foreignOnlyGameId = foreignOnlyCreated.json().game.id as string;
+    await pool.query(`INSERT INTO installations(id,machine_id,game_id,type,controller_supported,keyboard_supported,
+        mouse_supported,enabled) VALUES($1,$2,$3,'steam',true,true,true,true)`,
+      [randomUUID(), playerMachine.id, foreignOnlyGameId]);
+    const foreignOnlyPublish = await app.inject({ method: "PATCH", url: `/me/games/${foreignOnlyGameId}`,
+      headers: ownerCookie, payload: { communityPublished: true } });
+    assert.equal(foreignOnlyPublish.statusCode, 409);
+    assert.match(foreignOnlyPublish.json().error, /enable a validated installation on your pc/i);
 
     const publicCatalog = await app.inject({ method: "GET", url: "/games" });
     const publicTitle = publicCatalog.json().games.find((game: any) => game.id === communityGameId);
@@ -116,7 +128,7 @@ integration("community publication keeps personal titles private until owner app
     const signedOutHosts = await app.inject({ method: "GET", url: `/games/${communityGameId}/hosts` });
     assert.equal(signedOutHosts.statusCode, 200, signedOutHosts.body);
     assert.deepEqual(signedOutHosts.json().hosts.map((host: any) => host.installationId), [communityInstallationId],
-      "only the approved installation on the creator's personal PC is discoverable");
+      "only the approved installation on the creator's PC is discoverable");
     assert.equal(signedOutHosts.json().hosts[0].personalFree, false);
     const playerHosts = await app.inject({ method: "GET", url: `/games/${communityGameId}/hosts`, headers: playerCookie });
     assert.equal(playerHosts.statusCode, 200, playerHosts.body);

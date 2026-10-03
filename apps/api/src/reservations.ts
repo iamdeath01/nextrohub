@@ -21,7 +21,7 @@ export function reservationBlock(candidate: ReservationCandidate, playerId: stri
     if (candidate.gameOwnerId !== candidate.ownerId)
       return "Personal game access denied";
     if (candidate.ownerId !== playerId && candidate.communityPublished &&
-        (candidate.rightsStatus === "revoked" || candidate.rightsStatus === "blocked" || !candidate.machinePersonalOnly))
+        (candidate.rightsStatus === "revoked" || candidate.rightsStatus === "blocked"))
       return "This community title is not available";
     if (candidate.ownerId !== playerId && !candidate.communityPublished && !candidate.sharedFree)
       return "Personal game access denied";

@@ -149,7 +149,7 @@ export class SessionService {
           AND ((g.personal_only AND g.created_by=$2 AND m.owner_id=$2)
             OR (g.personal_only AND g.shared_free AND g.rights_status='cleared' AND m.owner_id=g.created_by)
             OR (g.personal_only AND g.community_published AND g.rights_status NOT IN ('revoked','blocked')
-              AND m.personal_only AND m.owner_id=g.created_by)
+              AND m.owner_id=g.created_by)
             OR (NOT g.personal_only AND g.rights_status='cleared' AND NOT m.personal_only AND m.owner_id<>$2))`,
         [installation.game_id, playerId, ["reserved", "payment_confirmed", "host_connected", "game_launched", "player_connected", "active"]]);
       const ownComputer = installation.owner_id === playerId;

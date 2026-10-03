@@ -442,7 +442,7 @@ export async function buildServer(config: Config) {
       FROM games g LEFT JOIN installations i ON i.game_id=g.id
       LEFT JOIN machines m ON m.id=i.machine_id AND
         ((NOT g.personal_only AND NOT m.personal_only) OR (g.shared_free AND m.owner_id=g.created_by)
-          OR (g.personal_only AND g.community_published AND m.personal_only AND m.owner_id=g.created_by))
+          OR (g.personal_only AND g.community_published AND m.owner_id=g.created_by))
       WHERE g.gameplay_mode='offline' AND NOT g.library_hidden
         AND ((g.rights_status='cleared' AND NOT g.personal_only)
           OR (g.rights_status='cleared' AND g.personal_only AND g.shared_free)
@@ -546,9 +546,9 @@ export async function buildServer(config: Config) {
       }
       if (body.communityPublished === true) {
         const validated = await client.query(`SELECT 1 FROM installations i JOIN machines m ON m.id=i.machine_id
-          WHERE i.game_id=$1 AND i.enabled AND m.owner_id=$2 AND m.personal_only LIMIT 1`, [gameId, user.id]);
+          WHERE i.game_id=$1 AND i.enabled AND m.owner_id=$2 LIMIT 1`, [gameId, user.id]);
         if (!validated.rowCount) {
-          throw new AppError(409, "Enable a validated installation on your personal PC before publishing this title");
+          throw new AppError(409, "Enable a validated installation on your PC before publishing this title");
         }
       }
       const result = await client.query(`UPDATE games SET shared_free=COALESCE($3,shared_free),gameplay_mode=$4,
@@ -588,11 +588,11 @@ export async function buildServer(config: Config) {
     const found = await pool.query(`SELECT m.*,i.id AS installation_id FROM installations i
       JOIN machines m ON m.id=i.machine_id WHERE i.game_id=$1 AND i.enabled AND m.hosting_enabled
       AND (($3::uuid IS NULL AND NOT m.personal_only) OR
-        (m.owner_id=$3 AND (NOT $4::boolean OR m.personal_only)))
-      AND ($5::uuid IS NULL OR m.owner_id<>$5 OR ($3::uuid IS NOT NULL AND $3=$5))
+        m.owner_id=$3)
+      AND ($4::uuid IS NULL OR m.owner_id<>$4 OR ($3::uuid IS NOT NULL AND $3=$4))
       AND m.last_seen>now()-interval '30 seconds'
       AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.machine_id=m.id AND s.status=ANY($2::text[]))`,
-      [gameId, LIVE_STATUSES, personal ? game.rows[0].created_by : null, communityAllowed, user?.id ?? null]);
+      [gameId, LIVE_STATUSES, personal ? game.rows[0].created_by : null, user?.id ?? null]);
     const hosts = found.rows.map((row) => {
       const latencyMs = row.latency_ms === null ? null : Number(row.latency_ms);
       const loss = row.packet_loss_pct === null ? null : Number(row.packet_loss_pct);
@@ -669,7 +669,7 @@ export async function buildServer(config: Config) {
             AND NOT EXISTS(SELECT 1 FROM sessions busy WHERE busy.machine_id=ready_machine.id AND busy.status=ANY($3::text[]))
             AND ((NOT g.personal_only AND NOT ready_machine.personal_only AND g.rights_status='cleared')
               OR (g.personal_only AND g.shared_free AND ready_machine.owner_id=g.created_by AND g.rights_status='cleared')
-              OR (g.personal_only AND g.community_published AND ready_machine.personal_only
+              OR (g.personal_only AND g.community_published
                 AND ready_machine.owner_id=g.created_by AND g.rights_status NOT IN ('revoked','blocked')))
         ) AS available_suppliers,
         (SELECT count(*)::integer FROM sessions sx WHERE sx.game_id=g.id AND sx.status='active') AS active_players,
@@ -679,7 +679,7 @@ export async function buildServer(config: Config) {
         FROM installations i JOIN games g ON g.id=i.game_id JOIN machines m ON m.id=i.machine_id
         WHERE i.machine_id=ANY($1::uuid[]) AND i.enabled AND g.gameplay_mode='offline'
           AND NOT g.library_hidden AND ((g.rights_status='cleared' AND NOT g.personal_only)
-            OR (g.personal_only AND m.personal_only AND g.community_published AND g.created_by=$2
+            OR (g.personal_only AND g.community_published AND g.created_by=$2
               AND g.rights_status NOT IN ('revoked','blocked')))
         `, [ids, user.id, LIVE_STATUSES]);
       const byId = new Map<string, Record<string, any>>(rows.rows.map((row) => [row.id, row]));
