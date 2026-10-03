@@ -13,6 +13,7 @@ export const controlIds = [
 export type ControlId = typeof controlIds[number];
 export type Binding = string;
 export type TouchMode = "keyboard" | "gamepad";
+export type ScreenMode = "look" | "cursor";
 export type RightStickMode = "mouse" | "keys";
 export type TouchBindings = Record<ControlId, Binding>;
 export type QuickButton = "A" | "B" | "X" | "Y";
@@ -21,8 +22,9 @@ export type TouchPosition = { x: number; y: number };
 export type TouchLayout = Record<TouchControlGroupId, TouchPosition>;
 export type CustomTouchButton = { id: string; label: string; action: Binding; position: TouchPosition };
 export type TouchSettings = { size: number; opacity: number; layout: TouchLayout; mode: TouchMode;
-  rightStickMode: RightStickMode; sensitivity: number; bindings: TouchBindings; showExtra: boolean;
+  screenMode: ScreenMode; showLookJoystick: boolean; rightStickMode: RightStickMode; sensitivity: number; bindings: TouchBindings; showExtra: boolean;
   quickButtons: QuickButton[]; customButtons: CustomTouchButton[] };
+export type ScreenTouchSettings = Pick<TouchSettings, "screenMode" | "sensitivity">;
 
 export const maxCustomTouchButtons = 6;
 export const maxCustomTouchButtonLabelLength = 12;
@@ -102,6 +104,8 @@ export function defaultTouchSettings(gameTitle: string): TouchSettings {
     opacity: 35,
     layout: Object.fromEntries(Object.entries(defaultLayout).map(([id, position]) => [id, { ...position }])) as TouchLayout,
     mode: "keyboard",
+    screenMode: "look",
+    showLookJoystick: false,
     rightStickMode: "mouse",
     sensitivity: 18,
     bindings: defaultBindings(gameTitle),
@@ -134,14 +138,21 @@ export function normalizeTouchSettings(gameTitle: string, saved: unknown): Touch
     opacity: normalizedNumber(saved.opacity, 15, 100, base.opacity),
     layout: normalizedLayout(saved.layout, base.layout),
     mode: saved.mode === "gamepad" ? "gamepad" : "keyboard",
+    screenMode: saved.screenMode === "cursor" ? "cursor" : "look",
+    showLookJoystick: saved.showLookJoystick === true,
     rightStickMode: saved.rightStickMode === "keys" ? "keys" : "mouse",
-    sensitivity: normalizedNumber(saved.sensitivity, 4, 40, base.sensitivity),
+    sensitivity: normalizedNumber(saved.sensitivity, 1, 200, base.sensitivity),
     bindings: normalizedBindings(gameTitle, saved.bindings),
     showExtra: saved.showExtra === true,
     quickButtons: savedQuickButtons
       ? quickButtonIds.filter(id => savedQuickButtons.includes(id)) : base.quickButtons,
     customButtons: normalizeCustomButtons(saved.customButtons),
   };
+}
+
+export function screenLookGain(sensitivity: number): number {
+  const normalized = Number.isFinite(sensitivity) ? Math.max(1, Math.min(200, sensitivity)) : 18;
+  return normalized / 10;
 }
 
 export function defaultBindings(gameTitle: string): TouchBindings {

@@ -8,7 +8,8 @@ import { connectionLabel, formatDuration, gamepadMessage, InputArbiter, type Inp
 import { pointToVideo, videoGeometry, type VideoFit, type VideoGeometry } from "@/lib/videoGeometry";
 import { Fmp4Parser, RelayMediaQueue, type Fmp4Unit } from "@/lib/fmp4";
 import { VirtualGamepad } from "@/components/VirtualGamepad";
-import { bindingOptions } from "@/lib/touchProfile";
+import { bindingOptions, screenLookGain, type TouchSettings } from "@/lib/touchProfile";
+import { boundedRelativePointer, screenGestureMovement, shouldTapScreen, startScreenGesture, type ScreenGesture } from "@/lib/screenGesture";
 import { elapsedSessionSeconds } from "@/lib/sessionTimer";
 import { sessionEndMessage } from "@/lib/sessionEndMessage";
 import { togglePlayerFullscreen } from "@/lib/playerFullscreen";
@@ -105,6 +106,8 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   const [gamepadName, setGamepadName] = useState("");
   const [touchShown, setTouchShown] = useState(playMode === "phone");
   const [tapAction, setTapAction] = useState("MouseLeft");
+  const [screenSettings, setScreenSettings] = useState<Pick<TouchSettings, "screenMode" | "sensitivity">>({ screenMode: "look", sensitivity: 18 });
+  const screenSettingsRef = useRef(screenSettings);
   const [videoFit, setVideoFitState] = useState<VideoFit>("contain");
   const [displayInfo, setDisplayInfo] = useState<DisplayInfo | null>(null);
   const [apiBuild, setApiBuild] = useState<ApiBuild>({});
@@ -148,7 +151,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   const lastGamepadAt = useRef(0);
   const pendingGamepad = useRef<Extract<InputMessage, { type: "gamepad" }> | null>(null);
   const gamepadTimer = useRef<number | null>(null);
-  const touchGesture = useRef<{ id: number; startX: number; startY: number; x: number; y: number; moved: boolean; holding: boolean } | null>(null);
+  const touchGesture = useRef<ScreenGesture | null>(null);
   const touchHoldTimer = useRef<number | null>(null);
   const touchReleaseTimer = useRef<number | null>(null);
 
@@ -191,12 +194,6 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   useEffect(() => {
     const saved = localStorage.getItem(`nextrohub:tap-action:${gameTitle.toLowerCase()}`);
     if (saved && bindingOptions.some(([value]) => value === saved)) setTapAction(saved);
-  }, [gameTitle]);
-
-  const changeTapAction = useCallback((action: string) => {
-    if (!bindingOptions.some(([value]) => value === action)) return;
-    setTapAction(action);
-    localStorage.setItem(`nextrohub:tap-action:${gameTitle.toLowerCase()}`, action);
   }, [gameTitle]);
 
   useEffect(() => {
@@ -364,7 +361,12 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
       flushReliableRef.current();
     };
     const writeReplaceable = (next: Extract<InputMessage, { type: "pointer" | "gamepad" }>) => {
-      const sequenced = { ...next, sequence: (stateSequence.current = (stateSequence.current + 1) >>> 0) };
+      // A fast, high-sensitivity swipe can accumulate past the Host limit in
+      // one animation frame. Saturate the latest movement rather than sending
+      // an invalid packet that would make the camera appear unresponsive.
+      const bounded = next.type === "pointer" && next.x === undefined && next.y === undefined
+        ? { ...next, ...boundedRelativePointer(next.dx, next.dy) } : next;
+      const sequenced = { ...bounded, sequence: (stateSequence.current = (stateSequence.current + 1) >>> 0) };
       if (stateChannel?.readyState === "open" && stateChannel.bufferedAmount < 16_000) {
         stateChannel.send(JSON.stringify(sequenced));
       } else if (stateChannel?.readyState !== "open" && relay?.readyState === WebSocket.OPEN && relay.bufferedAmount < 16_000) {
@@ -413,6 +415,11 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   }, [initialSession.id]);
 
   const releaseAllInputs = useCallback(() => {
+    if (touchHoldTimer.current !== null) window.clearTimeout(touchHoldTimer.current);
+    if (touchReleaseTimer.current !== null) window.clearTimeout(touchReleaseTimer.current);
+    touchHoldTimer.current = null;
+    touchReleaseTimer.current = null;
+    touchGesture.current = null;
     if (pointerFrame.current !== null) window.cancelAnimationFrame(pointerFrame.current);
     pointerFrame.current = null;
     pendingPointer.current = null;
@@ -424,6 +431,19 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
     for (const message of releases) sendInput(message, "system", true);
     sendInput({type: "release_all", sequence: (stateSequence.current = (stateSequence.current + 1) >>> 0)}, "system", true);
   }, [sendInput]);
+
+  const changeScreenSettings = useCallback((next: Pick<TouchSettings, "screenMode" | "sensitivity">) => {
+    if (next.screenMode !== screenSettingsRef.current.screenMode) releaseAllInputs();
+    screenSettingsRef.current = next;
+    setScreenSettings(next);
+  }, [releaseAllInputs]);
+
+  const changeTapAction = useCallback((action: string) => {
+    if (!bindingOptions.some(([value]) => value === action)) return;
+    releaseAllInputs();
+    setTapAction(action);
+    try { localStorage.setItem(`nextrohub:tap-action:${gameTitle.toLowerCase()}`, action); } catch { /* Controls also work without browser storage. */ }
+  }, [gameTitle, releaseAllInputs]);
 
   const warnInputOverflow = useCallback(() => {
     setInputQueueWarning("The PC input queue fell behind. Held controls were released; wait for the connection to recover, then continue.");
@@ -1316,13 +1336,13 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   }
 
   function pressTapAction(point?: { x: number; y: number }) {
-    const bit = tapAction === "MouseLeft" ? 1 : tapAction === "MouseRight" ? 2 : 0;
+    const bit = tapAction === "MouseLeft" ? 1 : tapAction === "MouseRight" ? 2 : tapAction === "MouseMiddle" ? 4 : 0;
     if (bit) sendInput({ type: "mouse", dx: 0, dy: 0, ...(point || {}), buttons: bit }, "touch-action");
     else if (tapAction !== "None") sendInput({ type: "key", code: tapAction, down: true }, "touch-action");
   }
 
   function releaseTapAction() {
-    if (tapAction === "MouseLeft" || tapAction === "MouseRight") sendInput({ type: "mouse", dx: 0, dy: 0, buttons: 0 }, "touch-action");
+    if (tapAction === "MouseLeft" || tapAction === "MouseRight" || tapAction === "MouseMiddle") sendInput({ type: "mouse", dx: 0, dy: 0, buttons: 0 }, "touch-action");
     else if (tapAction !== "None") sendInput({ type: "key", code: tapAction, down: false }, "touch-action");
   }
 
@@ -1395,30 +1415,36 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   }
 
   if (typeof document === "undefined") return null;
-  return createPortal(<div className={`player-shell ${expandedPlayer ? "is-expanded" : ""} ${playMode === "phone" ? "is-phone-mode" : "is-pc-mode"}`} ref={stageRef}>
+  return createPortal(<div className={`player-shell ${expandedPlayer ? "is-expanded" : ""} ${playMode === "phone" ? "is-phone-mode" : "is-pc-mode"}`} ref={stageRef}
+    onContextMenuCapture={event => { if (!(event.target instanceof Element) || !event.target.closest("input,textarea,select,[contenteditable='true']")) event.preventDefault(); }}
+    onDragStart={event => { if (!(event.target instanceof Element) || !event.target.closest("input,textarea,[contenteditable='true']")) event.preventDefault(); }}>
     <div ref={safeAreaRef} className="safe-area-probe" aria-hidden="true" />
     {fullscreenNotice && <div className="fullscreen-notice" role="status">{fullscreenNotice}</div>}
     <div className="player-video-wrap">
-      <video ref={videoRef} autoPlay playsInline tabIndex={0} aria-label={playMode === "pc" ? "Game stream. Focus to use keyboard controls." : "Game stream."} className="player-video" style={{ objectFit: videoFit }} onMouseMove={mouseMove}
+      <video ref={videoRef} autoPlay playsInline draggable={false} tabIndex={0} aria-label={playMode === "pc" ? "Game stream. Focus to use keyboard controls." : "Game stream."} className="player-video" style={{ objectFit: videoFit }} onMouseMove={mouseMove}
         onPointerDown={event => { if (ended || connection !== "connected") return; event.preventDefault(); if (playMode === "pc") event.currentTarget.focus({ preventScroll: true });
-          if (event.pointerType === "touch") {
-            if (playMode !== "phone") return;
+          if (playMode === "phone") {
             if (touchGesture.current) return;
             const point = pointAt(event.clientX, event.clientY);
             if (!point) return;
             if (touchReleaseTimer.current !== null) { window.clearTimeout(touchReleaseTimer.current); touchReleaseTimer.current = null; releaseTapAction(); }
             sendInput({ type: "mouse", dx: 0, dy: 0, buttons: 0 }, "touch-action");
-            touchGesture.current = { id: event.pointerId, startX: event.clientX, startY: event.clientY, x: event.clientX, y: event.clientY, moved: false, holding: false };
+            const mode = screenSettingsRef.current.screenMode;
+            touchGesture.current = startScreenGesture(event.pointerId, event.clientX, event.clientY, mode, performance.now());
             event.currentTarget.setPointerCapture(event.pointerId);
-            sendInput({ type: "pointer", dx: 0, dy: 0, ...point }, "touch-action");
-            touchHoldTimer.current = window.setTimeout(() => {
+            // Looking never teleports the game cursor. Cursor mode keeps
+            // direct menu taps and long-press drag for games that need them.
+            if (mode === "cursor") {
+              sendInput({ type: "pointer", dx: 0, dy: 0, ...point }, "touch-action");
+              touchHoldTimer.current = window.setTimeout(() => {
               const gesture = touchGesture.current;
               if (gesture && !gesture.moved) {
                 gesture.holding = true;
                 pressTapAction(pointAt(gesture.x, gesture.y) || undefined);
               }
               touchHoldTimer.current = null;
-            }, 450);
+              }, 450);
+            }
           } else if (playMode === "pc") {
             if (document.pointerLockElement === videoRef.current) {
               sendInput({type: "mouse", dx: 0, dy: 0, buttons: event.buttons}, "pc-pointer");
@@ -1432,17 +1458,19 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
           }
         }}
         onPointerMove={event => { const gesture = touchGesture.current;
-          if (playMode === "phone" && event.pointerType === "touch" && gesture?.id === event.pointerId) {
+          if (playMode === "phone" && gesture?.id === event.pointerId) {
             event.preventDefault();
-            if (Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY) > 8) {
-              gesture.moved = true;
+            const movement = screenGestureMovement(gesture, event.clientX, event.clientY, screenLookGain(screenSettingsRef.current.sensitivity), videoGeometryRef.current?.controls.width ?? 0);
+            if (!movement) return;
+            touchGesture.current = movement.gesture;
+            if (movement.gesture.moved) {
               if (touchHoldTimer.current !== null) window.clearTimeout(touchHoldTimer.current);
               touchHoldTimer.current = null;
             }
-            const point = pointAt(event.clientX, event.clientY);
-            if (point) {
-              gesture.x = event.clientX; gesture.y = event.clientY;
-              sendInput({ type: "pointer", dx: 0, dy: 0, ...point }, "touch-action");
+            if (movement.pointer) sendInput(movement.pointer, "touch-action");
+            else if (gesture.mode === "cursor") {
+              const point = pointAt(event.clientX, event.clientY);
+              if (point) sendInput({ type: "pointer", dx: 0, dy: 0, ...point }, "touch-action");
             }
           } else if (playMode === "pc" && event.pointerType !== "touch" && document.pointerLockElement !== videoRef.current) {
             const point = pointAt(event.clientX, event.clientY);
@@ -1450,21 +1478,21 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
           }
         }}
         onPointerUp={event => { const gesture = touchGesture.current;
-          if (playMode === "phone" && event.pointerType === "touch" && gesture?.id === event.pointerId) {
+          if (playMode === "phone" && gesture?.id === event.pointerId) {
             event.preventDefault();
             if (touchHoldTimer.current !== null) window.clearTimeout(touchHoldTimer.current);
             touchHoldTimer.current = null;
             touchGesture.current = null;
             if (gesture.holding) releaseTapAction();
-            else if (!gesture.moved) {
+            else if (shouldTapScreen(gesture, performance.now())) {
               const point = pointAt(event.clientX, event.clientY);
               if (point) {
-                pressTapAction(point);
+                pressTapAction(gesture.mode === "cursor" ? point : undefined);
                 touchReleaseTimer.current = window.setTimeout(() => {
                   releaseTapAction(); touchReleaseTimer.current = null;
                 }, 130);
               }
-            } else {
+            } else if (gesture.mode === "cursor") {
               const point = pointAt(event.clientX, event.clientY);
               if (point) sendInput({ type: "pointer", dx: 0, dy: 0, ...point }, "touch-action");
             }
@@ -1473,12 +1501,19 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
             sendInput({ type: "mouse", dx: 0, dy: 0, ...(point || {}), buttons: event.buttons }, "pc-pointer");
           }
         }}
-        onPointerCancel={event => { if (playMode === "phone" && event.pointerType === "touch" && touchGesture.current?.id === event.pointerId) {
+        onPointerCancel={event => { if (playMode === "phone" && touchGesture.current?.id === event.pointerId) {
           if (touchHoldTimer.current !== null) window.clearTimeout(touchHoldTimer.current);
           touchHoldTimer.current = null; touchGesture.current = null;
           releaseTapAction();
         } else if (playMode === "pc") { sendInput({type: "mouse", dx: 0, dy: 0, buttons: 0}, "pc-pointer"); } }}
-        onLostPointerCapture={() => { if (playMode === "pc") sendInput({type: "mouse", dx: 0, dy: 0, buttons: 0}, "pc-pointer"); }}
+        onLostPointerCapture={event => {
+          if (playMode === "phone" && touchGesture.current?.id === event.pointerId) {
+            if (touchHoldTimer.current !== null) window.clearTimeout(touchHoldTimer.current);
+            touchHoldTimer.current = null;
+            touchGesture.current = null;
+            releaseTapAction();
+          } else if (playMode === "pc") sendInput({type: "mouse", dx: 0, dy: 0, buttons: 0}, "pc-pointer");
+        }}
         onContextMenu={event => event.preventDefault()} />
       {inputQueueWarning && <div className="input-queue-warning" role="alert">{inputQueueWarning}</div>}
       <div className="player-vignette" />
@@ -1495,7 +1530,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
       </div>}
       {audioBlocked && !showLoading && <button className="audio-unlock" onClick={() => { void videoRef.current?.play().then(() => setAudioBlocked(false)); }}><Volume2 size={17}/> Tap to enable game audio</button>}
       {ended && <div className="player-ended"><div className="ended-icon"><Gamepad2 size={27}/></div><h2>Session ended</h2><p>{error || "Thanks for playing. Your play time has been finalized."}</p>{personalFree && <div className="player-final-bill"><span>Session</span><strong>Free personal play</strong></div>}{!personalFree && (session.currency === "COIN" || session.paymentMode === "coins") && <div className="player-final-bill"><span>Final game time</span><strong>{session.durationSeconds !== undefined && session.durationSeconds !== null ? formatDuration(session.durationSeconds) : session.startedAt ? formatDuration(elapsedSeconds) : "Playback start not confirmed"}</strong><span>Reserved for this session</span><strong><Coins size={15}/> {coinAmount(session.reservedCoinUnits ?? session.prepayCoinUnits ?? 0, session.coinScale || 100)} coins</strong><span>Final charge</span><strong>{session.chargeCoinUnits === null || session.chargeCoinUnits === undefined ? "Finalizing" : <><Coins size={15}/> {coinAmount(session.chargeCoinUnits, session.coinScale || 100)} coins</>}</strong>{session.refundCoinUnits ? <><span>Refunded to wallet</span><strong><Coins size={15}/> {coinAmount(session.refundCoinUnits, session.coinScale || 100)} coins</strong></> : null}{session.hostEarningsCoinUnits !== null && session.hostEarningsCoinUnits !== undefined ? <><span>Host earned</span><strong><Coins size={15}/> {coinAmount(session.hostEarningsCoinUnits, session.coinScale || 100)} coins</strong></> : null}</div>}<button className="button button-primary" onClick={onReturn}>Explore more games <ArrowLeft size={18}/></button></div>}
-      {!ended && connection === "connected" && playMode === "phone" && <VirtualGamepad key={gameTitle} gameTitle={gameTitle} send={sendVirtualInput} show={touchShown} onToggle={() => setTouchShown(current => !current)} tapAction={tapAction} onTapActionChange={changeTapAction} fit={videoFit} onFitChange={setVideoFit} overlayStyle={overlayStyle}/>}
+      {!ended && connection === "connected" && playMode === "phone" && <VirtualGamepad key={gameTitle} gameTitle={gameTitle} send={sendVirtualInput} show={touchShown} onToggle={() => setTouchShown(current => !current)} tapAction={tapAction} onTapActionChange={changeTapAction} fit={videoFit} onFitChange={setVideoFit} overlayStyle={overlayStyle} onScreenSettingsChange={changeScreenSettings}/>}
     </div>
 
     {!ended && playMode === "phone" && <div className="portrait-player-prompt" role="status">
@@ -1508,7 +1543,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
     </div>
 
     {!ended && <div className="player-bottom-bar">
-      <div className="player-device-status"><Gamepad2 size={17}/>{gamepadName ? <span>{gamepadName}</span> : <span>{playMode === "phone" ? "Tap or drag the picture · touch controls are on" : "Keyboard and mouse are active"}</span>}</div>
+      <div className="player-device-status"><Gamepad2 size={17}/>{gamepadName ? <span>{gamepadName}</span> : <span>{playMode === "phone" ? (screenSettings.screenMode === "look" ? "Swipe to look · use your buttons to play" : "Tap or drag the picture · cursor mode") : "Keyboard and mouse are active"}</span>}</div>
       <div className="player-bottom-actions">{playMode === "phone" && <button onClick={() => setTouchShown(current => !current)}><Settings2 size={16}/> Touch controls</button>}{playMode === "pc" && <><button onClick={toggleMouseCapture}><MousePointer2 size={16}/> {pointerLocked ? "Release mouse" : "Capture mouse"}</button>{pointerLockNotice && <span role="status">{pointerLockNotice}</span>}</>}</div>
     </div>}
 

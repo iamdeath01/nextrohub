@@ -143,3 +143,29 @@ body.player-open{overflow:hidden}.player-shell{position:fixed;z-index:70;inset:0
 .pad-custom-row>label,.pad-custom-row>div{grid-column:1/-1}
 .pad-custom-row>div{display:flex;gap:7px}
 .custom-pad-button{width:auto;min-width:54px;padding:0 11px;border-radius:12px;white-space:nowrap}
+.virtual-gamepad.is-editing{pointer-events:auto}
+.pad-settings-bar button.pad-screen-toggle{width:auto;min-width:54px;padding:0 9px;font-size:10px;font-weight:850}
+.pad-settings-panel{touch-action:pan-y}
+.pad-settings-panel input,.pad-settings-panel select,.pad-settings-panel textarea,.pad-settings-panel [contenteditable="true"]{user-select:text!important;-webkit-user-select:text!important;-webkit-touch-callout:default!important}
+.pad-screen-settings{margin:9px 0 12px;padding:9px;border:1px solid #536c57;border-radius:8px;background:#101a14}
+.pad-screen-settings>label{margin-top:7px!important}
+.pad-screen-settings>label:first-child{margin-top:0!important}
+.pad-screen-settings input[type=range],.pad-custom-position input[type=range]{accent-color:var(--accent);touch-action:pan-x}
+.pad-custom-row{grid-template-columns:minmax(0,1fr) auto auto auto}
+.pad-custom-row>details{grid-column:1/-1}
+.pad-custom-position{margin-top:3px;padding-top:4px;border-top:1px solid #3b5040}
+.pad-custom-position summary{cursor:pointer;color:#c5d8c6;font-size:10px;font-weight:750}
+.pad-position-banner{position:absolute;z-index:14;top:calc(env(safe-area-inset-top) + 8px);left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:12px;max-width:calc(100vw - 20px);padding:9px 11px;border:1px solid #a6d18e;border-radius:10px;background:#122018ed;color:#f1ffed;box-shadow:0 5px 20px #0009;pointer-events:auto}
+.pad-position-banner>div{display:grid;gap:3px;min-width:0}
+.pad-position-banner strong{font-size:11px;white-space:nowrap}
+.pad-position-banner small{color:#c0d4bf;font-size:9px;white-space:nowrap}
+.pad-position-banner .pad-edit-done{position:static;top:auto;bottom:auto;left:auto;transform:none;flex:none;margin:0;min-height:34px;padding:7px 12px}
+.custom-pad-group.is-position-target{z-index:12;outline:3px solid #fff;border-radius:14px;box-shadow:0 0 0 7px #c3ff5977,0 0 27px #d5ff4f;opacity:1!important}
+.custom-pad-group.is-position-target .custom-pad-button{background:#b7f27e;color:#142315}
+@media(max-width:600px){.pad-position-banner{top:calc(env(safe-area-inset-top) + 6px);padding:7px 8px}.pad-position-banner strong{font-size:10px}.pad-position-banner .pad-edit-done{min-height:32px;padding:6px 10px}}
+
+/* Game gestures belong to the stream, rather than browser selection/callout.
+   Keep the control editor's text fields usable for labels and bindings. */
+.player-shell,.player-shell *{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+.player-shell .player-video{-webkit-user-drag:none;touch-action:none}
+.player-shell input:not([type=range]),.player-shell textarea,.player-shell [contenteditable="true"]{-webkit-user-select:text!important;user-select:text!important;-webkit-touch-callout:default}

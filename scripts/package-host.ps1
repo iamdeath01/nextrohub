@@ -171,9 +171,15 @@ On another Windows account, pair again; credentials use Windows DPAPI.
 
 RE9 and PRAGMATA have backed-up, reversible windowed display profiles. Capture
 and encoding stay on the NVIDIA GPU. Fit preserves the whole game picture;
-optional Fill crops its edges. In Phone mode, open Touch settings, then Custom
-buttons to add, edit or remove labeled keyboard and mouse buttons. Move buttons
-lets you place them where you want. Each game remembers its own layout.
+optional Fill crops its edges. Phone mode uses screen swipes for relative mouse
+looking. Use the Look/Cursor toggle for aiming versus tapping game menus. Look
+speed is adjustable from 1 to 200, and the right look stick is optional.
+In Touch settings, Custom buttons adds labeled keyboard or left/right/middle
+mouse actions. A new button opens placement mode immediately: drag it and press
+Done, or use its saved position sliders. Each game remembers its own layout.
+The game still uses the active Windows desktop. Independent local work while
+someone plays needs a separate gaming computer or a supported isolated gaming
+session with its own graphics and input; hiding the Host app does not create it.
 
 The Host download does not bundle FFmpeg. The optional winget package is GPL-3.0.
 Install a compatible FFmpeg build or put ffmpeg.exe next to $hostExeName. If the

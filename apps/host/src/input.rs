@@ -1,4 +1,4 @@
-//! WebRTC data channel input is decoded to a small set of window messages or
+//! WebRTC data channel input is decoded to bounded foreground keyboard/mouse input or
 //! an optional ViGEm virtual Xbox controller. No remote shell/path API exists.
 use crate::game::window_belongs_to;
 use crate::window_target::GameWindowTarget;
@@ -17,8 +17,9 @@ use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadI
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEINPUT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, IsIconic,
@@ -566,7 +567,7 @@ impl InputState {
                 } else if dx != 0.0 || dy != 0.0 {
                     self.send_mouse(dx.round() as i32, dy.round() as i32, MOUSEEVENTF_MOVE);
                 }
-                self.pointer_buttons = buttons & 3;
+                self.pointer_buttons = buttons & 7;
                 self.update_mouse_buttons();
             }
             InputEvent::Pointer {
@@ -702,15 +703,9 @@ impl InputState {
 
     fn update_mouse_buttons(&mut self) {
         let wanted = self.pointer_buttons | self.fallback_mouse_buttons;
-        for (bit, down, up) in [
-            (1, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-            (2, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-        ] {
-            if self.mouse_buttons & bit != wanted & bit {
-                let pressed = wanted & bit != 0;
-                if !pressed || foreground_is_game(self.pid) {
-                    self.send_mouse(0, 0, if pressed { down } else { up });
-                }
+        for (pressed, flags) in mouse_button_transitions(self.mouse_buttons, wanted) {
+            if !pressed || foreground_is_game(self.pid) {
+                self.send_mouse(0, 0, flags);
             }
         }
         self.mouse_buttons = wanted;
@@ -820,6 +815,22 @@ impl InputState {
     }
 }
 
+fn mouse_button_transitions(previous: u8, next: u8) -> Vec<(bool, u32)> {
+    [
+        (1, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        (2, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        (4, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+    ]
+    .into_iter()
+    .filter_map(|(bit, down, up)| {
+        (previous & bit != next & bit).then(|| {
+            let pressed = next & bit != 0;
+            (pressed, if pressed { down } else { up })
+        })
+    })
+    .collect()
+}
+
 fn virtual_key(code: &str) -> Option<u16> {
     if code.len() == 4 && code.starts_with("Key") {
         let letter = code.as_bytes()[3];
@@ -915,6 +926,32 @@ mod tests {
         assert_eq!(virtual_key("AltLeft"), None);
         assert_eq!(virtual_key("F4"), None);
         assert_eq!(virtual_key("KeyW"), Some(b'W' as u16));
+    }
+
+    #[test]
+    fn all_three_mouse_buttons_hold_and_release_independently() {
+        assert_eq!(
+            mouse_button_transitions(0, 5),
+            vec![(true, MOUSEEVENTF_LEFTDOWN), (true, MOUSEEVENTF_MIDDLEDOWN)]
+        );
+        assert_eq!(
+            mouse_button_transitions(5, 4),
+            vec![(false, MOUSEEVENTF_LEFTUP)]
+        );
+        assert_eq!(mouse_button_transitions(4, 4), vec![]);
+        assert_eq!(
+            mouse_button_transitions(7, 0),
+            vec![
+                (false, MOUSEEVENTF_LEFTUP),
+                (false, MOUSEEVENTF_RIGHTUP),
+                (false, MOUSEEVENTF_MIDDLEUP)
+            ]
+        );
+        assert_eq!(
+            mouse_button_transitions(0, 128),
+            vec![],
+            "unsupported button bits cannot inject extra actions"
+        );
     }
 
     #[test]

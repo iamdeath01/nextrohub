@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { connectionLabel, formatDuration, gamepadMessage, InputArbiter } from "./input.ts";
-import { buttonIndex, customButtonInput, defaultBindings, defaultQuickButtons, defaultCustomButtonPosition, defaultTouchSettings, mappedInput, mergeTouchInput, normalizeCustomButtons, normalizeTouchSettings, normalizedBindings, touchProfileStorageKey } from "./touchProfile.ts";
+import { buttonIndex, customButtonInput, defaultBindings, defaultQuickButtons, defaultCustomButtonPosition, defaultTouchSettings, mappedInput, mergeTouchInput, normalizeCustomButtons, normalizeTouchSettings, normalizedBindings, screenLookGain, touchProfileStorageKey } from "./touchProfile.ts";
 
 test("browser gamepad input stays inside the host protocol limits", () => {
   const message = gamepadMessage([0.03, 2, -2, 0.5, 0.7], [1.2, -1, 0.5]);
@@ -59,8 +59,43 @@ test("legacy per-game touch settings migrate with defaults for custom buttons", 
   assert.deepEqual(migrated.customButtons, []);
   assert.deepEqual(migrated.quickButtons, ["Y", "B"]);
   assert.deepEqual(defaultTouchSettings("PRAGMATA").customButtons, []);
+  assert.equal(defaultTouchSettings("PRAGMATA").screenMode, "look");
+  assert.equal(defaultTouchSettings("PRAGMATA").sensitivity, 18);
+  assert.equal(defaultTouchSettings("PRAGMATA").showLookJoystick, false);
+  assert.equal(migrated.screenMode, "look");
+  assert.equal(migrated.showLookJoystick, false);
   assert.equal(touchProfileStorageKey("PRAGMATA"), "nextrohub:touch-controls:v5:pragmata");
   assert.notEqual(touchProfileStorageKey("Pragmata"), touchProfileStorageKey("Other Game"));
+});
+
+test("screen gesture settings normalize and retain per-game values", () => {
+  const saved = normalizeTouchSettings("A game", {
+    screenMode: "cursor",
+    sensitivity: 200,
+    showLookJoystick: true,
+    layout: { leftStick: { x: 17, y: 72 } },
+    bindings: { A: "KeyG" },
+  });
+  assert.equal(saved.screenMode, "cursor");
+  assert.equal(saved.sensitivity, 200);
+  assert.equal(saved.showLookJoystick, true);
+  assert.deepEqual(saved.layout.leftStick, { x: 17, y: 72 });
+  assert.equal(saved.bindings.A, "KeyG");
+
+  const invalid = normalizeTouchSettings("A game", { screenMode: "warp", sensitivity: 900, showLookJoystick: "yes" });
+  assert.equal(invalid.screenMode, "look");
+  assert.equal(invalid.sensitivity, 200);
+  assert.equal(invalid.showLookJoystick, false);
+  assert.equal(normalizeTouchSettings("A game", { sensitivity: 0 }).sensitivity, 1);
+  assert.equal(normalizeTouchSettings("A game", { sensitivity: "bad" }).sensitivity, 18);
+});
+
+test("screen look gain scales sensitivity by one tenth within safe limits", () => {
+  assert.equal(screenLookGain(18), 1.8);
+  assert.equal(screenLookGain(1), 0.1);
+  assert.equal(screenLookGain(200), 20);
+  assert.equal(screenLookGain(500), 20);
+  assert.equal(screenLookGain(Number.NaN), 1.8);
 });
 
 test("custom touch buttons normalize, validate, and cap stored values", () => {
