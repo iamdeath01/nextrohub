@@ -95,6 +95,7 @@ struct VideoEncoderConfig {
     level: String,
     gop: String,
     max_framerate: u32,
+    next_source_ssrc: Arc<AtomicU32>,
 }
 
 #[derive(Clone)]
@@ -179,6 +180,9 @@ impl Media {
             level: level.to_owned(),
             gop: gop.to_string(),
             max_framerate,
+            next_source_ssrc: Arc::new(AtomicU32::new(
+                (uuid::Uuid::new_v4().as_u128() as u32).max(1),
+            )),
         };
         let mut video = match spawn_video_encoder(&video_config, bitrate_mbps) {
             Ok(video) => video,
@@ -660,6 +664,11 @@ fn stop_child(child: &mut Child) {
 }
 
 fn spawn_video_encoder(config: &VideoEncoderConfig, bitrate_mbps: u32) -> Result<Child> {
+    let source_ssrc = allocate_encoder_ssrc(&config.next_source_ssrc).to_string();
+    eprintln!(
+        "Session {}: starting video encoder at {bitrate_mbps} Mbps, source SSRC {source_ssrc}",
+        config.session_id
+    );
     let bitrate = format!("{bitrate_mbps}M");
     let vbv_buffer = format!(
         "{}k",
@@ -715,6 +724,8 @@ fn spawn_video_encoder(config: &VideoEncoderConfig, bitrate_mbps: u32) -> Result
             "-an",
             "-f",
             "rtp",
+            "-ssrc",
+            &source_ssrc,
             &config.video_url,
         ])
         .stdout(Stdio::null())
@@ -738,6 +749,17 @@ fn spawn_video_encoder(config: &VideoEncoderConfig, bitrate_mbps: u32) -> Result
             });
     }
     Ok(video)
+}
+
+fn allocate_encoder_ssrc(counter: &AtomicU32) -> u32 {
+    // Cloned profiles share this random-seeded counter. Every adjacent spawn,
+    // including rollback, differs from the retired source being quarantined.
+    // Zero is FFmpeg's automatic-ID sentinel and must never be emitted.
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            Some(current.wrapping_add(1).max(1))
+        })
+        .expect("encoder source counter always advances")
 }
 
 fn spawn_checked_video_encoder(config: &VideoEncoderConfig, bitrate_mbps: u32) -> Result<Child> {
@@ -815,6 +837,7 @@ async fn restart_and_confirm_keyframe(
     quarantine_active: &Arc<AtomicBool>,
     shutting_down: &Arc<AtomicBool>,
 ) -> EncoderRestartOutcome {
+    let requested_at = Instant::now();
     let first_epoch = start_encoder_profile(
         video,
         config,
@@ -838,11 +861,20 @@ async fn restart_and_confirm_keyframe(
         {
             return EncoderRestartOutcome::Applied(requested_mbps);
         }
+        eprintln!(
+            "Session {}: {requested_mbps} Mbps encoder did not confirm IDR after {} ms; epoch_before={epoch_before}, source_epoch={}, keyframe_epoch={}, stopping={}",
+            config.session_id,
+            requested_at.elapsed().as_millis(),
+            source_epoch.load(Ordering::Acquire),
+            last_keyframe_epoch.load(Ordering::Acquire),
+            shutting_down.load(Ordering::Acquire),
+        );
     }
     if shutting_down.load(Ordering::Acquire) {
         return EncoderRestartOutcome::Unavailable;
     }
 
+    let rollback_at = Instant::now();
     let rollback_epoch = start_encoder_profile(
         video,
         config,
@@ -866,6 +898,14 @@ async fn restart_and_confirm_keyframe(
         {
             return EncoderRestartOutcome::Recovered(previous_mbps);
         }
+        eprintln!(
+            "Session {}: rollback at {previous_mbps} Mbps did not confirm IDR after {} ms; epoch_before={epoch_before}, source_epoch={}, keyframe_epoch={}, stopping={}",
+            config.session_id,
+            rollback_at.elapsed().as_millis(),
+            source_epoch.load(Ordering::Acquire),
+            last_keyframe_epoch.load(Ordering::Acquire),
+            shutting_down.load(Ordering::Acquire),
+        );
     }
     if shutting_down.load(Ordering::Acquire) {
         return EncoderRestartOutcome::Unavailable;
@@ -894,8 +934,9 @@ async fn start_encoder_profile(
     let quarantined_ssrc = quarantined_ssrc.clone();
     let quarantine_active = quarantine_active.clone();
     let shutting_down = shutting_down.clone();
-    tokio::task::spawn_blocking(move || {
-        restart_video_encoder(
+    let log_id = config.session_id.clone();
+    match tokio::task::spawn_blocking(move || {
+        match restart_video_encoder(
             &video,
             &config,
             bitrate_mbps,
@@ -905,12 +946,25 @@ async fn start_encoder_profile(
             &quarantined_ssrc,
             &quarantine_active,
             &shutting_down,
-        )
-        .ok()
+        ) {
+            Ok(epoch) => Some(epoch),
+            Err(error) => {
+                eprintln!(
+                    "Session {}: {bitrate_mbps} Mbps encoder startup failed: {error:#}",
+                    config.session_id
+                );
+                None
+            }
+        }
     })
     .await
-    .ok()
-    .flatten()
+    {
+        Ok(epoch) => epoch,
+        Err(error) => {
+            eprintln!("Session {log_id}: {bitrate_mbps} Mbps encoder task failed: {error}");
+            None
+        }
+    }
 }
 
 async fn wait_for_keyframe(
@@ -925,7 +979,11 @@ async fn wait_for_keyframe(
                 return false;
             }
             let epoch = source_epoch.load(Ordering::Acquire);
-            if epoch > epoch_before && last_keyframe_epoch.load(Ordering::Acquire) == epoch {
+            if keyframe_epoch_ready(
+                epoch,
+                last_keyframe_epoch.load(Ordering::Acquire),
+                epoch_before,
+            ) {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -933,6 +991,10 @@ async fn wait_for_keyframe(
     })
     .await
     .unwrap_or(false)
+}
+
+fn keyframe_epoch_ready(source_epoch: u64, keyframe_epoch: u64, retired_epoch: u64) -> bool {
+    source_epoch > retired_epoch && keyframe_epoch == source_epoch
 }
 
 async fn run_quality_controller(
@@ -1342,7 +1404,8 @@ fn h264_payload_has_idr(payload: &[u8]) -> bool {
 
 #[cfg(test)]
 mod rtp_continuity_tests {
-    use super::{H264KeyframeTracker, RtpContinuity};
+    use super::{allocate_encoder_ssrc, keyframe_epoch_ready, H264KeyframeTracker, RtpContinuity};
+    use std::sync::atomic::AtomicU32;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -1444,5 +1507,40 @@ mod rtp_continuity_tests {
         assert!(tracker.observe(200, 15, &[0x7c, 0x45, 0xbb], true));
         assert!(!tracker.observe(200, 30, &[0x7c, 0x81, 0xcc], false));
         assert!(!tracker.observe(200, 30, &[0x7c, 0x41, 0xdd], true));
+    }
+
+    #[test]
+    fn encoder_source_ids_differ_across_restart_and_rollback_even_at_wrap() {
+        let counter = AtomicU32::new(u32::MAX);
+        let original = allocate_encoder_ssrc(&counter);
+        let requested = allocate_encoder_ssrc(&counter);
+        let rollback = allocate_encoder_ssrc(&counter);
+        assert_ne!(
+            requested, original,
+            "new packets must not match the quarantined source"
+        );
+        assert_ne!(rollback, requested);
+        assert_ne!(rollback, original);
+        assert_ne!(requested, 0);
+        assert_ne!(rollback, 0);
+        let mut continuity = RtpContinuity::default();
+        let mut source = original;
+        let mut sequence = 10;
+        let mut timestamp = 100;
+        let now = Instant::now();
+        assert!(continuity.normalize(&mut source, &mut sequence, &mut timestamp, now));
+        source = requested;
+        assert!(continuity.normalize(&mut source, &mut sequence, &mut timestamp, now));
+        source = rollback;
+        assert!(continuity.normalize(&mut source, &mut sequence, &mut timestamp, now));
+        assert_eq!(source, original, "browser-facing SSRC remains stable");
+    }
+
+    #[test]
+    fn keyframe_confirmation_rejects_old_epoch_and_incomplete_new_source() {
+        assert!(!keyframe_epoch_ready(1, 1, 1));
+        assert!(!keyframe_epoch_ready(2, 1, 1));
+        assert!(keyframe_epoch_ready(2, 2, 1));
+        assert!(!keyframe_epoch_ready(3, 2, 2));
     }
 }
