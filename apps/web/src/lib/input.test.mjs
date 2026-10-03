@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { connectionLabel, formatDuration, gamepadMessage, InputArbiter } from "./input.ts";
-import { buttonIndex, defaultBindings, defaultQuickButtons, mappedInput, normalizedBindings } from "./touchProfile.ts";
+import { buttonIndex, customButtonInput, defaultBindings, defaultQuickButtons, defaultCustomButtonPosition, defaultTouchSettings, mappedInput, mergeTouchInput, normalizeCustomButtons, normalizeTouchSettings, normalizedBindings, touchProfileStorageKey } from "./touchProfile.ts";
 
 test("browser gamepad input stays inside the host protocol limits", () => {
   const message = gamepadMessage([0.03, 2, -2, 0.5, 0.7], [1.2, -1, 0.5]);
@@ -35,6 +35,84 @@ test("every touch button reaches an allowed key or mouse action", () => {
   assert.deepEqual([...mappedInput([], [1], remapped, "mouse").keys], ["KeyE"]);
   const trigger = Array(17).fill(0); trigger[7] = 1;
   assert.equal(mappedInput([], trigger, remapped, "mouse").mouseButtons, 2);
+});
+
+test("legacy per-game touch settings migrate with defaults for custom buttons", () => {
+  const migrated = normalizeTouchSettings("PRAGMATA", {
+    size: 112,
+    opacity: 48,
+    layout: { face: { x: 71, y: 67 } },
+    mode: "gamepad",
+    rightStickMode: "keys",
+    sensitivity: 22,
+    bindings: { Y: "KeyG" },
+    showExtra: true,
+    quickButtons: ["Y", "Y", "x", "B"],
+  });
+
+  assert.equal(migrated.size, 112);
+  assert.equal(migrated.opacity, 48);
+  assert.deepEqual(migrated.layout.face, { x: 71, y: 67 });
+  assert.deepEqual(migrated.layout.leftStick, { x: 12, y: 77 });
+  assert.equal(migrated.mode, "gamepad");
+  assert.equal(migrated.bindings.Y, "KeyG");
+  assert.deepEqual(migrated.customButtons, []);
+  assert.deepEqual(migrated.quickButtons, ["Y", "B"]);
+  assert.deepEqual(defaultTouchSettings("PRAGMATA").customButtons, []);
+  assert.equal(touchProfileStorageKey("PRAGMATA"), "nextrohub:touch-controls:v5:pragmata");
+  assert.notEqual(touchProfileStorageKey("Pragmata"), touchProfileStorageKey("Other Game"));
+});
+
+test("custom touch buttons normalize, validate, and cap stored values", () => {
+  const saved = [
+    { id: "one", label: "  Very long custom label  ", action: "KeyF", position: { x: -40, y: 140 } },
+    { id: "one", label: "Duplicate", action: "MouseLeft", position: { x: 50, y: 50 } },
+    { id: "unsafe", label: "Escape OS", action: "MetaLeft", position: { x: 50, y: 50 } },
+    { id: "none", label: "No action", action: "None", position: { x: 50, y: 50 } },
+    { id: "two", label: "Aim", action: "MouseMiddle", position: { x: "bad", y: 50 } },
+    ...Array.from({ length: 8 }, (_, index) => ({ id: `extra-${index}`, label: `Extra ${index}`, action: "Enter", position: defaultCustomButtonPosition(index) })),
+  ];
+  const normalized = normalizeCustomButtons(saved);
+
+  assert.equal(normalized.length, 6);
+  assert.equal(normalized[0].label, "Very long cu");
+  assert.equal(normalized[0].action, "KeyF");
+  assert.deepEqual(normalized[0].position, { x: 6, y: 92 });
+  assert.equal(normalized[1].action, "MouseMiddle");
+  assert.deepEqual(normalized[1].position, defaultCustomButtonPosition(1));
+  assert.equal(normalized.some(button => button.action === "MetaLeft" || button.action === "None"), false);
+});
+
+test("custom key and mouse buttons share state without premature releases", () => {
+  const bindings = defaultBindings("A game");
+  const custom = [
+    { id: "custom-a", label: "Action", action: "Space", position: defaultCustomButtonPosition(0) },
+    { id: "custom-b", label: "Alt action", action: "Space", position: defaultCustomButtonPosition(1) },
+    { id: "custom-click", label: "Click", action: "MouseLeft", position: defaultCustomButtonPosition(2) },
+    { id: "custom-aim", label: "Aim", action: "MouseRight", position: defaultCustomButtonPosition(3) },
+    { id: "custom-middle", label: "Middle", action: "MouseMiddle", position: defaultCustomButtonPosition(3) },
+  ];
+  const gamepadButtons = Array(17).fill(0);
+  gamepadButtons[buttonIndex.A] = 1;
+  gamepadButtons[buttonIndex.RT] = 1;
+  const base = mappedInput([], gamepadButtons, bindings, "mouse");
+  const allPressed = mergeTouchInput(base, customButtonInput(custom, new Set(custom.map(button => button.id))));
+  assert.deepEqual([...allPressed.keys], ["Space"]);
+  assert.equal(allPressed.mouseButtons, 7);
+
+  const oneCustomKeyRemains = mergeTouchInput(base, customButtonInput(custom, new Set(["custom-b", "custom-click", "custom-aim", "custom-middle"])));
+  assert.deepEqual([...oneCustomKeyRemains.keys], ["Space"], "releasing one matching button keeps the key held by another");
+  assert.equal(oneCustomKeyRemains.mouseButtons, 7, "overlapping left/right actions and the middle button remain held");
+
+  gamepadButtons[buttonIndex.A] = 0;
+  gamepadButtons[buttonIndex.RT] = 0;
+  const customOnly = mergeTouchInput(mappedInput([], gamepadButtons, bindings, "mouse"), customButtonInput(custom, new Set(["custom-b", "custom-middle"])));
+  assert.deepEqual([...customOnly.keys], ["Space"]);
+  assert.equal(customOnly.mouseButtons, 4);
+
+  const released = mergeTouchInput(mappedInput([], gamepadButtons, bindings, "mouse"), customButtonInput(custom, new Set()));
+  assert.deepEqual([...released.keys], []);
+  assert.equal(released.mouseButtons, 0);
 });
 
 test("new generic game Y confirms menus while saved button mappings remain unchanged", () => {

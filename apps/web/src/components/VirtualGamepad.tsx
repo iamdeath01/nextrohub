@@ -1,73 +1,41 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
-import { Grip, MousePointer2, RotateCcw, Settings2, X } from "lucide-react";
+import { Grip, MousePointer2, RotateCcw, Settings2, Trash2, X } from "lucide-react";
 import { gamepadMessage, type InputMessage } from "@/lib/input";
-import { bindingOptions, buttonIndex, controlIds, defaultBindings, defaultQuickButtons, mappedInput, normalizedBindings, quickButtonIds,
-  type QuickButton, type RightStickMode, type TouchBindings, type TouchMode } from "@/lib/touchProfile";
+import { bindingOptions, buttonIndex, controlIds, customButtonInput, defaultCustomButtonPosition, defaultTouchSettings, mappedInput, mergeTouchInput,
+  maxCustomTouchButtonLabelLength, maxCustomTouchButtons, normalizeTouchSettings, quickButtonIds, touchProfileStorageKey, type CustomTouchButton, type RightStickMode, type TouchControlGroupId, type TouchPosition, type TouchSettings, type TouchMode } from "@/lib/touchProfile";
 import type { VideoFit } from "@/lib/videoGeometry";
 
-type GroupId = "leftStick" | "rightStick" | "dpad" | "face" | "leftShoulder" | "rightShoulder" | "system" | "touchpad";
-type Position = { x: number; y: number };
-type Layout = Record<GroupId, Position>;
-type Settings = { size: number; opacity: number; layout: Layout; mode: TouchMode;
-  rightStickMode: RightStickMode; sensitivity: number; bindings: TouchBindings; showExtra: boolean;
-  quickButtons: QuickButton[] };
+function readSettings(storageKey: string, gameTitle: string): TouchSettings {
+  try { return normalizeTouchSettings(gameTitle, JSON.parse(localStorage.getItem(storageKey) || "null")); }
+  catch { return defaultTouchSettings(gameTitle); }
+}
 
-const defaultLayout: Layout = {
-  leftStick: { x: 12, y: 77 },
-  rightStick: { x: 69, y: 81 },
-  dpad: { x: 32, y: 83 },
-  face: { x: 81, y: 70 },
-  leftShoulder: { x: 9, y: 31 },
-  rightShoulder: { x: 91, y: 31 },
-  system: { x: 50, y: 88 },
-  touchpad: { x: 50, y: 72 },
-};
-
-function defaults(gameTitle: string): Settings { return {
-  size: 90,
-  opacity: 35,
-  layout: defaultLayout,
-  mode: "keyboard",
-  rightStickMode: "mouse",
-  sensitivity: 18,
-  bindings: defaultBindings(gameTitle),
-  showExtra: false,
-  quickButtons: defaultQuickButtons(gameTitle),
-}; }
-
-function readSettings(storageKey: string, gameTitle: string): Settings {
-  const base = defaults(gameTitle);
-  try {
-    const saved = JSON.parse(localStorage.getItem(storageKey) || "null") as Partial<Settings> | null;
-    if (!saved) return base;
-    return {
-      size: Math.max(65, Math.min(145, Number(saved.size) || base.size)),
-      opacity: Math.max(15, Math.min(100, Number(saved.opacity) || base.opacity)),
-      layout: { ...base.layout, ...saved.layout },
-      mode: saved.mode === "gamepad" ? "gamepad" : "keyboard",
-      rightStickMode: saved.rightStickMode === "keys" ? "keys" : "mouse",
-      sensitivity: Math.max(4, Math.min(40, Number(saved.sensitivity) || 18)),
-      bindings: normalizedBindings(gameTitle, saved.bindings),
-      showExtra: saved.showExtra === true,
-      quickButtons: Array.isArray(saved.quickButtons)
-        ? quickButtonIds.filter(id => saved.quickButtons?.includes(id)) : base.quickButtons,
-    };
-  } catch { return base; }
+function newButtonId() {
+  return typeof crypto !== "undefined" && "randomUUID" in crypto
+    ? `custom-${crypto.randomUUID()}`
+    : `custom-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onTapActionChange, fit, onFitChange, overlayStyle }: { send: (message: InputMessage) => void; show: boolean; onToggle: () => void; gameTitle: string; tapAction: string; onTapActionChange: (action: string) => void; fit: VideoFit; onFitChange: (fit: VideoFit) => void; overlayStyle?: CSSProperties }) {
-  const storageKey = `nextrohub:touch-controls:v5:${gameTitle.toLowerCase()}`;
+  const storageKey = touchProfileStorageKey(gameTitle);
   const rootRef = useRef<HTMLDivElement>(null);
   const axesRef = useRef([0, 0, 0, 0]);
   const buttonsRef = useRef(Array(17).fill(0) as number[]);
   const buttonDownAt = useRef(new Map<number, number>());
   const buttonReleaseTimers = useRef(new Map<number, number>());
-  const [settings, setSettings] = useState<Settings>(() => defaults(gameTitle));
-  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const customButtonsDown = useRef(new Set<string>());
+  const customButtonDownAt = useRef(new Map<string, number>());
+  const customButtonReleaseTimers = useRef(new Map<string, number>());
+  const [settings, setSettings] = useState<TouchSettings>(() => defaultTouchSettings(gameTitle));
+  const [loadedStorageKey, setLoadedStorageKey] = useState<string | null>(null);
   const [panel, setPanel] = useState(false);
   const [edit, setEdit] = useState(false);
+  const [newButtonLabel, setNewButtonLabel] = useState("");
+  const [newButtonAction, setNewButtonAction] = useState("KeyF");
+  const [editingCustomButton, setEditingCustomButton] = useState<string | null>(null);
+  const [customButtonDraft, setCustomButtonDraft] = useState<{ label: string; action: string } | null>(null);
   const [sticks, setSticks] = useState({ leftStick: { x: 0, y: 0 }, rightStick: { x: 0, y: 0 } });
   const mouseRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const mouseButtonsRef = useRef(0);
@@ -76,8 +44,8 @@ export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onT
   const sentKeysRef = useRef(new Set<string>());
   const mouseTapTimer = useRef<number | null>(null);
 
-  useEffect(() => { setSettings(readSettings(storageKey, gameTitle)); setSettingsLoaded(true); }, [storageKey, gameTitle]);
-  useEffect(() => { if (settingsLoaded) localStorage.setItem(storageKey, JSON.stringify(settings)); }, [settings, settingsLoaded, storageKey]);
+  useEffect(() => { setSettings(readSettings(storageKey, gameTitle)); setLoadedStorageKey(storageKey); }, [storageKey, gameTitle]);
+  useEffect(() => { if (loadedStorageKey === storageKey) { try { localStorage.setItem(storageKey, JSON.stringify(settings)); } catch { /* Keep controls usable when storage is unavailable. */ } } }, [settings, loadedStorageKey, storageKey]);
   const releaseKeys = useCallback(() => {
     for (const code of sentKeysRef.current) send({ type: "key", code, down: false });
     sentKeysRef.current.clear();
@@ -90,21 +58,26 @@ export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onT
     }
   }, [send]);
   const emit = useCallback(() => {
-    if (settings.mode === "gamepad") {
-      send(gamepadMessage(axesRef.current, buttonsRef.current));
-      return;
-    }
-    const next = mappedInput(axesRef.current, buttonsRef.current, settings.bindings, settings.rightStickMode);
+    const mapped = settings.mode === "gamepad"
+      ? { keys: new Set<string>(), mouseButtons: 0 }
+      : mappedInput(axesRef.current, buttonsRef.current, settings.bindings, settings.rightStickMode);
+    const custom = customButtonInput(settings.customButtons, customButtonsDown.current);
+    const next = mergeTouchInput(mapped, custom);
     for (const code of sentKeysRef.current) if (!next.keys.has(code)) send({ type: "key", code, down: false });
     for (const code of next.keys) if (!sentKeysRef.current.has(code)) send({ type: "key", code, down: true });
     sentKeysRef.current = next.keys;
     mappedMouseRef.current = next.mouseButtons;
     syncMouse();
-  }, [send, settings.mode, settings.bindings, settings.rightStickMode, syncMouse]);
+    if (settings.mode === "gamepad") send(gamepadMessage(axesRef.current, buttonsRef.current));
+  }, [send, settings.mode, settings.bindings, settings.rightStickMode, settings.customButtons, syncMouse]);
   useEffect(() => { emit(); }, [emit]);
   useEffect(() => () => {
     for (const timer of buttonReleaseTimers.current.values()) window.clearTimeout(timer);
     buttonReleaseTimers.current.clear();
+    for (const timer of customButtonReleaseTimers.current.values()) window.clearTimeout(timer);
+    customButtonReleaseTimers.current.clear();
+    customButtonsDown.current.clear();
+    customButtonDownAt.current.clear();
     if (mouseTapTimer.current !== null) window.clearTimeout(mouseTapTimer.current);
     releaseKeys();
     send(gamepadMessage([0, 0, 0, 0], Array(17).fill(0)));
@@ -114,6 +87,10 @@ export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onT
     if (!show) {
       for (const timer of buttonReleaseTimers.current.values()) window.clearTimeout(timer);
       buttonReleaseTimers.current.clear();
+      for (const timer of customButtonReleaseTimers.current.values()) window.clearTimeout(timer);
+      customButtonReleaseTimers.current.clear();
+      customButtonsDown.current.clear();
+      customButtonDownAt.current.clear();
       if (mouseTapTimer.current !== null) window.clearTimeout(mouseTapTimer.current);
       mouseTapTimer.current = null;
       buttonDownAt.current.clear();
@@ -142,7 +119,17 @@ export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onT
 
   const setAxis = useCallback((index: number, value: number) => { axesRef.current[index] = value; emit(); }, [emit]);
   const setButton = useCallback((index: number, down: boolean) => { buttonsRef.current[index] = down ? 1 : 0; emit(); }, [emit]);
-  const resetOutputs = () => {
+  const resetOutputs = useCallback(() => {
+    for (const timer of buttonReleaseTimers.current.values()) window.clearTimeout(timer);
+    buttonReleaseTimers.current.clear();
+    for (const timer of customButtonReleaseTimers.current.values()) window.clearTimeout(timer);
+    customButtonReleaseTimers.current.clear();
+    buttonDownAt.current.clear();
+    customButtonDownAt.current.clear();
+    customButtonsDown.current.clear();
+    if (mouseTapTimer.current !== null) window.clearTimeout(mouseTapTimer.current);
+    mouseTapTimer.current = null;
+    mouseRef.current = null;
     axesRef.current = [0, 0, 0, 0];
     buttonsRef.current = Array(17).fill(0);
     mouseButtonsRef.current = 0;
@@ -151,17 +138,57 @@ export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onT
     syncMouse();
     send(gamepadMessage(axesRef.current, buttonsRef.current));
     setSticks({ leftStick: { x: 0, y: 0 }, rightStick: { x: 0, y: 0 } });
-  };
+  }, [releaseKeys, syncMouse, send]);
+  useEffect(() => {
+    const release = () => resetOutputs();
+    const onVisibilityChange = () => { if (document.visibilityState !== "visible") release(); };
+    window.addEventListener("blur", release);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("blur", release);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [resetOutputs]);
   const mouseButton = (bit: number, down: boolean) => {
     mouseButtonsRef.current = down ? mouseButtonsRef.current | bit : mouseButtonsRef.current & ~bit;
     syncMouse();
   };
 
+  function pressCustomButton(id: string) {
+    const prior = customButtonReleaseTimers.current.get(id);
+    if (prior !== undefined) window.clearTimeout(prior);
+    customButtonReleaseTimers.current.delete(id);
+    customButtonDownAt.current.set(id, performance.now());
+    customButtonsDown.current.add(id);
+    emit();
+  }
+
+  function releaseCustomButton(id: string, cancelled = false) {
+    const pressedAt = customButtonDownAt.current.get(id);
+    // Pointer-up is followed by lost-pointer-capture in browsers. Preserve the
+    // short tap timer started by pointer-up instead of releasing it early.
+    if (pressedAt === undefined) return;
+    const prior = customButtonReleaseTimers.current.get(id);
+    if (prior !== undefined) window.clearTimeout(prior);
+    customButtonReleaseTimers.current.delete(id);
+    const held = performance.now() - pressedAt;
+    customButtonDownAt.current.delete(id);
+    const delay = cancelled ? 0 : Math.max(0, 120 - held);
+    const release = () => { customButtonsDown.current.delete(id); emit(); };
+    if (delay === 0) release();
+    else customButtonReleaseTimers.current.set(id, window.setTimeout(() => {
+      customButtonReleaseTimers.current.delete(id);
+      release();
+    }, delay));
+  }
+
   function releaseButton(index: number, cancelled = false) {
+    const pressedAt = buttonDownAt.current.get(index);
+    if (pressedAt === undefined) return;
     const prior = buttonReleaseTimers.current.get(index);
     if (prior !== undefined) window.clearTimeout(prior);
     buttonReleaseTimers.current.delete(index);
-    const held = performance.now() - (buttonDownAt.current.get(index) ?? 0);
+    const held = performance.now() - pressedAt;
     buttonDownAt.current.delete(index);
     // A browser tap can be shorter than the 33 ms gamepad send interval and a
     // game's input poll. Keep ordinary taps down long enough to be observed.
@@ -173,20 +200,32 @@ export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onT
     }, delay));
   }
 
-  function moveGroup(id: GroupId, event: React.PointerEvent<HTMLDivElement>) {
+  function pointAtPointer(event: React.PointerEvent<HTMLDivElement>): TouchPosition | null {
+    if (!rootRef.current) return null;
+    const rect = rootRef.current.getBoundingClientRect();
+    return {
+      x: Math.max(6, Math.min(94, ((event.clientX - rect.left) / rect.width) * 100)),
+      y: Math.max(8, Math.min(92, ((event.clientY - rect.top) / rect.height) * 100)),
+    };
+  }
+
+  function moveGroup(id: TouchControlGroupId, event: React.PointerEvent<HTMLDivElement>) {
     if (!edit || !rootRef.current) return;
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
-    const move = (x: number, y: number) => {
-      const rect = rootRef.current!.getBoundingClientRect();
-      const px = Math.max(6, Math.min(94, ((x - rect.left) / rect.width) * 100));
-      const py = Math.max(8, Math.min(92, ((y - rect.top) / rect.height) * 100));
-      setSettings(current => ({ ...current, layout: { ...current.layout, [id]: { x: px, y: py } } }));
-    };
-    move(event.clientX, event.clientY);
+    const position = pointAtPointer(event);
+    if (position) setSettings(current => ({ ...current, layout: { ...current.layout, [id]: position } }));
   }
 
-  function group(id: GroupId, child: React.ReactNode, extraClass = "") {
+  function moveCustomButton(id: string, event: React.PointerEvent<HTMLDivElement>) {
+    if (!edit || !rootRef.current) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const position = pointAtPointer(event);
+    if (position) setSettings(current => ({ ...current, customButtons: current.customButtons.map(button => button.id === id ? { ...button, position } : button) }));
+  }
+
+  function group(id: TouchControlGroupId, child: React.ReactNode, extraClass = "") {
     const position = settings.layout[id];
     return <div key={id} className={`pad-group ${extraClass} ${edit ? "pad-editable" : ""}`} style={{ left: `${position.x}%`, top: `${position.y}%` }} data-group={id}
       onPointerDown={event => moveGroup(id, event)}
@@ -237,7 +276,8 @@ export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onT
         setButton(index, true);
       }}
       onPointerUp={() => { if (!edit) releaseButton(buttonIndex[label]); }}
-      onPointerCancel={() => releaseButton(buttonIndex[label], true)}>{display}</button>;
+      onPointerCancel={() => releaseButton(buttonIndex[label], true)}
+      onLostPointerCapture={() => releaseButton(buttonIndex[label], true)}>{display}</button>;
   }
 
   const compactLabel = (id: keyof typeof buttonIndex) => {
@@ -245,16 +285,54 @@ export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onT
     const binding = settings.bindings[id];
     if (binding === "MouseLeft") return "Click";
     if (binding === "MouseRight") return "Aim";
+    if (binding === "MouseMiddle") return "Middle";
     if (binding.startsWith("Key")) return binding.slice(3);
     return binding === "None" ? "—" : binding;
   };
 
+  function addCustomButton(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const label = newButtonLabel.trim().slice(0, maxCustomTouchButtonLabelLength);
+    if (!label || settings.customButtons.length >= maxCustomTouchButtons) return;
+    setSettings(current => ({ ...current, customButtons: [...current.customButtons, {
+      id: newButtonId(), label, action: newButtonAction, position: defaultCustomButtonPosition(current.customButtons.length),
+    }] }));
+    setNewButtonLabel("");
+  }
+
+  function beginCustomButtonEdit(button: CustomTouchButton) {
+    setEditingCustomButton(button.id);
+    setCustomButtonDraft({ label: button.label, action: button.action });
+  }
+
+  function saveCustomButtonEdit(id: string) {
+    if (!customButtonDraft) return;
+    const label = customButtonDraft.label.trim().slice(0, maxCustomTouchButtonLabelLength);
+    if (!label || customButtonDraft.action === "None") return;
+    setSettings(current => ({ ...current, customButtons: current.customButtons.map(button =>
+      button.id === id ? { ...button, label, action: customButtonDraft.action } : button) }));
+    setEditingCustomButton(null);
+    setCustomButtonDraft(null);
+  }
+
+  function removeCustomButton(id: string) {
+    const timer = customButtonReleaseTimers.current.get(id);
+    if (timer !== undefined) window.clearTimeout(timer);
+    customButtonReleaseTimers.current.delete(id);
+    customButtonDownAt.current.delete(id);
+    customButtonsDown.current.delete(id);
+    emit();
+    setSettings(current => ({ ...current, customButtons: current.customButtons.filter(button => button.id !== id) }));
+    if (editingCustomButton === id) { setEditingCustomButton(null); setCustomButtonDraft(null); }
+  }
+
   if (!show) return <button className="touch-show-button" onClick={onToggle}><Settings2 size={17}/> Show touch controls</button>;
 
-  return <div ref={rootRef} className={`virtual-gamepad is-picture-area ${edit ? "is-editing" : ""}`} style={{ ["--pad-scale" as string]: settings.size / 100, ["--pad-opacity" as string]: settings.opacity / 100, ...overlayStyle }}>
+  return <div ref={rootRef} className={`virtual-gamepad is-picture-area ${edit ? "is-editing" : ""}`} style={{ ["--pad-scale" as string]: settings.size / 100, ["--pad-opacity" as string]: settings.opacity / 100, ...overlayStyle }}
+    onBlurCapture={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) resetOutputs(); }}>
     <div className="pad-settings-bar">
-      <button onClick={() => { setPanel(!panel); setEdit(false); }} aria-label="Touch control settings"><Settings2 size={17}/></button>
-      <button onClick={onToggle} aria-label="Hide touch controls"><X size={17}/></button>
+      <button onClick={() => { resetOutputs(); setPanel(!panel); setEdit(false); }} aria-label="Touch control settings"><Settings2 size={17}/></button>
+      <button onClick={() => { resetOutputs(); onToggle(); }} aria-label="Hide touch controls"><X size={17}/></button>
     </div>
     {panel && <div className="pad-settings-panel" onPointerDown={event => event.stopPropagation()}>
       <strong>Touch controls · {gameTitle}</strong>
@@ -268,7 +346,7 @@ export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onT
       </select></label>
       {settings.mode === "keyboard" && <>
         <label>Tap picture <select aria-label="Tap picture binding" value={tapAction} onChange={event => onTapActionChange(event.target.value)}>
-          {bindingOptions.map(([value, text]) => <option key={value} value={value}>{text}</option>)}
+          {bindingOptions.filter(([value]) => value !== "MouseMiddle").map(([value, text]) => <option key={value} value={value}>{text}</option>)}
         </select></label>
         <label>Right stick <select aria-label="Right stick mode" value={settings.rightStickMode} onChange={event => { resetOutputs(); setSettings(current => ({ ...current, rightStickMode: event.target.value as RightStickMode })); }}>
           <option value="mouse">Move mouse</option><option value="keys">Use mapped keys</option>
@@ -285,9 +363,40 @@ export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onT
       <label>Opacity <span>{settings.opacity}%</span><input type="range" min="15" max="100" value={settings.opacity} onChange={event => setSettings(current => ({ ...current, opacity: Number(event.target.value) }))}/></label>
       <label className="pad-extra-toggle">Extra controls <input type="checkbox" checked={settings.showExtra} onChange={event => setSettings(current => ({ ...current, showExtra: event.target.checked }))}/></label>
       {!settings.showExtra && <div className="pad-quick-buttons"><strong>Buttons on screen</strong>{quickButtonIds.map(id => <label key={id} className="pad-extra-toggle">{id} · {compactLabel(id)} <input type="checkbox" checked={settings.quickButtons.includes(id)} onChange={event => setSettings(current => ({ ...current, quickButtons: event.target.checked ? [...current.quickButtons, id] : current.quickButtons.filter(button => button !== id) }))}/></label>)}</div>}
-      <div className="pad-settings-actions"><button onClick={() => { setEdit(!edit); setPanel(false); }}>{edit ? "Done" : "Move buttons"}</button><button onClick={() => { resetOutputs(); setSettings(defaults(gameTitle)); }}><RotateCcw size={14}/> Reset</button></div>
+      <details className="pad-custom-controls"><summary>Custom buttons · {settings.customButtons.length}/{maxCustomTouchButtons}</summary>
+        <form className="pad-custom-form" onSubmit={addCustomButton}>
+          <label>Label<input aria-label="New custom button label" value={newButtonLabel} maxLength={maxCustomTouchButtonLabelLength} onChange={event => setNewButtonLabel(event.target.value)} placeholder="e.g. Dodge"/></label>
+          <label>Action<select aria-label="New custom button action" value={newButtonAction} onChange={event => setNewButtonAction(event.target.value)}>
+            {bindingOptions.filter(([value]) => value !== "None").map(([value, text]) => <option key={value} value={value}>{text}</option>)}
+          </select></label>
+          <button type="submit" disabled={!newButtonLabel.trim() || settings.customButtons.length >= maxCustomTouchButtons}>Add button</button>
+        </form>
+        {settings.customButtons.map(button => <div className="pad-custom-row" key={button.id}>
+          {editingCustomButton === button.id && customButtonDraft ? <>
+            <label>Label<input aria-label={`Edit ${button.label} label`} maxLength={maxCustomTouchButtonLabelLength} value={customButtonDraft.label} onChange={event => setCustomButtonDraft(current => current ? { ...current, label: event.target.value } : current)}/></label>
+            <label>Action<select aria-label={`Edit ${button.label} action`} value={customButtonDraft.action} onChange={event => setCustomButtonDraft(current => current ? { ...current, action: event.target.value } : current)}>
+              {bindingOptions.filter(([value]) => value !== "None").map(([value, text]) => <option key={value} value={value}>{text}</option>)}
+            </select></label>
+            <div><button type="button" onClick={() => saveCustomButtonEdit(button.id)}>Save</button><button type="button" onClick={() => { setEditingCustomButton(null); setCustomButtonDraft(null); }}>Cancel</button></div>
+          </> : <>
+            <span><strong>{button.label}</strong><small>{bindingOptions.find(([value]) => value === button.action)?.[1] || button.action}</small></span>
+            <button type="button" onClick={() => beginCustomButtonEdit(button)}>Edit</button>
+            <button type="button" aria-label={`Delete ${button.label}`} onClick={() => removeCustomButton(button.id)}><Trash2 size={14}/></button>
+          </>}
+        </div>)}
+      </details>
+      <div className="pad-settings-actions"><button onClick={() => { resetOutputs(); setEdit(!edit); setPanel(false); }}>{edit ? "Done" : "Move buttons"}</button><button onClick={() => { resetOutputs(); setSettings(defaultTouchSettings(gameTitle)); }}><RotateCcw size={14}/> Reset</button></div>
     </div>}
-    {edit && <button className="pad-edit-done" onClick={() => setEdit(false)}>Done moving controls</button>}
+    {edit && <button className="pad-edit-done" onClick={() => { resetOutputs(); setEdit(false); }}>Done moving controls</button>}
+    {settings.customButtons.map(button => <div key={button.id} className={`pad-group custom-pad-group ${edit ? "pad-editable" : ""}`} style={{ left: `${button.position.x}%`, top: `${button.position.y}%` }}
+      data-custom-button={button.id} onPointerDown={event => moveCustomButton(button.id, event)}
+      onPointerMove={event => { if (edit && event.currentTarget.hasPointerCapture(event.pointerId)) moveCustomButton(button.id, event); }}>
+      {edit && <span className="pad-drag-label"><Grip size={12}/> Drag</span>}
+      <button type="button" className="pad-button custom-pad-button" aria-label={`${button.label}, ${button.action}`} title={`${button.label}: ${button.action}`}
+        onPointerDown={event => { if (edit) return; event.preventDefault(); event.currentTarget.setPointerCapture(event.pointerId); pressCustomButton(button.id); }}
+        onPointerUp={() => { if (!edit) releaseCustomButton(button.id); }} onPointerCancel={() => releaseCustomButton(button.id, true)}
+        onLostPointerCapture={() => releaseCustomButton(button.id, true)}>{button.label}</button>
+    </div>)}
     {stick("leftStick", 0)}
     {stick("rightStick", 2)}
     {settings.showExtra && group("dpad", <div className="dpad-grid"><span/>{padButton("Up", "dpad-key")}<span/>{padButton("Left", "dpad-key")}<span/>{padButton("Right", "dpad-key")}<span/>{padButton("Down", "dpad-key")}<span/></div>)}

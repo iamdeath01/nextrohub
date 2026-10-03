@@ -1,5 +1,5 @@
 use crate::input::{InputEvent, InputQueueResult, InputWorker};
-use crate::media::{current_client_size, Media, StreamProfile};
+use crate::media::{current_client_size, fit_capture_canvas, Media, StreamProfile};
 use crate::window_target::GameWindowTarget;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -116,6 +116,40 @@ fn normalize_host_ice_servers(
     (normalized, stats)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CaptureSurfaceSignature {
+    hwnd_id: usize,
+    output_canvas: (u32, u32),
+}
+
+fn capture_surface_signature(
+    hwnd_id: usize,
+    client_size: (i32, i32),
+    profile: StreamProfile,
+) -> Option<CaptureSurfaceSignature> {
+    if hwnd_id == 0 {
+        return None;
+    }
+    // Keep these aligned with the negotiated H.264 ceilings in media.rs.
+    let (max_width, max_height) = match profile {
+        StreamProfile::Phone => (1280, 720),
+        StreamProfile::Pc => (1920, 1080),
+    };
+    let output_canvas =
+        fit_capture_canvas(client_size.0, client_size.1, max_width, max_height).ok()?;
+    Some(CaptureSurfaceSignature {
+        hwnd_id,
+        output_canvas,
+    })
+}
+
+fn capture_surface_requires_recovery(
+    initial: CaptureSurfaceSignature,
+    observed: Option<CaptureSurfaceSignature>,
+) -> bool {
+    observed != Some(initial)
+}
+
 #[cfg(test)]
 mod host_ice_normalization_tests {
     use super::{
@@ -192,6 +226,46 @@ mod host_ice_normalization_tests {
         assert!(normalized.is_empty());
         assert_eq!(stats.dropped_urls, 2);
         assert_eq!(stats.dropped_empty_servers, 1);
+    }
+}
+
+#[cfg(test)]
+mod capture_surface_tests {
+    use super::{capture_surface_requires_recovery, capture_surface_signature};
+    use crate::media::StreamProfile;
+
+    #[test]
+    fn re9_same_aspect_resize_keeps_the_same_pc_capture_canvas() {
+        let initial = capture_surface_signature(100, (1920, 1080), StreamProfile::Pc).unwrap();
+        let resized = capture_surface_signature(100, (2560, 1440), StreamProfile::Pc);
+
+        assert_eq!(initial.output_canvas, (1920, 1080));
+        assert_eq!(resized.unwrap().output_canvas, initial.output_canvas);
+        assert!(!capture_surface_requires_recovery(initial, resized));
+    }
+
+    #[test]
+    fn pragmata_aspect_change_alters_the_phone_capture_canvas() {
+        let initial = capture_surface_signature(200, (1920, 1080), StreamProfile::Phone).unwrap();
+        let ultrawide = capture_surface_signature(200, (2560, 1080), StreamProfile::Phone);
+
+        assert_eq!(initial.output_canvas, (1280, 720));
+        assert_eq!(ultrawide.unwrap().output_canvas, (1280, 540));
+        assert!(capture_surface_requires_recovery(initial, ultrawide));
+    }
+
+    #[test]
+    fn missing_invalid_or_replaced_capture_surface_requires_recovery() {
+        let initial = capture_surface_signature(300, (1920, 1080), StreamProfile::Pc).unwrap();
+
+        assert!(capture_surface_requires_recovery(initial, None));
+        assert!(capture_surface_signature(0, (1920, 1080), StreamProfile::Pc).is_none());
+        assert!(capture_surface_signature(300, (0, 1080), StreamProfile::Pc).is_none());
+        assert!(capture_surface_signature(300, (-1, 1080), StreamProfile::Pc).is_none());
+
+        let replacement = capture_surface_signature(301, (1920, 1080), StreamProfile::Pc);
+        assert_eq!(replacement.unwrap().output_canvas, initial.output_canvas);
+        assert!(capture_surface_requires_recovery(initial, replacement));
     }
 }
 
@@ -314,7 +388,9 @@ impl RtcSession {
 
         let target = GameWindowTarget::new(pid, hwnd)?;
         let hwnd = target.current();
-        let initial_surface = (hwnd as usize, current_client_size(hwnd)?);
+        let initial_surface =
+            capture_surface_signature(hwnd as usize, current_client_size(hwnd)?, profile)
+                .context("Invalid initial game capture surface")?;
         let input = InputWorker::start_scoped(target.clone());
         let input_queue = input.queue();
         let release_flag = input.release_requested.clone();
@@ -481,32 +557,36 @@ impl RtcSession {
         let watch_id = session_id.to_owned();
         let capture_watch = tokio::spawn(async move {
             let mut poll = tokio::time::interval(Duration::from_millis(500));
-            let mut changed_since: Option<Instant> = None;
+            let mut changed_since: Option<(bool, Instant)> = None;
             loop {
                 poll.tick().await;
                 let surface = match target.refresh() {
                     Ok(Some(window)) => current_client_size(window)
                         .ok()
-                        .map(|size| (window as usize, size)),
+                        .and_then(|size| capture_surface_signature(window as usize, size, profile)),
                     Ok(None) => None,
-                    Err(error) => {
-                        eprintln!("WebRTC {watch_id}: tracked game ended: {error:#}");
-                        let _ = session_stop.send("host_fault".into());
-                        break;
-                    }
+                    Err(_) => None,
                 };
-                if surface == Some(initial_surface) {
+                if !capture_surface_requires_recovery(initial_surface, surface) {
                     changed_since = None;
                     continue;
                 }
-                let since = changed_since.get_or_insert_with(Instant::now);
+                let unavailable = surface.is_none();
+                let since = match changed_since {
+                    Some((was_unavailable, since)) if was_unavailable == unavailable => since,
+                    _ => {
+                        let since = Instant::now();
+                        changed_since = Some((unavailable, since));
+                        since
+                    }
+                };
                 // FFmpeg's RTP sequence starts again when an encoder restarts.
                 // Recover through the existing relay keyframe/init path instead
                 // of restarting an encoder under the negotiated RTP stream.
-                let grace = if surface.is_some() {
-                    Duration::from_secs(1)
-                } else {
+                let grace = if unavailable {
                     Duration::from_secs(5)
+                } else {
+                    Duration::from_secs(1)
                 };
                 if since.elapsed() >= grace {
                     eprintln!(

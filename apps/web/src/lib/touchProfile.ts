@@ -16,6 +16,16 @@ export type TouchMode = "keyboard" | "gamepad";
 export type RightStickMode = "mouse" | "keys";
 export type TouchBindings = Record<ControlId, Binding>;
 export type QuickButton = "A" | "B" | "X" | "Y";
+export type TouchControlGroupId = "leftStick" | "rightStick" | "dpad" | "face" | "leftShoulder" | "rightShoulder" | "system" | "touchpad";
+export type TouchPosition = { x: number; y: number };
+export type TouchLayout = Record<TouchControlGroupId, TouchPosition>;
+export type CustomTouchButton = { id: string; label: string; action: Binding; position: TouchPosition };
+export type TouchSettings = { size: number; opacity: number; layout: TouchLayout; mode: TouchMode;
+  rightStickMode: RightStickMode; sensitivity: number; bindings: TouchBindings; showExtra: boolean;
+  quickButtons: QuickButton[]; customButtons: CustomTouchButton[] };
+
+export const maxCustomTouchButtons = 6;
+export const maxCustomTouchButtonLabelLength = 12;
 
 export const quickButtonIds: readonly QuickButton[] = ["Y", "X", "B", "A"];
 
@@ -26,7 +36,7 @@ export function defaultQuickButtons(gameTitle: string): QuickButton[] {
 }
 
 export const bindingOptions = [
-  ["None", "None"], ["MouseLeft", "Mouse left"], ["MouseRight", "Mouse right"],
+  ["None", "None"], ["MouseLeft", "Mouse left"], ["MouseRight", "Mouse right"], ["MouseMiddle", "Mouse middle"],
   ["Space", "Space"], ["Enter", "Enter"], ["Escape", "Escape"], ["Tab", "Tab"],
   ["ShiftLeft", "Shift"], ["ControlLeft", "Ctrl"],
   ["ArrowUp", "Arrow up"], ["ArrowDown", "Arrow down"],
@@ -36,6 +46,103 @@ export const bindingOptions = [
 ] as const;
 
 const validBindings = new Set<string>(bindingOptions.map(([value]) => value));
+const validCustomActions = new Set<string>(bindingOptions.map(([value]) => value).filter(value => value !== "None"));
+
+const defaultLayout: TouchLayout = {
+  leftStick: { x: 12, y: 77 },
+  rightStick: { x: 69, y: 81 },
+  dpad: { x: 32, y: 83 },
+  face: { x: 81, y: 70 },
+  leftShoulder: { x: 9, y: 31 },
+  rightShoulder: { x: 91, y: 31 },
+  system: { x: 50, y: 88 },
+  touchpad: { x: 50, y: 72 },
+};
+
+export function touchProfileStorageKey(gameTitle: string): string {
+  return `nextrohub:touch-controls:v5:${gameTitle.toLowerCase()}`;
+}
+
+export function defaultCustomButtonPosition(index: number): TouchPosition {
+  const row = Math.floor(Math.max(0, index) / 3);
+  const column = Math.max(0, index) % 3;
+  return { x: 38 + column * 12, y: 76 + row * 10 };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function normalizedPosition(value: unknown, fallback: TouchPosition): TouchPosition {
+  if (!isRecord(value) || typeof value.x !== "number" || typeof value.y !== "number"
+    || !Number.isFinite(value.x) || !Number.isFinite(value.y)) return { ...fallback };
+  return { x: Math.max(6, Math.min(94, value.x)), y: Math.max(8, Math.min(92, value.y)) };
+}
+
+export function normalizeCustomButtons(saved: unknown): CustomTouchButton[] {
+  if (!Array.isArray(saved)) return [];
+  const result: CustomTouchButton[] = [];
+  const ids = new Set<string>();
+  for (const item of saved) {
+    if (result.length >= maxCustomTouchButtons) break;
+    if (!isRecord(item)) continue;
+    const id = typeof item.id === "string" ? item.id : "";
+    const label = typeof item.label === "string" ? item.label.trim().slice(0, maxCustomTouchButtonLabelLength) : "";
+    const action = typeof item.action === "string" ? item.action : "";
+    if (!/^[a-zA-Z0-9_-]{1,50}$/.test(id) || ids.has(id) || !label || !validCustomActions.has(action)) continue;
+    ids.add(id);
+    result.push({ id, label, action, position: normalizedPosition(item.position, defaultCustomButtonPosition(result.length)) });
+  }
+  return result;
+}
+
+export function defaultTouchSettings(gameTitle: string): TouchSettings {
+  return {
+    size: 90,
+    opacity: 35,
+    layout: Object.fromEntries(Object.entries(defaultLayout).map(([id, position]) => [id, { ...position }])) as TouchLayout,
+    mode: "keyboard",
+    rightStickMode: "mouse",
+    sensitivity: 18,
+    bindings: defaultBindings(gameTitle),
+    showExtra: false,
+    quickButtons: defaultQuickButtons(gameTitle),
+    customButtons: [],
+  };
+}
+
+function normalizedLayout(saved: unknown, fallback: TouchLayout): TouchLayout {
+  const layout = Object.fromEntries(Object.entries(fallback).map(([id, position]) => [id, { ...position }])) as TouchLayout;
+  if (!isRecord(saved)) return layout;
+  for (const id of Object.keys(defaultLayout) as TouchControlGroupId[]) {
+    if (id in saved) layout[id] = normalizedPosition(saved[id], fallback[id]);
+  }
+  return layout;
+}
+
+function normalizedNumber(value: unknown, min: number, max: number, fallback: number): number {
+  const numeric = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  return Number.isFinite(numeric) ? Math.max(min, Math.min(max, numeric)) : fallback;
+}
+
+export function normalizeTouchSettings(gameTitle: string, saved: unknown): TouchSettings {
+  const base = defaultTouchSettings(gameTitle);
+  if (!isRecord(saved)) return base;
+  const savedQuickButtons = Array.isArray(saved.quickButtons) ? saved.quickButtons : null;
+  return {
+    size: normalizedNumber(saved.size, 65, 145, base.size),
+    opacity: normalizedNumber(saved.opacity, 15, 100, base.opacity),
+    layout: normalizedLayout(saved.layout, base.layout),
+    mode: saved.mode === "gamepad" ? "gamepad" : "keyboard",
+    rightStickMode: saved.rightStickMode === "keys" ? "keys" : "mouse",
+    sensitivity: normalizedNumber(saved.sensitivity, 4, 40, base.sensitivity),
+    bindings: normalizedBindings(gameTitle, saved.bindings),
+    showExtra: saved.showExtra === true,
+    quickButtons: savedQuickButtons
+      ? quickButtonIds.filter(id => savedQuickButtons.includes(id)) : base.quickButtons,
+    customButtons: normalizeCustomButtons(saved.customButtons),
+  };
+}
 
 export function defaultBindings(gameTitle: string): TouchBindings {
   const bindings: TouchBindings = {
@@ -95,7 +202,27 @@ export function mappedInput(
     const binding = bindings[id];
     if (binding === "MouseLeft") mouseButtons |= 1;
     else if (binding === "MouseRight") mouseButtons |= 2;
+    else if (binding === "MouseMiddle") mouseButtons |= 4;
     else if (validBindings.has(binding) && binding !== "None") keys.add(binding);
   }
   return { keys, mouseButtons };
+}
+
+export type MappedTouchInput = { keys: Set<string>; mouseButtons: number };
+
+export function customButtonInput(buttons: readonly CustomTouchButton[], pressedIds: ReadonlySet<string>): MappedTouchInput {
+  const keys = new Set<string>();
+  let mouseButtons = 0;
+  for (const button of buttons) {
+    if (!pressedIds.has(button.id)) continue;
+    if (button.action === "MouseLeft") mouseButtons |= 1;
+    else if (button.action === "MouseRight") mouseButtons |= 2;
+    else if (button.action === "MouseMiddle") mouseButtons |= 4;
+    else if (validCustomActions.has(button.action)) keys.add(button.action);
+  }
+  return { keys, mouseButtons };
+}
+
+export function mergeTouchInput(base: MappedTouchInput, custom: MappedTouchInput): MappedTouchInput {
+  return { keys: new Set([...base.keys, ...custom.keys]), mouseButtons: base.mouseButtons | custom.mouseButtons };
 }

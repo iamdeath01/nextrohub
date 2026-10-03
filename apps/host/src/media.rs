@@ -44,9 +44,10 @@ impl StreamProfile {
 
     pub fn relay_limits(self) -> (u32, u32, u32, u32, u32) {
         match self {
-            // Mobile relay spends more bits on each frame while lowering the
-            // capture rate to keep the upload and decoder queues bounded.
-            Self::Phone => (1280, 720, 4, 4, 30),
+            // Hardware-only capture no longer needs the 30fps CPU workaround.
+            // Keep phone output at 720p and bound the relay fragment duration;
+            // VFR sends fresh source frames without duplicating a slow game.
+            Self::Phone => (1280, 720, 5, 8, 60),
             Self::Pc => (1280, 720, 5, 12, 60),
         }
     }
@@ -113,9 +114,6 @@ impl Media {
             "Session {session_id}: game client {}x{}, capture canvas {}x{}",
             client_size.0, client_size.1, capture_width, capture_height
         );
-        let scale_filter = format!(
-            "hwdownload,format=bgra,scale=w='min({max_width},iw)':h='min({max_height},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,format=yuv420p"
-        );
         let bitrate = format!("{bitrate_mbps}M");
         let vbv_buffer = format!(
             "{}k",
@@ -134,12 +132,10 @@ impl Media {
                 "-loglevel",
                 "warning",
                 "-nostdin",
-                "-f",
-                "lavfi",
-                "-i",
-                &capture_filter,
-                "-vf",
-                &scale_filter,
+            ])
+            .args(gpu_window_capture_args(&capture_filter))
+            .args([
+                "-map", "[p2play_video]",
                 // Send fresh captured frames with their original timing rather
                 // than generating a backlog of duplicate frames after a stall.
                 "-fps_mode:v",
@@ -179,7 +175,7 @@ impl Media {
                 "-forced-idr",
                 "1",
                 "-bsf:v",
-                "dump_extra=freq=keyframe",
+                "h264_metadata=video_full_range_flag=0:colour_primaries=1:transfer_characteristics=13:matrix_coefficients=6,dump_extra=freq=keyframe",
                 "-an",
                 "-f",
                 "rtp",
@@ -413,6 +409,23 @@ pub(crate) fn build_gfxcapture_filter(
     ))
 }
 
+/// The lavfi *demuxer* creates its own filter graph and does not inherit
+/// -filter_hw_device. Put the capture source in the output filter graph so
+/// Windows capture and NVENC share the NVIDIA D3D11 device, including on hybrid
+/// laptops. gfxcapture already scales on the GPU; NVENC accepts its BGRA
+/// D3D11 texture directly and performs RGB -> 4:2:0 conversion in hardware.
+/// No frame download, CPU scaling, or upload is needed.
+pub(crate) fn gpu_window_capture_args(capture_filter: &str) -> Vec<String> {
+    vec![
+        "-init_hw_device".into(),
+        "d3d11va=p2play_gpu:,vendor_id=0x10de".into(),
+        "-filter_hw_device".into(),
+        "p2play_gpu".into(),
+        "-filter_complex".into(),
+        format!("{capture_filter},setparams=range=limited:colorspace=smpte170m:color_primaries=bt709:color_trc=iec61966-2-1[p2play_video]"),
+    ]
+}
+
 pub(crate) fn one_frame_vbv_buffer_kbits(bitrate_mbps: u32, max_framerate: u32) -> u32 {
     assert!(max_framerate > 0, "capture frame rate must be positive");
     let bitrate_kbits_per_second = bitrate_mbps * 1000;
@@ -431,7 +444,7 @@ mod profile_tests {
             StreamProfile::Phone.webrtc_limits(),
             (1280, 720, 5, 60, "3.2")
         );
-        assert_eq!(StreamProfile::Phone.relay_limits(), (1280, 720, 4, 4, 30));
+        assert_eq!(StreamProfile::Phone.relay_limits(), (1280, 720, 5, 8, 60));
     }
 
     #[test]
@@ -524,10 +537,32 @@ mod profile_tests {
     }
 
     #[test]
-    fn relay_phone_filter_caps_capture_at_30fps_without_changing_aspect() {
-        let filter = build_gfxcapture_filter(42, (1920, 1080), 1280, 720, 30).unwrap();
+    fn capture_graph_binds_nvidia_device_and_keeps_frames_on_gpu() {
+        let filter = build_gfxcapture_filter(42, (1920, 1080), 1280, 720, 60).unwrap();
+        let args = super::gpu_window_capture_args(&filter);
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-init_hw_device", "d3d11va=p2play_gpu:,vendor_id=0x10de"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-filter_hw_device", "p2play_gpu"]));
+        assert!(args.windows(2).any(|pair| pair[0] == "-filter_complex"
+            && pair[1].starts_with(&filter)
+            && pair[1].ends_with("[p2play_video]")));
+        assert!(args
+            .join(" ")
+            .contains("setparams=range=limited:colorspace=smpte170m"));
+        let joined = args.join(" ");
+        for forbidden in ["hwdownload", "hwupload", "lavfi", "monitor_idx", "gdigrab"] {
+            assert!(!joined.contains(forbidden));
+        }
+    }
+
+    #[test]
+    fn relay_phone_filter_caps_capture_at_60fps_without_changing_aspect() {
+        let filter = build_gfxcapture_filter(42, (1920, 1080), 1280, 720, 60).unwrap();
         assert!(filter.contains(":width=1280:height=720:"));
-        assert!(filter.contains(":resize_mode=scale_aspect:max_framerate=30"));
+        assert!(filter.contains(":resize_mode=scale_aspect:max_framerate=60"));
     }
 
     #[test]

@@ -6,7 +6,7 @@ use crate::game::window_belongs_to;
 use crate::input::{InputEvent, InputQueueResult, InputWorker};
 use crate::media::{
     build_gfxcapture_filter, current_client_size, ffmpeg_executable, fit_capture_canvas,
-    one_frame_vbv_buffer_kbits, StreamProfile,
+    gpu_window_capture_args, one_frame_vbv_buffer_kbits, StreamProfile,
 };
 use crate::rtc::Envelope;
 use crate::window_target::GameWindowTarget;
@@ -437,7 +437,6 @@ impl RelayEncoder {
         );
         let capture_filter =
             build_gfxcapture_filter(hwnd_id, client_size, max_width, max_height, max_framerate)?;
-        let filter = format!("hwdownload,format=bgra,scale=w='min({max_width},iw)':h='min({max_height},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,format=yuv420p");
         let bitrate = format!("{bitrate_mbps}M");
         let vbv = format!(
             "{}k",
@@ -451,12 +450,9 @@ impl RelayEncoder {
                 "-loglevel",
                 "warning",
                 "-nostdin",
-                "-thread_queue_size",
-                "8",
-                "-f",
-                "lavfi",
-                "-i",
-                &capture_filter,
+            ])
+            .args(gpu_window_capture_args(&capture_filter))
+            .args([
                 "-thread_queue_size",
                 "8",
                 "-f",
@@ -472,11 +468,9 @@ impl RelayEncoder {
                 "-i",
                 "pipe:0",
                 "-map",
-                "0:v:0",
+                "[p2play_video]",
                 "-map",
-                "1:a:0",
-                "-vf",
-                &filter,
+                "0:a:0",
                 // Preserve capture timestamps. CFR duplication can enqueue old
                 // frames after a game stalls; it also hides its real frame rate.
                 "-fps_mode:v",
@@ -515,6 +509,11 @@ impl RelayEncoder {
                 "1",
                 "-forced-idr",
                 "1",
+                // NVENC's packed RGB input conversion uses BT.601 limited
+                // range. Some FFmpeg builds copy the source's RGB VUI into
+                // the H.264 SPS; correct it so phone decoders show true colors.
+                "-bsf:v",
+                "h264_metadata=video_full_range_flag=0:colour_primaries=1:transfer_characteristics=13:matrix_coefficients=6",
                 "-c:a",
                 "aac",
                 "-b:a",
@@ -885,20 +884,20 @@ mod tests {
     }
 
     #[test]
-    fn phone_relay_requests_125ms_idrs_and_uses_four_frame_gop_at_30fps() {
+    fn phone_relay_requests_125ms_idrs_and_uses_eight_frame_gop_at_60fps() {
         let (width, height, bitrate_mbps, gop, max_framerate) = StreamProfile::Phone.relay_limits();
         assert_eq!(
             (width, height, bitrate_mbps, gop, max_framerate),
-            (1280, 720, 4, 4, 30)
+            (1280, 720, 5, 8, 60)
         );
         assert_eq!(RELAY_KEYFRAME_INTERVAL_MILLIS, 125);
         assert_eq!(
             relay_keyframe_expression(),
             "expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+0.125))"
         );
-        // At 30fps, the first frame on or after 125ms is the fourth frame.
-        assert_eq!((125 * max_framerate + 999) / 1000, 4);
-        assert_eq!(4 * 1000 / max_framerate, 133);
+        // At 60fps, the first frame on or after 125ms is the eighth frame.
+        assert_eq!((125 * max_framerate + 999) / 1000, 8);
+        assert_eq!(8 * 1000 / max_framerate, 133);
     }
 
     #[test]

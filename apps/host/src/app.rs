@@ -946,14 +946,17 @@ pub(crate) fn doctor() -> Result<()> {
     println!("Opus game audio: ready");
     let status = Command::new(&ffmpeg)
         .creation_flags(CREATE_NO_WINDOW)
-        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=1280x720:r=1",
-            "-frames:v", "1", "-c:v", "h264_nvenc", "-f", "null", "-"])
+        .args(["-hide_banner", "-loglevel", "error",
+            "-init_hw_device", "d3d11va=p2play_gpu:,vendor_id=0x10de",
+            "-filter_hw_device", "p2play_gpu", "-filter_complex",
+            "color=c=black:s=1280x720:r=1,format=bgra,hwupload[p2play_video]",
+            "-map", "[p2play_video]", "-frames:v", "1", "-c:v", "h264_nvenc", "-profile:v", "baseline", "-f", "null", "-"])
         .status()
         .with_context(|| format!("FFmpeg not found at {}. Put ffmpeg.exe next to P2PlayrHost.exe or install an FFmpeg build with gfxcapture, h264_nvenc, and libopus.", ffmpeg.display()))?;
     if !status.success() {
-        bail!("NVENC H.264 self-test failed. Use a Windows PC with NVIDIA GPU/driver and FFmpeg h264_nvenc.");
+        bail!("NVENC H.264/D3D11 self-test failed. Update the NVIDIA driver and use an FFmpeg build with D3D11 and h264_nvenc.");
     }
-    println!("NVENC H.264: ready");
+    println!("GPU capture / NVENC H.264: ready");
     match vigem_client::Client::connect() {
         Ok(_) => println!("ViGEmBus virtual gamepad: ready"),
         Err(_) => {

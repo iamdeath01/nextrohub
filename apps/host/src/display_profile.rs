@@ -18,7 +18,84 @@ pub struct DisplayProfileGuard {
 #[derive(Clone, Copy)]
 enum DisplayProfileKind {
     Re9,
+    Pragmata,
     Sims4,
+}
+
+// PRAGMATA stores its display mode twice, in separate sections. Changing only
+// GraphicsOption leaves RenderConfig free to restore native borderless 1800p.
+fn rewrite_pragmata_options(
+    text: &str,
+    replacements: &BTreeMap<String, String>,
+    expected: Option<&BTreeMap<String, String>>,
+) -> Option<(String, BTreeMap<String, String>)> {
+    let mut section = String::new();
+    let mut counts = BTreeMap::<String, usize>::new();
+    let mut original = BTreeMap::new();
+    let mut output = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let trimmed = body.trim().trim_start_matches('\u{feff}');
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed[1..trimmed.len() - 1].to_owned();
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            let qualified = format!("{section}/{key}");
+            if let Some(next) = replacements.get(&qualified) {
+                *counts.entry(qualified.clone()).or_default() += 1;
+                if expected
+                    .map(|values| {
+                        values
+                            .get(&qualified)
+                            .is_some_and(|owned| pragmata_setting_matches(&qualified, value, owned))
+                    })
+                    .unwrap_or(true)
+                {
+                    original.insert(qualified, value.to_owned());
+                    output.push_str(key);
+                    output.push('=');
+                    output.push_str(next);
+                    output.push_str(&line[body.len()..]);
+                    continue;
+                }
+            }
+        }
+        output.push_str(line);
+    }
+    if replacements.keys().any(|key| counts.get(key) != Some(&1)) {
+        return None;
+    }
+    Some((output, original))
+}
+
+fn pragmata_setting_matches(key: &str, value: &str, owned: &str) -> bool {
+    if value == owned {
+        return true;
+    }
+    if key != "RenderConfig/NormalWindowResolution" {
+        return false;
+    }
+    let parse = |text: &str| -> Option<(u32, u32)> {
+        let (width, height) = text
+            .trim()
+            .strip_prefix('(')?
+            .strip_suffix(')')?
+            .split_once(',')?;
+        let width = width.trim().parse::<f64>().ok()?;
+        let height = height.trim().parse::<f64>().ok()?;
+        (width.is_finite()
+            && height.is_finite()
+            && width >= 0.0
+            && height >= 0.0
+            && width <= 16384.0
+            && height <= 16384.0
+            && width.fract() == 0.0
+            && height.fract() == 0.0)
+            .then_some((width as u32, height as u32))
+    };
+    parse(value)
+        .zip(parse(owned))
+        .is_some_and(|(value, owned)| value == owned)
 }
 
 fn rewrite_game_options(
@@ -176,6 +253,50 @@ impl DisplayProfileGuard {
     ) -> Result<Option<Self>> {
         if executable
             .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("PRAGMATA.exe"))
+        {
+            let path = executable
+                .parent()
+                .context("Game has no folder")?
+                .join("config.ini");
+            if !path.is_file() {
+                return Ok(None);
+            }
+            let text =
+                fs::read_to_string(&path).context("Cannot read PRAGMATA display settings")?;
+            let (width, height) = crate::game::capture_dimensions(
+                unsafe { GetSystemMetrics(SM_CXSCREEN) } - 24,
+                unsafe { GetSystemMetrics(SM_CYSCREEN) } - 64,
+            );
+            let applied = BTreeMap::from([
+                (
+                    "GraphicsOption/Resolution".into(),
+                    format!("{width}x{height}"),
+                ),
+                ("GraphicsOption/WindowMode".into(), "Normal".into()),
+                ("RenderConfig/WindowMode".into(), "Normal".into()),
+                ("RenderConfig/FullScreenMode".into(), "false".into()),
+                (
+                    "RenderConfig/NormalWindowResolution".into(),
+                    format!("({width:.6},{height:.6})"),
+                ),
+            ]);
+            let Some((updated, original)) = rewrite_pragmata_options(&text, &applied, None) else {
+                eprintln!("PRAGMATA display profile: unrecognized configuration; using native window capture");
+                return Ok(None);
+            };
+            save_backup("pragmata", &text)?;
+            replace_file(&path, &updated)?;
+            eprintln!("PRAGMATA display profile: windowed {width}x{height}; original settings saved locally");
+            return Ok(Some(Self {
+                path,
+                original,
+                applied,
+                kind: DisplayProfileKind::Pragmata,
+            }));
+        }
+        if executable
+            .file_name()
             .map(|s| s.to_string_lossy().eq_ignore_ascii_case("re9.exe"))
             .unwrap_or(false)
         {
@@ -301,6 +422,10 @@ impl Drop for DisplayProfileGuard {
                         rewrite_sims4_options(&current, &self.original, Some(&self.applied))
                             .unwrap_or_else(|| (current.clone(), BTreeMap::new()))
                     }
+                    DisplayProfileKind::Pragmata => {
+                        rewrite_pragmata_options(&current, &self.original, Some(&self.applied))
+                            .unwrap_or_else(|| (current.clone(), BTreeMap::new()))
+                    }
                 };
                 if !changed.is_empty() {
                     if let Err(error) = replace_file(&self.path, &restored) {
@@ -319,6 +444,57 @@ impl Drop for DisplayProfileGuard {
 mod tests {
     use super::*;
     use crate::config::LAUNCH_STRATEGY_VERSION;
+
+    #[test]
+    fn pragmata_profile_changes_both_sections_and_restores_game_formatted_owned_values() {
+        let source = "[RenderConfig]\r\nWindowMode=Borderless\r\nNormalWindowResolution=(0.000000,0.000000)\r\nFullScreenMode=false\r\n[GraphicsOption]\r\nResolution=2880x1800\r\nWindowMode=Borderless\r\nTextureQuality=HIGHEST_3\r\n[Other]\r\nWindowMode=Untouched\r\n";
+        let changes = BTreeMap::from([
+            ("RenderConfig/WindowMode".into(), "Normal".into()),
+            (
+                "RenderConfig/NormalWindowResolution".into(),
+                "(1920.000000,1080.000000)".into(),
+            ),
+            ("RenderConfig/FullScreenMode".into(), "false".into()),
+            ("GraphicsOption/Resolution".into(), "1920x1080".into()),
+            ("GraphicsOption/WindowMode".into(), "Normal".into()),
+        ]);
+        let (updated, original) = rewrite_pragmata_options(source, &changes, None).unwrap();
+        assert_eq!(original.len(), changes.len());
+        assert!(updated.contains("TextureQuality=HIGHEST_3\r\n[Other]\r\nWindowMode=Untouched"));
+        assert_eq!(
+            rewrite_pragmata_options(&updated, &original, Some(&changes))
+                .unwrap()
+                .0,
+            source
+        );
+        let game_reformatted = updated.replace("(1920.000000,1080.000000)", "(1920,1080)");
+        assert_eq!(
+            rewrite_pragmata_options(&game_reformatted, &original, Some(&changes))
+                .unwrap()
+                .0,
+            source
+        );
+        let user_changed = updated.replace("Resolution=1920x1080", "Resolution=1280x720");
+        let restored = rewrite_pragmata_options(&user_changed, &original, Some(&changes))
+            .unwrap()
+            .0;
+        assert!(restored.contains("Resolution=1280x720"));
+        assert!(
+            restored.contains("[GraphicsOption]\r\nResolution=1280x720\r\nWindowMode=Borderless")
+        );
+        assert!(rewrite_pragmata_options(
+            &format!("{source}[GraphicsOption]\r\nResolution=1x1\r\n"),
+            &changes,
+            None
+        )
+        .is_none());
+        assert!(rewrite_pragmata_options(
+            "[GraphicsOption]\nWindowMode=Borderless\n",
+            &changes,
+            None
+        )
+        .is_none());
+    }
 
     #[test]
     fn profile_changes_only_identified_section_and_preserves_other_settings() {
