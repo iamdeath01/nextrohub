@@ -19,7 +19,8 @@ import {
 import { iceServers } from "./rtc.js";
 import { isCapturedPayment } from "./payments.js";
 import { isInitMediaSegment, isKeyframeMediaSegment } from "./relay-media.js";
-import { COIN_DISPLAY_SCALE, validCoinUnits } from "./coins.js";
+import { COIN_DISPLAY_SCALE, STARTER_COIN_UNITS, validCoinUnits } from "./coins.js";
+import { issueCoinAllocation } from "./coin-issuance.js";
 import { PAID_COIN_DEMAND_PREDICATE } from "./demand.js";
 import { API_VERSION, PROTOCOL_MAJOR, apiBuildId, isCompatibleProtocolMajor, protocolMismatchMessage } from "./build-info.js";
 import { safeErrorMetadata } from "./safe-error.js";
@@ -229,8 +230,8 @@ export async function buildServer(config: Config) {
     coinsEnabled: true,
     freePlayEnabled: config.freePlayEnabled,
     cashCheckoutEnabled: false,
-    starterCoinUnits: 3_000,
-    starterInviteRequired: true,
+    starterCoinUnits: STARTER_COIN_UNITS,
+    starterInviteRequired: false,
     gameplayMode: "offline",
     sharedDesktop: true,
     independentDesktop: false,
@@ -254,6 +255,14 @@ export async function buildServer(config: Config) {
       await transaction(async (client) => {
         await client.query("INSERT INTO users(id,name,email,password_hash,recovery_code_hash,recovery_code_issued_at) VALUES($1,$2,$3,$4,$5,now())",
           [id, name, email, passwordDigest, tokenHash(recoveryCode)]);
+        await issueCoinAllocation(client, {
+          recipientId: id,
+          units: STARTER_COIN_UNITS,
+          reason: "Automatic signup starter coins",
+          source: "signup",
+          idempotencyKey: `signup-starter-v1:${id}`,
+          actorTokenHash: tokenHash("system:signup-starter-v1")
+        });
         await client.query("INSERT INTO auth_sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+interval '30 days')",
           [tokenHash(sessionToken), id]);
       });
@@ -378,7 +387,7 @@ export async function buildServer(config: Config) {
       counterpartyName: row.counterparty_name ?? null, reason: row.grant_reason ?? null, createdAt: row.created_at.toISOString() }));
     return { currency: "COIN", balanceCoinUnits: balanceUnits, earnedCoinUnits: totalEarnedUnits, coinScale: COIN_DISPLAY_SCALE,
       inviteClaim: { eligible: Boolean(invites.rows[0].eligible), claimed: Boolean(claims.rows[0].claimed),
-        inviteRequired: true, starterCoinUnits: 3_000 },
+        inviteRequired: false, starterCoinUnits: STARTER_COIN_UNITS },
       balanceUnits, totalEarnedUnits, scale: COIN_DISPLAY_SCALE, ledger: entries };
   });
 
@@ -1310,7 +1319,12 @@ export async function buildServer(config: Config) {
     const snapshot = await pool.query(`WITH
       user_totals AS (SELECT coalesce(sum(delta),0)::numeric AS units FROM coin_ledger),
       treasury_totals AS (SELECT coalesce(sum(delta),0)::numeric AS units FROM coin_treasury_ledger),
-      seed_totals AS (SELECT coalesce(sum(delta),0)::numeric AS units FROM coin_treasury_ledger WHERE kind='seed'),
+      seed_totals AS (
+        SELECT coalesce(sum(delta),0)::numeric AS units,
+          coalesce(sum(delta) FILTER (WHERE issuance_id IS NULL),0)::numeric AS pilot_units,
+          coalesce(sum(delta) FILTER (WHERE issuance_id IS NOT NULL),0)::numeric AS issued_units
+        FROM coin_treasury_ledger WHERE kind='seed'
+      ),
       session_totals AS (
         SELECT s.id,
           coalesce(sum(-l.delta) FILTER (WHERE l.kind='session_spend'),0) AS held,
@@ -1324,18 +1338,22 @@ export async function buildServer(config: Config) {
           count(*) FILTER (WHERE held>credited)::integer AS sessions FROM session_totals
       )
       SELECT user_totals.units AS users, treasury_totals.units AS treasury,
-        seed_totals.units AS seed, outstanding_totals.units AS outstanding,
+        seed_totals.units AS seed, seed_totals.pilot_units AS pilot_seed,
+        seed_totals.issued_units AS issued, outstanding_totals.units AS outstanding,
         outstanding_totals.sessions AS outstanding_sessions
       FROM user_totals CROSS JOIN treasury_totals CROSS JOIN seed_totals CROSS JOIN outstanding_totals`);
     const userBalanceCoinUnits = Number(snapshot.rows[0].users);
     const treasuryBalanceCoinUnits = Number(snapshot.rows[0].treasury);
     const outstandingReservationCoinUnits = Number(snapshot.rows[0].outstanding);
     const seedCoinUnits = Number(snapshot.rows[0].seed);
+    const pilotSeedCoinUnits = Number(snapshot.rows[0].pilot_seed);
+    const issuedCoinUnits = Number(snapshot.rows[0].issued);
     const totalSupplyCoinUnits = userBalanceCoinUnits + treasuryBalanceCoinUnits + outstandingReservationCoinUnits;
-    if (![userBalanceCoinUnits, treasuryBalanceCoinUnits, outstandingReservationCoinUnits, seedCoinUnits, totalSupplyCoinUnits].every(Number.isSafeInteger)) {
+    if (![userBalanceCoinUnits, treasuryBalanceCoinUnits, outstandingReservationCoinUnits, seedCoinUnits,
+      pilotSeedCoinUnits, issuedCoinUnits, totalSupplyCoinUnits].every(Number.isSafeInteger)) {
       throw new Error("Coin supply reconciliation exceeds the supported integer range");
     }
-    return { currency: "COIN", coinScale: COIN_DISPLAY_SCALE, seedCoinUnits,
+    return { currency: "COIN", coinScale: COIN_DISPLAY_SCALE, seedCoinUnits, pilotSeedCoinUnits, issuedCoinUnits,
       userBalanceCoinUnits, treasuryBalanceCoinUnits, outstandingReservationCoinUnits,
       totalSupplyCoinUnits, discrepancyCoinUnits: totalSupplyCoinUnits - seedCoinUnits,
       unreconciledSessionCount: Number(snapshot.rows[0].outstanding_sessions), reconciles: totalSupplyCoinUnits === seedCoinUnits };
@@ -1733,6 +1751,8 @@ export async function buildServer(config: Config) {
   });
   return app;
 }
+
+export { issueCoinAllocation, STARTER_COIN_UNITS };
 
 function validSignalPayload(type: string, payload: unknown): boolean {
   if (!payload || typeof payload !== "object") return false;

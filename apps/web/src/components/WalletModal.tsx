@@ -21,7 +21,7 @@ type Wallet = {
   earnedCoinUnits: number;
   coinScale: number;
   ledger: WalletEntry[];
-  inviteClaim?: { eligible: boolean; inviteRequired: boolean };
+  inviteClaim?: { eligible: boolean; inviteRequired: boolean; starterCoinUnits?: number };
 };
 
 function entryName(kind: string) {
@@ -121,11 +121,12 @@ export function WalletModal({ onClose }: { onClose: () => void }) {
         {wallet && <small className="field-hint" style={{ display: "block", marginTop: 5 }}>Earned from hosting: {coinAmount(wallet.earnedCoinUnits, wallet.coinScale)} coins</small>}
         {loadError && <div className="picker-summary" role="alert" style={{ marginTop: 12 }}><span>{loadError}</span><button className="button button-outline" type="button" onClick={() => void refresh()} disabled={loading || busy}>Retry wallet</button></div>}
       </div>
-      <form className="setup-form" onSubmit={event => void claimStarterCoins(event)}>
-        <div><strong>Claim starter coins</strong><p className="field-hint">Starter coins are limited to eligible participants with a one-time university pilot invite.</p></div>
+      {wallet?.inviteClaim?.inviteRequired === false && <p className="field-hint" style={{ marginTop: 16 }}>New accounts start with {coinAmount(wallet.inviteClaim.starterCoinUnits ?? 10_000, wallet.coinScale)} coins, credited automatically. No invite code is needed.</p>}
+      {wallet?.inviteClaim?.eligible && <form className="setup-form" onSubmit={event => void claimStarterCoins(event)}>
+        <div><strong>Redeem an existing invitation</strong><p className="field-hint">Use an invitation already issued to this account. Its credit is separate from the new-account starter balance.</p></div>
         <label>Pilot invite code<input autoComplete="off" maxLength={160} value={inviteCode} onChange={event => setInviteCode(event.target.value)} placeholder="Enter the code you received" disabled={busy}/></label>
         <button className="button button-outline full" disabled={busy || loading || !inviteCode.trim()}><Coins size={17}/>{busy ? "Checking invite…" : "Claim starter coins"}</button>
-      </form>
+      </form>}
       <form className="setup-form" onSubmit={event => void transfer(event)}>
         <label>Recipient account email<input type="email" autoComplete="email" required maxLength={254} value={email} onChange={event => { setEmail(event.target.value); idempotencyKey.current = ""; }} placeholder="friend@example.com" disabled={busy}/></label>
         <label>Coins to send<input type="number" required min="1" step="1" inputMode="numeric" value={amount} onChange={event => { setAmount(event.target.value); idempotencyKey.current = ""; }} disabled={busy}/></label>

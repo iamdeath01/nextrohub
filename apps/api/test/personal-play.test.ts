@@ -202,7 +202,6 @@ integration("owner-only game stays hidden, reserves free and rejects other accou
     if (valorantId) await pool.query("DELETE FROM games WHERE id=$1", [valorantId]);
     for (const id of [ownerId, strangerId].filter(Boolean)) {
       await pool.query("DELETE FROM auth_sessions WHERE user_id=$1", [id]);
-      await pool.query("DELETE FROM users WHERE id=$1", [id]);
     }
     await app.close();
   }

@@ -102,7 +102,6 @@ integration("offline policy governs personal import, library classification, and
     if (machineId) await pool.query("DELETE FROM machines WHERE id=$1", [machineId]);
     if (ownerId) {
       await pool.query("DELETE FROM auth_sessions WHERE user_id=$1", [ownerId]);
-      await pool.query("DELETE FROM users WHERE id=$1", [ownerId]);
     }
     await app.close();
   }

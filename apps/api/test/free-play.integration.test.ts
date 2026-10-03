@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { buildServer } from "../src/server.js";
 import { configFromEnv } from "../src/config.js";
 import { assertIntegrationDatabaseIsolated, pool } from "../src/db.js";
+import { tokenHash } from "../src/security.js";
 
 const integration = process.env.P2PLAY_INTEGRATION_DB === "1" ? test : test.skip;
 
@@ -20,16 +21,18 @@ integration("free community play lets a zero-wallet player launch a published pe
   let privateInstallationId = "";
   let sessionId = "";
   try {
-    const signup = async (name: string) => {
-      const response = await app.inject({ method: "POST", url: "/auth/register", payload: {
-        name, email: `${name}-${suffix}@example.test`, password: "free-play-test-password-long"
-      } });
-      assert.equal(response.statusCode, 201, response.body);
-      userIds.push(response.json().user.id);
-      return { id: response.json().user.id as string, cookie: response.headers["set-cookie"] as string };
+    const fixtureUser = async (name: string) => {
+      const id = randomUUID();
+      const sessionToken = randomUUID();
+      await pool.query("INSERT INTO users(id,name,email,password_hash) VALUES($1,$2,$3,'fixture-only')",
+        [id, name, `${name}-${suffix}@example.test`]);
+      await pool.query("INSERT INTO auth_sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+interval '1 hour')",
+        [tokenHash(sessionToken), id]);
+      userIds.push(id);
+      return { id, cookie: `p2play_session=${sessionToken}` };
     };
-    const owner = await signup("free-host");
-    const player = await signup("free-player");
+    const owner = await fixtureUser("free-host");
+    const player = await fixtureUser("free-player");
 
     const createdMachine = await app.inject({ method: "POST", url: "/host/machines", headers: { cookie: owner.cookie },
       payload: { name: `Free play host ${suffix}`, gpu: "NVIDIA RTX 4060", baseRateCoinUnitsPerHour: 2500 } });

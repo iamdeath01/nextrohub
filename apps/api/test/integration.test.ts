@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { buildServer } from "../src/server.js";
 import { configFromEnv } from "../src/config.js";
 import { assertIntegrationDatabaseIsolated, pool } from "../src/db.js";
+import { tokenHash } from "../src/security.js";
 import WebSocket from "ws";
 
 const integration = process.env.P2PLAY_INTEGRATION_DB === "1" ? test : test.skip;
@@ -31,7 +32,13 @@ integration("PostgreSQL coin-only public quotes, free own-PC sessions, rights ga
       return { user: response.json().user as { id: string }, cookie: response.headers["set-cookie"] as string };
     };
     const host = await register("host"); hostId = host.user.id;
-    const player = await register("player"); playerId = player.user.id;
+    const playerSessionToken = randomUUID();
+    playerId = randomUUID();
+    await pool.query("INSERT INTO users(id,name,email,password_hash) VALUES($1,'zero-balance player',$2,'fixture-only')",
+      [playerId, `player-${suffix}@example.test`]);
+    await pool.query("INSERT INTO auth_sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+interval '1 hour')",
+      [tokenHash(playerSessionToken), playerId]);
+    const player = { cookie: `p2play_session=${playerSessionToken}` };
     const machine = await app.inject({ method: "POST", url: "/host/machines", headers: { cookie: host.cookie },
       payload: { name: "Campus PC", gpu: "NVIDIA RTX 4060", baseRateCoinUnitsPerHour: 2500 } });
     assert.equal(machine.statusCode, 201, machine.body);
@@ -174,7 +181,8 @@ integration("PostgreSQL coin-only public quotes, free own-PC sessions, rights ga
     if (machineId) await pool.query("DELETE FROM machines WHERE id=$1", [machineId]);
     if (hostId || playerId) {
       await pool.query("DELETE FROM auth_sessions WHERE user_id=ANY($1::uuid[])", [[hostId, playerId].filter(Boolean)]);
-      await pool.query("DELETE FROM users WHERE id=ANY($1::uuid[])", [[hostId, playerId].filter(Boolean)]);
+      await pool.query(`DELETE FROM users u WHERE id=ANY($1::uuid[])
+        AND NOT EXISTS (SELECT 1 FROM coin_issuances i WHERE i.recipient_id=u.id)`, [[hostId, playerId].filter(Boolean)]);
     }
     await app.close();
   }

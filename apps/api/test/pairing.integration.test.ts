@@ -113,7 +113,6 @@ integration("pairing codes are owner-issued, short-lived, single-use, and blocke
     const userIds = [ownerId, otherId].filter(Boolean);
     if (userIds.length) {
       await pool.query("DELETE FROM auth_sessions WHERE user_id=ANY($1::uuid[])", [userIds]);
-      await pool.query("DELETE FROM users WHERE id=ANY($1::uuid[])", [userIds]);
     }
     await app.close();
   }
