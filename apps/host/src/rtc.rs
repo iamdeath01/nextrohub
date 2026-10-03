@@ -122,6 +122,13 @@ struct CaptureSurfaceSignature {
     output_canvas: (u32, u32),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureSurfaceChange {
+    SameWindowGeometry,
+    WindowReplacement,
+    Missing,
+}
+
 fn capture_surface_signature(
     hwnd_id: usize,
     client_size: (i32, i32),
@@ -143,11 +150,37 @@ fn capture_surface_signature(
     })
 }
 
-fn capture_surface_requires_recovery(
+fn capture_surface_change(
     initial: CaptureSurfaceSignature,
+    observed_hwnd_id: Option<usize>,
     observed: Option<CaptureSurfaceSignature>,
-) -> bool {
-    observed != Some(initial)
+) -> Option<CaptureSurfaceChange> {
+    let observed_hwnd_id = observed_hwnd_id.or_else(|| observed.map(|surface| surface.hwnd_id));
+    if let Some(hwnd_id) = observed_hwnd_id {
+        if hwnd_id != initial.hwnd_id {
+            return Some(CaptureSurfaceChange::WindowReplacement);
+        }
+    }
+    match observed {
+        Some(observed) if observed == initial => None,
+        Some(_) => Some(CaptureSurfaceChange::SameWindowGeometry),
+        None => Some(CaptureSurfaceChange::Missing),
+    }
+}
+
+fn capture_surface_recovery_grace(
+    change: CaptureSurfaceChange,
+    capture_elapsed: Duration,
+) -> Duration {
+    match change {
+        CaptureSurfaceChange::SameWindowGeometry if capture_elapsed < Duration::from_secs(30) => {
+            Duration::from_secs(12)
+        }
+        CaptureSurfaceChange::SameWindowGeometry | CaptureSurfaceChange::Missing => {
+            Duration::from_secs(5)
+        }
+        CaptureSurfaceChange::WindowReplacement => Duration::from_secs(1),
+    }
 }
 
 fn capture_surface_description(
@@ -248,8 +281,12 @@ mod host_ice_normalization_tests {
 
 #[cfg(test)]
 mod capture_surface_tests {
-    use super::{capture_surface_requires_recovery, capture_surface_signature};
+    use super::{
+        capture_surface_change, capture_surface_recovery_grace, capture_surface_signature,
+        CaptureSurfaceChange, CaptureSurfaceSignature,
+    };
     use crate::media::StreamProfile;
+    use std::time::Duration;
 
     #[test]
     fn re9_same_aspect_resize_keeps_the_same_pc_capture_canvas() {
@@ -258,7 +295,7 @@ mod capture_surface_tests {
 
         assert_eq!(initial.output_canvas, (1920, 1080));
         assert_eq!(resized.unwrap().output_canvas, initial.output_canvas);
-        assert!(!capture_surface_requires_recovery(initial, resized));
+        assert!(capture_surface_change(initial, Some(100), resized).is_none());
     }
 
     #[test]
@@ -268,21 +305,84 @@ mod capture_surface_tests {
 
         assert_eq!(initial.output_canvas, (1280, 720));
         assert_eq!(ultrawide.unwrap().output_canvas, (1280, 540));
-        assert!(capture_surface_requires_recovery(initial, ultrawide));
+        assert!(capture_surface_change(initial, Some(200), ultrawide).is_some());
     }
 
     #[test]
     fn missing_invalid_or_replaced_capture_surface_requires_recovery() {
         let initial = capture_surface_signature(300, (1920, 1080), StreamProfile::Pc).unwrap();
 
-        assert!(capture_surface_requires_recovery(initial, None));
+        assert!(capture_surface_change(initial, Some(300), None).is_some());
         assert!(capture_surface_signature(0, (1920, 1080), StreamProfile::Pc).is_none());
         assert!(capture_surface_signature(300, (0, 1080), StreamProfile::Pc).is_none());
         assert!(capture_surface_signature(300, (-1, 1080), StreamProfile::Pc).is_none());
 
         let replacement = capture_surface_signature(301, (1920, 1080), StreamProfile::Pc);
         assert_eq!(replacement.unwrap().output_canvas, initial.output_canvas);
-        assert!(capture_surface_requires_recovery(initial, replacement));
+        assert!(capture_surface_change(initial, Some(301), replacement).is_some());
+    }
+
+    #[test]
+    fn startup_same_window_geometry_change_gets_bounded_grace() {
+        let initial = capture_surface_signature(400, (1920, 1080), StreamProfile::Phone).unwrap();
+        let startup = capture_surface_signature(400, (2880, 1800), StreamProfile::Phone).unwrap();
+
+        assert_eq!(initial.output_canvas, (1280, 720));
+        assert_eq!(startup.output_canvas, (1152, 720));
+        assert_eq!(
+            capture_surface_change(initial, Some(400), Some(startup)),
+            Some(CaptureSurfaceChange::SameWindowGeometry)
+        );
+        assert_eq!(
+            capture_surface_recovery_grace(
+                CaptureSurfaceChange::SameWindowGeometry,
+                Duration::from_secs(29),
+            ),
+            Duration::from_secs(12)
+        );
+    }
+
+    #[test]
+    fn mature_same_window_geometry_change_gets_five_second_grace() {
+        assert_eq!(
+            capture_surface_recovery_grace(
+                CaptureSurfaceChange::SameWindowGeometry,
+                Duration::from_secs(30),
+            ),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn replaced_and_missing_surfaces_keep_short_safe_fallbacks() {
+        let initial = CaptureSurfaceSignature {
+            hwnd_id: 500,
+            output_canvas: (1920, 1080),
+        };
+        let replacement = CaptureSurfaceSignature {
+            hwnd_id: 501,
+            output_canvas: initial.output_canvas,
+        };
+
+        assert_eq!(
+            capture_surface_change(initial, Some(501), Some(replacement)),
+            Some(CaptureSurfaceChange::WindowReplacement)
+        );
+        assert_eq!(
+            capture_surface_recovery_grace(
+                CaptureSurfaceChange::WindowReplacement,
+                Duration::from_secs(1),
+            ),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            capture_surface_change(initial, None, None),
+            Some(CaptureSurfaceChange::Missing)
+        );
+        assert_eq!(
+            capture_surface_recovery_grace(CaptureSurfaceChange::Missing, Duration::from_secs(1),),
+            Duration::from_secs(5)
+        );
     }
 }
 
@@ -578,9 +678,10 @@ impl RtcSession {
         eprintln!("WebRTC {session_id}: window video and process audio started");
         let watch_id = session_id.to_owned();
         let initial_hwnd_id = hwnd as usize;
+        let capture_started_at = Instant::now();
         let capture_watch = tokio::spawn(async move {
             let mut poll = tokio::time::interval(Duration::from_millis(500));
-            let mut changed_since: Option<(bool, Instant)> = None;
+            let mut changed_since: Option<(CaptureSurfaceChange, Instant, Duration)> = None;
             let mut mismatch_logged = false;
             loop {
                 poll.tick().await;
@@ -595,11 +696,12 @@ impl RtcSession {
                     },
                     Ok(None) | Err(_) => (None, None, None),
                 };
-                if !capture_surface_requires_recovery(initial_surface, surface) {
+                let Some(change) = capture_surface_change(initial_surface, observed_hwnd, surface)
+                else {
                     changed_since = None;
                     mismatch_logged = false;
                     continue;
-                }
+                };
                 if !mismatch_logged {
                     eprintln!(
                         "WebRTC {watch_id}: capture surface mismatch; initial [{}], observed [{}]",
@@ -612,23 +714,21 @@ impl RtcSession {
                     );
                     mismatch_logged = true;
                 }
-                let unavailable = surface.is_none();
-                let since = match changed_since {
-                    Some((was_unavailable, since)) if was_unavailable == unavailable => since,
+                let (since, grace) = match changed_since {
+                    Some((previous_change, since, grace)) if previous_change == change => {
+                        (since, grace)
+                    }
                     _ => {
                         let since = Instant::now();
-                        changed_since = Some((unavailable, since));
-                        since
+                        let grace =
+                            capture_surface_recovery_grace(change, capture_started_at.elapsed());
+                        changed_since = Some((change, since, grace));
+                        (since, grace)
                     }
                 };
                 // FFmpeg's RTP sequence starts again when an encoder restarts.
                 // Recover through the existing relay keyframe/init path instead
                 // of restarting an encoder under the negotiated RTP stream.
-                let grace = if unavailable {
-                    Duration::from_secs(5)
-                } else {
-                    Duration::from_secs(1)
-                };
                 if since.elapsed() >= grace {
                     eprintln!(
                         "WebRTC {watch_id}: capture surface recovery after {} ms; initial [{}], observed [{}]",
