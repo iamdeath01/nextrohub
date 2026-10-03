@@ -52,7 +52,7 @@ buttons to add, edit or remove labeled keyboard and mouse buttons. Move buttons
 lets you place them where you want. Each game remembers its own layout.
 
 The Host download does not bundle FFmpeg. The optional winget package is GPL-3.0.
-Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-f7a68505fa822742.exe. If the
+Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-49029e556988d9d9.exe. If the
 app reports a missing filter, encoder, or NVIDIA device, use a Windows FFmpeg
 build containing all three required components and check again. Host
 logs are saved beside the per-user P2Playr Host configuration as host.log.
@@ -61,4 +61,4 @@ Protected or anti-cheat games, exclusive fullscreen, remote use, and publishers'
 licensing may prevent use. VALORANT is not supported. The process job is not a
 security sandbox; do not host untrusted games on an account with personal data.
 
-Release source: 0c8a711a4a1291c076467098e4e0edebdeb3de29-f7a68505fa822742
+Release source: db1f3d03ea6a83e9b76bdf669d1ff90ecdda7dc3-49029e556988d9d9
