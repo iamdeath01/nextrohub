@@ -111,6 +111,9 @@ integration("signup issues one automatic 100-coin grant and coin issuance reconc
     assert.equal(operatorReplay.replayed, true);
     const operatorCount = await pool.query("SELECT count(*)::integer AS count FROM coin_issuances WHERE idempotency_key=$1", [operatorRequest.idempotencyKey]);
     assert.equal(operatorCount.rows[0].count, 1, "operator helper replays the exact issuance without duplicating it");
+    const operatorRecord = await pool.query("SELECT units,source FROM coin_issuances WHERE id=$1", [operatorIssue.issuanceId]);
+    assert.equal(Number(operatorRecord.rows[0].units), 999_900);
+    assert.equal(operatorRecord.rows[0].source, "operator");
 
     await assert.rejects(pool.query("UPDATE coin_issuances SET reason=reason WHERE id=$1", [operatorIssue.issuanceId]), /append only/);
     await assert.rejects(pool.query("DELETE FROM coin_issuances WHERE id=$1", [operatorIssue.issuanceId]), /append only/);
@@ -118,8 +121,8 @@ integration("signup issues one automatic 100-coin grant and coin issuance reconc
     const reconciliation = await app.inject({ method: "GET", url: "/admin/coins/reconciliation", headers: { "x-admin-token": adminToken } });
     assert.equal(reconciliation.statusCode, 200, reconciliation.body);
     assert.equal(reconciliation.json().pilotSeedCoinUnits, 300_000);
-    assert.equal(reconciliation.json().issuedCoinUnits,
-      999_900 + Number((await pool.query("SELECT coalesce(sum(units),0)::bigint AS units FROM coin_issuances WHERE source='signup'")).rows[0].units));
+    const allIssuances = await pool.query("SELECT coalesce(sum(units),0)::bigint AS units FROM coin_issuances");
+    assert.equal(reconciliation.json().issuedCoinUnits, Number(allIssuances.rows[0].units));
     assert.equal(reconciliation.json().seedCoinUnits, reconciliation.json().pilotSeedCoinUnits + reconciliation.json().issuedCoinUnits);
     assert.equal(reconciliation.json().reconciles, true);
   } finally {
