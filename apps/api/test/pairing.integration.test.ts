@@ -10,7 +10,7 @@ const integration = process.env.P2PLAY_INTEGRATION_DB === "1" ? test : test.skip
 
 integration("pairing codes are owner-issued, short-lived, single-use, and blocked during a live reservation", async () => {
   await assertIntegrationDatabaseIsolated();
-  const app = await buildServer(configFromEnv({ ...process.env, NODE_ENV: "test", ADMIN_TOKEN: "pair-test-admin" }));
+  const app = await buildServer(configFromEnv({ ...process.env, NODE_ENV: "test", FREE_PLAY_ENABLED: "false", ADMIN_TOKEN: "pair-test-admin" }));
   const suffix = randomUUID().slice(0, 8);
   const gameId = randomUUID();
   let ownerId = "", otherId = "", machineId = "", sessionId = "";

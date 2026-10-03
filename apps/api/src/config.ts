@@ -4,6 +4,7 @@ export interface Config {
   webOrigin: string;
   secureCookies: boolean;
   mockPayments: boolean;
+  freePlayEnabled: boolean;
   razorpayKeyId: string;
   razorpayKeySecret: string;
   razorpayWebhookSecret: string;
@@ -29,6 +30,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
     webOrigin: env.WEB_ORIGIN ?? "http://localhost:3000",
     secureCookies: env.NODE_ENV === "production",
     mockPayments,
+    freePlayEnabled: env.FREE_PLAY_ENABLED === "true",
     razorpayKeyId: env.RAZORPAY_KEY_ID ?? "",
     razorpayKeySecret: env.RAZORPAY_KEY_SECRET ?? "",
     razorpayWebhookSecret: env.RAZORPAY_WEBHOOK_SECRET ?? "",

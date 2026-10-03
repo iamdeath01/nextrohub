@@ -10,7 +10,7 @@ const integration = process.env.P2PLAY_INTEGRATION_DB === "1" ? test : test.skip
 
 integration("PostgreSQL coin-only public quotes, free own-PC sessions, rights gates, and WebSocket lifecycle", async () => {
   await assertIntegrationDatabaseIsolated();
-  const config = configFromEnv({ ...process.env, NODE_ENV: "test", MOCK_PAYMENTS: "true", PLAYER_RECONNECT_GRACE_MS: "100",
+  const config = configFromEnv({ ...process.env, NODE_ENV: "test", MOCK_PAYMENTS: "true", FREE_PLAY_ENABLED: "false", PLAYER_RECONNECT_GRACE_MS: "100",
     CLOUDFLARE_TURN_KEY_ID: "", CLOUDFLARE_TURN_API_TOKEN: "" });
   const app = await buildServer(config);
   await app.listen({ host: "127.0.0.1", port: 0 });

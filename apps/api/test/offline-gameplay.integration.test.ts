@@ -9,7 +9,7 @@ const integration = process.env.P2PLAY_INTEGRATION_DB === "1" ? test : test.skip
 
 integration("offline policy governs personal import, library classification, and direct-ID reservation", async () => {
   await assertIntegrationDatabaseIsolated();
-  const app = await buildServer(configFromEnv({ ...process.env, NODE_ENV: "test", MOCK_PAYMENTS: "true" }));
+  const app = await buildServer(configFromEnv({ ...process.env, NODE_ENV: "test", MOCK_PAYMENTS: "true", FREE_PLAY_ENABLED: "false" }));
   const suffix = randomUUID().slice(0, 8);
   let ownerId = "", machineId = "";
   const gameIds: string[] = [];

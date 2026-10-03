@@ -54,6 +54,7 @@ export type Host = {
   latencyMs?: number | null;
   connectionQuality?: string;
   personalFree: boolean;
+  launchFree?: boolean;
 };
 
 export type Session = {

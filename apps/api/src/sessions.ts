@@ -156,9 +156,11 @@ export class SessionService {
       const referencePrice = installation.reference_price_coin_units === null ? null : Number(installation.reference_price_coin_units);
       const measuredDemand = Number(demand.rows[0].n);
       const availableSuppliers = Number(suppliers.rows[0].n);
-      const components = ownComputer ? {
+      const launchFree = ownComputer || this.config.freePlayEnabled;
+      const effectiveReferencePrice = launchFree ? 0 : referencePrice;
+      const components = launchFree ? {
         rateCoinUnitsPerHour: 0, baseRateCoinUnitsPerHour: 0, gameValueMultiplierBps: 10000,
-        demandMultiplierBps: 10000, demandReservations15m: measuredDemand
+        demandMultiplierBps: 10000, demandReservations15m: 0
       } : coinPricePerHour(Number(installation.base_rate_coin_units_per_hour), referencePrice, measuredDemand, availableSuppliers);
       const prepay = prepaidCoinUnits(components.rateCoinUnitsPerHour, minutes);
       await client.query(`INSERT INTO sessions(id,player_id,machine_id,installation_id,game_id,status,reserved_minutes,
@@ -168,10 +170,10 @@ export class SessionService {
         platform_fee_basis_points,reservation_expires_at)
         VALUES($1,$2,$3,$4,$5,'reserved',$6,0,0,'COIN',$7,$8,$9,$10,$11,$12,$13,$14,$15,now()+interval '5 minutes')`,
         [sessionId, playerId, installation.machine_id, installationId, installation.game_id, minutes,
-          components.rateCoinUnitsPerHour, components.baseRateCoinUnitsPerHour, referencePrice, prepay,
+          components.rateCoinUnitsPerHour, components.baseRateCoinUnitsPerHour, effectiveReferencePrice, prepay,
           components.gameValueMultiplierBps, components.demandMultiplierBps,
           components.demandReservations15m, HOST_SHARE_BASIS_POINTS, PLATFORM_FEE_BASIS_POINTS]);
-      return { ...components, referencePriceCoinUnits: referencePrice };
+      return { ...components, referencePriceCoinUnits: effectiveReferencePrice };
     });
     const session = (await this.get(sessionId))!;
     this.onChanged(session);
@@ -269,6 +271,26 @@ export class SessionService {
       const decision = paymentConfirmationDecision(row.payment_id, paymentId, row.status, expired);
       if (decision === "replay") return { changed: false, expired: false };
       if (decision === "conflict") throw new AppError(409, "Session already has a different payment or is not awaiting payment");
+      if (row.provider === "free") {
+        const current = await client.query(`SELECT i.enabled,m.owner_id,m.personal_only AS machine_personal_only,
+            m.hosting_enabled,m.last_seen,g.rights_status,g.personal_only,g.shared_free,g.community_published,
+            g.gameplay_mode,g.library_hidden,g.created_by AS game_owner_id,
+            EXISTS(SELECT 1 FROM sessions busy WHERE busy.machine_id=s.machine_id AND busy.id<>s.id
+              AND busy.status=ANY($2::text[])) AS occupied
+          FROM sessions s JOIN installations i ON i.id=s.installation_id AND i.game_id=s.game_id
+          JOIN machines m ON m.id=s.machine_id JOIN games g ON g.id=s.game_id
+          WHERE s.id=$1 FOR UPDATE OF i,m,g`, [sessionId,
+          ["reserved", "payment_confirmed", "host_connected", "game_launched", "player_connected", "active"]]);
+        const access = current.rows[0];
+        const blocked = !access ? "This title is no longer available for this reservation" : reservationBlock({
+          ownerId: access.owner_id, rightsStatus: access.rights_status, gameOwnerId: access.game_owner_id,
+          personalOnly: access.personal_only, sharedFree: access.shared_free, communityPublished: access.community_published,
+          machinePersonalOnly: access.machine_personal_only, gameplayMode: access.gameplay_mode,
+          libraryHidden: access.library_hidden, installationEnabled: access.enabled, hostingEnabled: access.hosting_enabled,
+          lastSeen: access.last_seen ? new Date(access.last_seen) : null, occupied: access.occupied
+        }, row.player_id);
+        if (blocked) throw new AppError(409, `Game is no longer available: ${blocked}`);
+      }
       await client.query(`UPDATE sessions SET payment_id=$2,status=$3,updated_at=now(),
         startup_expires_at=CASE WHEN currency_code='COIN' AND NOT $7 THEN now()+interval '4 minutes' ELSE startup_expires_at END,
         charge_amount_paise=$4,refund_amount_paise=$5,host_earnings_paise=$4,settlement_status=$6

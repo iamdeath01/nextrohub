@@ -1,6 +1,7 @@
 export type PlatformPaymentConfig = {
   coinScale: number;
   coinsEnabled: boolean;
+  freePlayEnabled?: boolean;
 };
 
 export type CheckoutOptions = {

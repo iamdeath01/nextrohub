@@ -40,6 +40,10 @@ test("owner can play a community-published game for free", () => {
   assert.equal(isFreeSession(game({ communityPublished: true }), host({ personalFree: true })), true);
 });
 
+test("launch-free community hosts are free for any player", () => {
+  assert.equal(isFreeSession(game({ communityPublished: true }), host({ launchFree: true })), true);
+});
+
 test("legacy private, shared-free, and demo-free sessions remain free", () => {
   assert.equal(isPrivateGame(game({ personalOnly: true })), true);
   assert.equal(isFreeSession(game({ personalOnly: true }), host()), true);

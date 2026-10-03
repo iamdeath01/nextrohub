@@ -11,7 +11,7 @@ const integration = process.env.P2PLAY_INTEGRATION_DB === "1" ? test : test.skip
 integration("coin grants, transfers, reservation spending and usage settlement are atomic", async () => {
   await assertIntegrationDatabaseIsolated();
   const adminToken = `coin-test-${randomUUID()}`;
-  const config = configFromEnv({ ...process.env, NODE_ENV: "test", MOCK_PAYMENTS: "true", ADMIN_TOKEN: adminToken });
+  const config = configFromEnv({ ...process.env, NODE_ENV: "test", MOCK_PAYMENTS: "true", FREE_PLAY_ENABLED: "false", ADMIN_TOKEN: adminToken });
   const app = await buildServer(config);
   const suffix = randomUUID().slice(0, 8);
   const users: string[] = [];

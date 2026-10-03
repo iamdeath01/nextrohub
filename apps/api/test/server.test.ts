@@ -47,7 +47,7 @@ test("production responses add HSTS without broad subdomain scope", async () => 
   }
 });
 
-test("platform config is coin-only regardless of gateway configuration", async () => {
+test("platform config reports free-play mode and keeps coin-only defaults", async () => {
   const fetchConfig = async (env: NodeJS.ProcessEnv) => {
     const app = await buildServer(configFromEnv(env));
     try {
@@ -57,25 +57,26 @@ test("platform config is coin-only regardless of gateway configuration", async (
     } finally { await app.close(); }
   };
   assert.deepEqual(await fetchConfig({ NODE_ENV: "production" }), {
-    currency: "COIN", coinScale: 100, coinsEnabled: true, cashCheckoutEnabled: false,
+    currency: "COIN", coinScale: 100, coinsEnabled: true, freePlayEnabled: false, cashCheckoutEnabled: false,
     starterCoinUnits: 3000, starterInviteRequired: true, gameplayMode: "offline", sharedDesktop: true,
     independentDesktop: false, hostShareBasisPoints: 9000, platformFeeBasisPoints: 1000
   });
   assert.deepEqual(await fetchConfig({ NODE_ENV: "production", RAZORPAY_KEY_ID: "rzp_test_not_live", RAZORPAY_KEY_SECRET: "test-secret" }), {
-    currency: "COIN", coinScale: 100, coinsEnabled: true, cashCheckoutEnabled: false,
+    currency: "COIN", coinScale: 100, coinsEnabled: true, freePlayEnabled: false, cashCheckoutEnabled: false,
     starterCoinUnits: 3000, starterInviteRequired: true, gameplayMode: "offline", sharedDesktop: true,
     independentDesktop: false, hostShareBasisPoints: 9000, platformFeeBasisPoints: 1000
   });
   const configured = await fetchConfig({ NODE_ENV: "production", RAZORPAY_KEY_ID: "rzp_live_testkey", RAZORPAY_KEY_SECRET: "configured-secret" });
-  assert.deepEqual(configured, { currency: "COIN", coinScale: 100, coinsEnabled: true, cashCheckoutEnabled: false,
+  assert.deepEqual(configured, { currency: "COIN", coinScale: 100, coinsEnabled: true, freePlayEnabled: false, cashCheckoutEnabled: false,
     starterCoinUnits: 3000, starterInviteRequired: true, gameplayMode: "offline", sharedDesktop: true,
     independentDesktop: false, hostShareBasisPoints: 9000, platformFeeBasisPoints: 1000 });
   assert.ok(!JSON.stringify(configured).includes("configured-secret"));
   assert.deepEqual(await fetchConfig({ NODE_ENV: "test", MOCK_PAYMENTS: "true" }), {
-    currency: "COIN", coinScale: 100, coinsEnabled: true, cashCheckoutEnabled: false,
+    currency: "COIN", coinScale: 100, coinsEnabled: true, freePlayEnabled: false, cashCheckoutEnabled: false,
     starterCoinUnits: 3000, starterInviteRequired: true, gameplayMode: "offline", sharedDesktop: true,
     independentDesktop: false, hostShareBasisPoints: 9000, platformFeeBasisPoints: 1000
   });
+  assert.equal((await fetchConfig({ NODE_ENV: "production", FREE_PLAY_ENABLED: "true" })).freePlayEnabled, true);
 });
 
 test("legacy cash verification and mock checkout are rejected", async () => {

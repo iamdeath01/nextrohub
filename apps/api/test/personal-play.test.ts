@@ -11,7 +11,7 @@ const integration = process.env.P2PLAY_INTEGRATION_DB === "1" ? test : test.skip
 integration("owner-only game stays hidden, reserves free and rejects other accounts", async () => {
   await assertIntegrationDatabaseIsolated();
   const adminToken = `personal-test-${randomUUID()}`;
-  const app = await buildServer(configFromEnv({ ...process.env, NODE_ENV: "test", MOCK_PAYMENTS: "true", ADMIN_TOKEN: adminToken }));
+  const app = await buildServer(configFromEnv({ ...process.env, NODE_ENV: "test", MOCK_PAYMENTS: "true", FREE_PLAY_ENABLED: "false", ADMIN_TOKEN: adminToken }));
   const suffix = randomUUID().slice(0, 8);
   let ownerId = "", strangerId = "", machineId = "", gameId = "", valorantId = "", sessionId = "";
   try {

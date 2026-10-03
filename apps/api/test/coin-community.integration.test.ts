@@ -11,7 +11,7 @@ const integration = process.env.P2PLAY_INTEGRATION_DB === "1" ? test : test.skip
 integration("community publication keeps personal titles private until owner approval and charges nonowners", async () => {
   await assertIntegrationDatabaseIsolated();
   const adminToken = `community-test-${randomUUID()}`;
-  const config = configFromEnv({ ...process.env, NODE_ENV: "test", MOCK_PAYMENTS: "true", ADMIN_TOKEN: adminToken });
+  const config = configFromEnv({ ...process.env, NODE_ENV: "test", MOCK_PAYMENTS: "true", FREE_PLAY_ENABLED: "false", ADMIN_TOKEN: adminToken });
   const app = await buildServer(config);
   const suffix = randomUUID().slice(0, 8);
   const userIds: string[] = [];
