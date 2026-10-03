@@ -115,7 +115,18 @@ impl GameProcess {
         let working_dir = executable
             .parent()
             .context("Executable has no parent directory")?;
-        let display_profile = crate::display_profile::DisplayProfileGuard::prepare(&executable)?;
+        let is_sims4_target = crate::display_profile::DisplayProfileGuard::is_sims4_target(
+            &executable,
+            launch_strategy,
+            install_root,
+        );
+        let sims4_already_running = is_sims4_target && process_name_is_running("TS4_x64.exe")?;
+        let display_profile = crate::display_profile::DisplayProfileGuard::prepare(
+            &executable,
+            launch_strategy,
+            install_root,
+            sims4_already_running,
+        )?;
         match &launch_strategy.method {
             LaunchMethod::CustomExe => {}
             LaunchMethod::SteamApp {
@@ -887,6 +898,39 @@ fn process_creation_time(process: HANDLE) -> Option<u64> {
 fn process_is_running(process: HANDLE) -> bool {
     let mut exit_code = 0;
     unsafe { GetExitCodeProcess(process, &mut exit_code) != 0 && exit_code == 259 }
+}
+
+fn process_name_is_running(name: &str) -> Result<bool> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot.is_null() || snapshot as isize == -1 {
+        bail!("Cannot verify whether The Sims 4 is already running; display settings were not changed");
+    }
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    if unsafe { Process32FirstW(snapshot, &mut entry) } == 0 {
+        unsafe { CloseHandle(snapshot) };
+        bail!("Cannot verify whether The Sims 4 is already running; display settings were not changed");
+    }
+    let mut running = false;
+    loop {
+        let end = entry
+            .szExeFile
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let image = OsString::from_wide(&entry.szExeFile[..end]);
+        if image.to_string_lossy().eq_ignore_ascii_case(name) {
+            running = true;
+            break;
+        }
+        if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
+            break;
+        }
+    }
+    unsafe { CloseHandle(snapshot) };
+    Ok(running)
 }
 
 fn process_ids_by_name(name: &str) -> HashMap<u32, u64> {

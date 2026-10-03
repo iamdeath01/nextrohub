@@ -21,7 +21,7 @@ export const quickButtonIds: readonly QuickButton[] = ["Y", "X", "B", "A"];
 
 export function defaultQuickButtons(gameTitle: string): QuickButton[] {
   if (/valorant/i.test(gameTitle)) return ["X", "Y"];
-  if (/resident evil requiem|\bre9\b/i.test(gameTitle)) return ["Y", "B", "A"];
+  if (/resident evil requiem|\bre9\b|pragmata/i.test(gameTitle)) return ["Y", "B", "A"];
   return ["Y", "B"];
 }
 
@@ -46,7 +46,7 @@ export function defaultBindings(gameTitle: string): TouchBindings {
     LB: "KeyQ", RB: "KeyE", LT: "MouseRight", RT: "MouseLeft",
     Select: "Tab", Start: "Enter",
   };
-  if (/resident evil requiem|\bre9\b/i.test(gameTitle)) {
+  if (/resident evil requiem|\bre9\b|pragmata/i.test(gameTitle)) {
     bindings.A = "Enter";
     bindings.Y = "KeyF";
   }

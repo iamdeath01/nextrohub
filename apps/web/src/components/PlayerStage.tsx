@@ -838,7 +838,12 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
           let message: Signal;
           try { message = JSON.parse(event.data) as Signal; } catch { return; }
           if (message.sessionId && message.sessionId !== sessionId) return;
-          if (message.type === "transport_failed") { fallbackToRelay("Direct stream is unavailable on this network; switching to relay."); return; }
+          if (message.type === "transport_failed") {
+            fallbackToRelay(message.payload?.reason === "game_capture_surface_changed"
+              ? "The game changed its window or resolution; recovering video through relay."
+              : "Direct stream is unavailable on this network; switching to relay.");
+            return;
+          }
           if (message.type === "input_warning") { warnInputOverflow(); return; }
           if (message.type === "answer" && typeof message.payload?.sdp === "string") {
             try {

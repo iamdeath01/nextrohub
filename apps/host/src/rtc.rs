@@ -1,10 +1,11 @@
 use crate::input::{InputEvent, InputQueueResult, InputWorker};
-use crate::media::{Media, StreamProfile};
+use crate::media::{current_client_size, Media, StreamProfile};
+use crate::window_target::GameWindowTarget;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
@@ -64,6 +65,7 @@ pub struct RtcSession {
     peer: Arc<RTCPeerConnection>,
     media: Media,
     _input: InputWorker,
+    capture_watch: tokio::task::JoinHandle<()>,
 }
 
 impl RtcSession {
@@ -186,7 +188,10 @@ impl RtcSession {
             });
         }
 
-        let input = InputWorker::start(pid, hwnd);
+        let target = GameWindowTarget::new(pid, hwnd)?;
+        let hwnd = target.current();
+        let initial_surface = (hwnd as usize, current_client_size(hwnd)?);
+        let input = InputWorker::start_scoped(target.clone());
         let input_queue = input.queue();
         let release_flag = input.release_requested.clone();
         let stop_tx = session_stop.clone();
@@ -349,11 +354,55 @@ impl RtcSession {
         .await?;
         log_answer_timing(session_id, "media_start_complete", answer_started);
         eprintln!("WebRTC {session_id}: window video and process audio started");
+        let watch_id = session_id.to_owned();
+        let capture_watch = tokio::spawn(async move {
+            let mut poll = tokio::time::interval(Duration::from_millis(500));
+            let mut changed_since: Option<Instant> = None;
+            loop {
+                poll.tick().await;
+                let surface = match target.refresh() {
+                    Ok(Some(window)) => current_client_size(window)
+                        .ok()
+                        .map(|size| (window as usize, size)),
+                    Ok(None) => None,
+                    Err(error) => {
+                        eprintln!("WebRTC {watch_id}: tracked game ended: {error:#}");
+                        let _ = session_stop.send("host_fault".into());
+                        break;
+                    }
+                };
+                if surface == Some(initial_surface) {
+                    changed_since = None;
+                    continue;
+                }
+                let since = changed_since.get_or_insert_with(Instant::now);
+                // FFmpeg's RTP sequence starts again when an encoder restarts.
+                // Recover through the existing relay keyframe/init path instead
+                // of restarting an encoder under the negotiated RTP stream.
+                let grace = if surface.is_some() {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(5)
+                };
+                if since.elapsed() >= grace {
+                    eprintln!(
+                        "WebRTC {watch_id}: game capture surface changed; recovering through relay"
+                    );
+                    let _ = outgoing.send(Envelope::new(
+                        "transport_failed",
+                        &watch_id,
+                        json!({"reason":"game_capture_surface_changed"}),
+                    ));
+                    break;
+                }
+            }
+        });
         Ok((
             Self {
                 peer,
                 media,
                 _input: input,
+                capture_watch,
             },
             sdp,
         ))
@@ -393,8 +442,15 @@ impl RtcSession {
     }
 
     pub async fn stop(mut self) {
+        self.capture_watch.abort();
         self.media.stop();
         let _ = self.peer.close().await;
+    }
+}
+
+impl Drop for RtcSession {
+    fn drop(&mut self) {
+        self.capture_watch.abort();
     }
 }
 

@@ -64,6 +64,19 @@ test("RE9 visible phone buttons retain F interact and provide Enter confirm plus
   assert.deepEqual([saved.Y, saved.B, saved.A], ["KeyG", "KeyH", "KeyJ"]);
 });
 
+test("PRAGMATA phone controls use the RE Engine confirm, back, and custom-binding profile", () => {
+  const bindings = defaultBindings("PRAGMATA");
+  assert.deepEqual(defaultQuickButtons("PRAGMATA"), ["Y", "B", "A"]);
+  for (const [button, expectedKey] of [["Y", "KeyF"], ["B", "Escape"], ["A", "Enter"]]) {
+    const buttons = Array(17).fill(0);
+    buttons[buttonIndex[button]] = 1;
+    assert.deepEqual([...mappedInput([], buttons, bindings, "mouse").keys], [expectedKey], `${button} should send ${expectedKey}`);
+  }
+
+  const saved = normalizedBindings("PRAGMATA", { Y: "KeyG", B: "KeyH", A: "KeyJ" });
+  assert.deepEqual([saved.Y, saved.B, saved.A], ["KeyG", "KeyH", "KeyJ"]);
+});
+
 test("Valorant starts with common touch bindings while RE9 defaults stay intact", () => {
   const valorant = defaultBindings("Valorant");
   assert.equal(valorant.leftUp, "KeyW");
