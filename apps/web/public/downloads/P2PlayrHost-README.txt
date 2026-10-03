@@ -44,7 +44,7 @@ RE9 has a backed-up, reversible display profile. Fit preserves the whole
 game picture; optional Fill crops its edges. Touch bindings are editable.
 
 The Host download does not bundle FFmpeg. The optional winget package is GPL-3.0.
-Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-99c2f9776dc17aff.exe. If the
+Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-a99caf1cc6de549d.exe. If the
 app reports a missing filter, encoder, or NVIDIA device, use a Windows FFmpeg
 build containing all three required components and check again. Host
 logs are saved beside the per-user P2Playr Host configuration as host.log.
@@ -53,4 +53,4 @@ Protected or anti-cheat games, exclusive fullscreen, remote use, and publishers'
 licensing may prevent use. VALORANT is not supported. The process job is not a
 security sandbox; do not host untrusted games on an account with personal data.
 
-Release source: 27503b0b0ed005a311b7989f8b8cf52f1e7278eb-99c2f9776dc17aff
+Release source: d464174da18572fb98877db7791ae360b4b1df04-a99caf1cc6de549d
