@@ -1013,24 +1013,24 @@ unsafe fn set_advanced_visible(visible: bool) {
 
 unsafe fn reposition_advanced_layout(visible: bool) {
     let offset = if visible { 32 } else { 0 };
-    for (id, base_y) in [
-        (ID_OFFLINE_CONFIRM, 418),
-        (ID_ADD_GAME, 456),
-        (ID_ADVANCED, 456),
-        (ID_USE_CUSTOM, 456),
-        (ID_GAMES_SAVED_LABEL, 497),
-        (ID_INSTALLED, 526),
-        (ID_TEST, 615),
-        (ID_CHECK_PC, 615),
-        (ID_INSTALL_FFMPEG, 615),
-        (ID_ENABLE, 615),
-        (ID_STOP, 615),
-        (ID_STATUS_LABEL, 663),
-        (ID_STATUS, 661),
-        (ID_RUN_BACKGROUND, 661),
-        (ID_DESKTOP_NOTICE, 738),
+    for (id, x, base_y) in [
+        (ID_OFFLINE_CONFIRM, 24, 418),
+        (ID_ADD_GAME, 24, 456),
+        (ID_ADVANCED, 247, 456),
+        (ID_USE_CUSTOM, 430, 456),
+        (ID_GAMES_SAVED_LABEL, 24, 497),
+        (ID_INSTALLED, 24, 526),
+        (ID_TEST, 24, 615),
+        (ID_CHECK_PC, 172, 615),
+        (ID_INSTALL_FFMPEG, 315, 615),
+        (ID_ENABLE, 463, 615),
+        (ID_STOP, 616, 615),
+        (ID_STATUS_LABEL, 24, 663),
+        (ID_STATUS, 92, 661),
+        (ID_RUN_BACKGROUND, 620, 661),
+        (ID_DESKTOP_NOTICE, 24, 738),
     ] {
-        move_control_to_y(id, base_y + offset);
+        move_control(id, x, base_y + offset);
     }
 
     let Some(hwnd) = state_mut().map(|state| state.hwnd) else {
@@ -1056,12 +1056,12 @@ unsafe fn reposition_advanced_layout(visible: bool) {
     );
 }
 
-unsafe fn move_control_to_y(id: i32, y: i32) {
+unsafe fn move_control(id: i32, x: i32, y: i32) {
     if let Some(control) = state_mut().and_then(|state| state.controls.get(&id).copied()) {
         SetWindowPos(
             control,
             std::ptr::null_mut(),
-            0,
+            scale(x),
             scale(y),
             0,
             0,
@@ -1151,17 +1151,16 @@ unsafe fn select_detected_game() {
     }
     clear_offline_confirmation();
     set_field(ID_TITLE, &title);
-    clear_field(ID_EXECUTABLE);
-    let suggested_hint = suggested_exe
-        .as_ref()
-        .and_then(|exe| exe.file_name())
-        .map(|name| {
-            format!(
-                " Manifest suggests {}; confirm it is the actual game process.",
-                name.to_string_lossy()
-            )
-        })
-        .unwrap_or_default();
+    let executable_hint = if let Some(exe) = &suggested_exe {
+        set_field(ID_EXECUTABLE, &exe.to_string_lossy());
+        format!(
+            " Suggested executable {} is selected; use Choose .exe to change it.",
+            exe.file_name().unwrap_or_default().to_string_lossy()
+        )
+    } else {
+        clear_field(ID_EXECUTABLE);
+        " Choose the game's exact .exe using Choose .exe.".to_owned()
+    };
     let strategy_hint = match &launch_strategy.method {
         config::LaunchMethod::SteamApp { app_id, .. } => {
             format!("Steam App ID {app_id}; sign in through Steam as usual")
@@ -1175,7 +1174,9 @@ unsafe fn select_detected_game() {
         config::LaunchMethod::CustomExe => "Custom EXE launch".into(),
     };
     update_custom_launch_button();
-    set_status(&format!("{store} · {strategy_hint}. Choose the exact game .exe; discovery does not mean the game is tested.{suggested_hint}"));
+    set_status(&format!(
+        "{store} · {strategy_hint}.{executable_hint} Discovery does not mean the game is tested."
+    ));
 }
 
 fn reset_custom_import_selection(
