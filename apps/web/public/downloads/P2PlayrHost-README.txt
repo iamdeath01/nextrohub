@@ -62,7 +62,7 @@ someone plays needs a separate gaming computer or a supported isolated gaming
 session with its own graphics and input; hiding the Host app does not create it.
 
 The Host download does not bundle FFmpeg. The optional winget package is GPL-3.0.
-Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-2f348ee590b7017c.exe. If the
+Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-b6b39dd59ea93466.exe. If the
 app reports a missing filter, encoder, or NVIDIA device, use a Windows FFmpeg
 build containing all three required components and check again. Host
 logs are saved beside the per-user P2Playr Host configuration as host.log.
@@ -71,4 +71,4 @@ Protected or anti-cheat games, exclusive fullscreen, remote use, and publishers'
 licensing may prevent use. VALORANT is not supported. The process job is not a
 security sandbox; do not host untrusted games on an account with personal data.
 
-Release source: c457b3c8e96a92d11c312b2ce194fd9b90d7195c-2f348ee590b7017c
+Release source: aac064ed18aff00723b5c1cfc0e4cbaf2e03f653-b6b39dd59ea93466
