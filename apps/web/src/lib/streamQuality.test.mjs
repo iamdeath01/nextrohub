@@ -16,3 +16,10 @@ test("quality selection falls back safely on unavailable or invalid local storag
   assert.equal(readStreamQualityPreference({ getItem() { return "clear"; } }), "clear");
   assert.equal(readStreamQualityPreference({ getItem() { return "injected"; } }), "auto");
 });
+
+test("fractional RTCStats intervals are sent as whole milliseconds for host compatibility", () => {
+  const feedback = streamQualityFeedback({ bitrateMbps: 4.8, packetLoss: 0 }, "clear", 1999.750244140625);
+  assert.equal(feedback.sampleMs, 2000);
+  assert.equal(Number.isInteger(feedback.sampleMs), true);
+  assert.equal(streamQualityFeedback({ bitrateMbps: 5 }, "clear", 499.99), null);
+});

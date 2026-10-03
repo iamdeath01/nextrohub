@@ -72,7 +72,10 @@ impl StreamFeedback {
             buffer_ms: bounded_number(object.get("bufferMs"), 0.0, 60_000.0),
             min_buffer_ms: bounded_number(object.get("minBufferMs"), 0.0, 60_000.0),
             received_mbps: bounded_number(object.get("receivedMbps"), 0.0, 100.0),
-            sample_ms: bounded_integer(object.get("sampleMs"), 1, 60_000),
+            // RTCStats timestamps are fractional milliseconds. Accept older
+            // browsers' fractional intervals as well as the rounded wire form.
+            sample_ms: bounded_number(object.get("sampleMs"), 1.0, 60_000.0)
+                .map(|milliseconds| milliseconds.round() as u32),
         })
     }
 }
@@ -513,6 +516,42 @@ mod tests {
         assert_eq!(parsed.rtt_ms, Some(80.0));
         assert_eq!(parsed.received_mbps, None);
         assert!(StreamFeedback::from_value(&json!({ "preference": "unknown" })).is_none());
+    }
+
+    #[test]
+    fn fractional_browser_intervals_allow_recovery_after_a_quality_reduction() {
+        let start = Instant::now();
+        let mut controller = QualityController::new(5, 2, 9);
+        let mut browser = json!({
+            "preference": "clear", "packetLossPct": 2.2, "jitterMs": 3.0,
+            "rttMs": 1.0, "decodeMs": 1.2, "droppedFrames": 0,
+            "bufferMs": 125.0, "minBufferMs": 15.0,
+            "receivedMbps": 4.7, "sampleMs": 1999.750244140625
+        });
+        let bad = StreamFeedback::from_value(&browser).unwrap();
+        assert_eq!(bad.sample_ms, Some(2000));
+        assert_eq!(
+            controller.observe(Some(&bad), start).bitrate_change,
+            Some(4)
+        );
+        browser["packetLossPct"] = json!(0.0);
+        for index in 0..8 {
+            browser["sampleMs"] = json!(2000.125 + index as f64 * 0.025);
+            let healthy = StreamFeedback::from_value(&browser).unwrap();
+            let action =
+                controller.observe(Some(&healthy), start + Duration::from_secs(31 + index * 2));
+            assert_eq!(
+                action.bitrate_change,
+                if index == 7 { Some(5) } else { None }
+            );
+        }
+        for invalid in [json!(0.5), json!(60000.1), json!("2000")] {
+            browser["sampleMs"] = invalid;
+            assert_eq!(
+                StreamFeedback::from_value(&browser).unwrap().sample_ms,
+                None
+            );
+        }
     }
 
     #[test]

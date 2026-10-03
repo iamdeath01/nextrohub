@@ -43,7 +43,7 @@ export function streamQualityFeedback(metrics: StreamQualityMeasurements, prefer
     if (typeof value === "number" && Number.isFinite(value) && value >= 0) fields[wire] = value;
   }
   if (!("receivedMbps" in fields)) return null;
-  return { type: "quality_feedback", preference, sampleMs, ...fields };
+  return { type: "quality_feedback", preference, sampleMs: Math.round(sampleMs), ...fields };
 }
 
 export function readStreamQualityPreference(storage: Pick<Storage, "getItem">): StreamQualityPreference {
