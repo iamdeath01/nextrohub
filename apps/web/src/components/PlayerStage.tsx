@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
-import { AlertCircle, ArrowLeft, Check, Coins, Gamepad2, Info, LoaderCircle, Maximize2, MousePointer2, Radio, RotateCw, Settings2, Signal, Volume2, WifiOff, X } from "lucide-react";
+import { AlertCircle, ArrowLeft, Check, Coins, Gamepad2, Info, LoaderCircle, Maximize2, Minimize2, MousePointer2, Radio, RotateCw, Settings2, Signal, Volume2, WifiOff, X } from "lucide-react";
 import { api, post, wsUrl, API_URL, type Session } from "@/lib/api";
 import { connectionLabel, formatDuration, gamepadMessage, InputArbiter, type InputMessage } from "@/lib/input";
 import { pointToVideo, videoGeometry, type VideoFit, type VideoGeometry } from "@/lib/videoGeometry";
@@ -11,8 +11,10 @@ import { VirtualGamepad } from "@/components/VirtualGamepad";
 import { bindingOptions } from "@/lib/touchProfile";
 import { elapsedSessionSeconds } from "@/lib/sessionTimer";
 import { sessionEndMessage } from "@/lib/sessionEndMessage";
+import { togglePlayerFullscreen } from "@/lib/playerFullscreen";
+import { relayPlaybackPlan, receiverBufferTarget } from "@/lib/livePlayback";
 
-type Signal = { type: string; sessionId: string; payload?: Record<string, unknown> };
+type Signal = { type: string; sessionId: string; id?: number; payload?: Record<string, unknown> };
 export type PlayMode = "phone" | "pc";
 type ApiBuild = { version?: string; buildId?: string; protocolMajor?: number };
 type HostBuild = { version?: string; buildId?: string; protocolMajor?: number | null };
@@ -31,6 +33,7 @@ type Metrics = {
   relayQueueBytes?: number;
   relayQueueAgeMs?: number;
   relayDroppedSegments?: number;
+  relayRttMs?: number;
   resolution?: string;
   fps?: number;
 };
@@ -113,6 +116,8 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   const [pointerLocked, setPointerLocked] = useState(false);
   const [pointerLockNotice, setPointerLockNotice] = useState("");
   const [showExitConfirm, setShowExitConfirm] = useState(false);
+  const [expandedPlayer, setExpandedPlayer] = useState(false);
+  const [fullscreenNotice, setFullscreenNotice] = useState("");
   const videoRef = useRef<HTMLVideoElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const safeAreaRef = useRef<HTMLDivElement>(null);
@@ -433,6 +438,26 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   }, []);
 
   useEffect(() => {
+    const changed = () => {
+      const active = document.fullscreenElement || (document as Document & { webkitFullscreenElement?: Element }).webkitFullscreenElement;
+      setExpandedPlayer(Boolean(active));
+      if (!active) setFullscreenNotice("");
+    };
+    document.addEventListener("fullscreenchange", changed);
+    document.addEventListener("webkitfullscreenchange", changed);
+    return () => {
+      document.removeEventListener("fullscreenchange", changed);
+      document.removeEventListener("webkitfullscreenchange", changed);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!fullscreenNotice) return;
+    const timer = window.setTimeout(() => setFullscreenNotice(""), 6500);
+    return () => window.clearTimeout(timer);
+  }, [fullscreenNotice]);
+
+  useEffect(() => {
     let alive = true;
     let transportType: "webrtc" | "relay" | null = null;
     let cleanupRelayMedia: (() => void) | null = null;
@@ -570,6 +595,10 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
       };
       const confirmPlayback = (state: RelayMediaSourceState) => {
         if (!isActiveSource(state) || video.readyState < 2) return;
+        const ranges = Array.from({ length: video.buffered.length }, (_, index) => ({ start: video.buffered.start(index), end: video.buffered.end(index) }));
+        const plan = relayPlaybackPlan(video.currentTime, ranges, video.paused, video.seeking);
+        if (plan.seek !== undefined) video.currentTime = plan.seek;
+        if (video.playbackRate !== plan.rate) video.playbackRate = plan.rate;
         if (!state.playbackConfirmed) {
           state.playbackConfirmed = true;
           recordRouteEvent("Relay video source has a decoded frame; playback is ready");
@@ -596,7 +625,6 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
           if (!video.paused && video.currentTime > 0) confirmPlayback(state);
           if (video.buffered.length) {
             const end = video.buffered.end(video.buffered.length - 1);
-            if (end - video.currentTime > 0.3) video.currentTime = Math.max(0, end - 0.1);
             if (end > 4 && video.buffered.start(0) < end - 3) {
               buffer.remove(0, end - 2.5); return;
             }
@@ -672,12 +700,19 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
       };
       playbackCheck = window.setInterval(() => {
         if (activeSource) confirmPlayback(activeSource);
-      }, 250);
+      }, 100);
       const socket = new WebSocket(wsUrl(`/ws/relay/player?sessionId=${encodeURIComponent(sessionId)}&profile=${playMode}`));
       socket.binaryType = "arraybuffer";
       relayRef.current = socket;
       socket.onopen = () => {
         setDiagnostics(current => ({ ...current, signal: "relay open" }));
+        probeInterval = window.setInterval(() => {
+          if (socket.readyState !== WebSocket.OPEN || socket.bufferedAmount > 16_000) return;
+          const id = ++probeCounter.current;
+          pendingProbes.current.set(id, performance.now());
+          while (pendingProbes.current.size > 4) pendingProbes.current.delete(pendingProbes.current.keys().next().value!);
+          socket.send(JSON.stringify({ type: "probe", id }));
+        }, 2000);
         flushReliableRef.current();
         const video = videoRef.current;
         if (!playbackReadySent && video && !video.paused && video.currentTime > 0) playbackReadySent = sendPlaybackReady();
@@ -696,6 +731,14 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         }
         let message: Signal;
         try { message = JSON.parse(event.data) as Signal; } catch { return; }
+        if (message.type === "probe_ack" && typeof message.id === "number") {
+          const sentAt = pendingProbes.current.get(message.id);
+          if (sentAt !== undefined) {
+            pendingProbes.current.delete(message.id);
+            setMetrics(current => ({ ...current, relayRttMs: Math.round(performance.now() - sentAt) }));
+          }
+          return;
+        }
         if (message.sessionId !== sessionId) return;
         if (message.type === "relay_ready") setControlReady(true);
         if (message.type === "relay_gap") setMetrics(current => ({ ...current, relayDroppedSegments: (current.relayDroppedSegments || 0) + (Number(message.payload?.dropped) || 0) }));
@@ -710,6 +753,8 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         if (message.type === "stop") finishFromServer(message.payload?.reason, message.payload?.endedAt);
       };
       socket.onclose = () => {
+        if (probeInterval !== null) { window.clearInterval(probeInterval); probeInterval = null; }
+        pendingProbes.current.clear();
         if (alive && !stopRef.current) { setControlReady(false); setConnection("failed"); setError("The video relay disconnected. Please retry the session."); }
       };
       socket.onerror = () => { if (alive && !stopRef.current) setError("The video relay could not connect."); };
@@ -770,12 +815,12 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         stateInput.onclose = () => { if (stateInputRef.current === stateInput) stateInputRef.current = null; };
         peer.ontrack = event => {
           if (!alive) return;
-          if (event.track.kind === "video") {
-            // A small buffer avoids pinning the old 80 ms delay while leaving
-            // enough room for ordinary mobile-network jitter.
-            const receiver = videoTransceiver.receiver as RTCRtpReceiver & { jitterBufferTarget?: number | null };
-            try { if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = 40; } catch { /* Browser-managed default. */ }
-          }
+          // A/V synchronization uses the larger receiver target, so tune both
+          // tracks. Changing only video can leave it waiting on buffered audio.
+          const receiver = event.receiver as unknown as { jitterBufferTarget?: number | null; playoutDelayHint?: number };
+          try { if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = 20;
+            else if ("playoutDelayHint" in receiver) receiver.playoutDelayHint = 0.02;
+          } catch { /* Browser-managed default remains supported. */ }
           const media = mediaRef.current;
           if (!media.getTracks().some(track => track.id === event.track.id)) media.addTrack(event.track);
           if (videoRef.current) {
@@ -1096,6 +1141,14 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         fps: next.fps || current.fps,
       }));
       const at = new Date().toISOString();
+      const bufferTarget = receiverBufferTarget(next.jitterMs, next.packetLoss);
+      for (const trackReceiver of peer.getReceivers()) {
+        const receiver = trackReceiver as unknown as { jitterBufferTarget?: number | null; playoutDelayHint?: number };
+        try {
+          if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = bufferTarget;
+          else if ("playoutDelayHint" in receiver) receiver.playoutDelayHint = bufferTarget / 1000;
+        } catch { /* Unsupported hints leave the browser in control. */ }
+      }
       const selectedPath = next.networkPath || (lastSelectedPath || null);
       const sample: RouteStatsSample = { at, peer: peer.connectionState, ice: peer.iceConnectionState, selectedPath, candidatePairs, inboundVideo };
       setDiagnostics(current => ({ ...current, selectedPath, candidatePairs, inboundVideo, lastStatsAt: at, samples: [...current.samples, sample].slice(-12) }));
@@ -1214,11 +1267,15 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   async function switchHost() { await endSession(); onSwitchHost(); }
 
   async function enterFullscreen() {
-    try {
-      await stageRef.current?.requestFullscreen?.();
+    const shell = stageRef.current;
+    if (!shell) return;
+    const result = await togglePlayerFullscreen(shell, document, expandedPlayer);
+    setExpandedPlayer(result !== "off");
+    setFullscreenNotice(result === "expanded" ? "Expanded player is on. For a view without browser bars on iPhone, add P2Playr to your Home Screen." : "");
+    if (result === "native") {
       const orientation = screen.orientation as ScreenOrientation & { lock?: (mode: string) => Promise<void> };
       if (typeof orientation?.lock === "function") await orientation.lock("landscape").catch(() => {});
-    } catch { /* The fixed player still fills the available phone viewport. */ }
+    }
   }
 
   function mouseMove(event: React.MouseEvent<HTMLVideoElement>) {
@@ -1335,8 +1392,9 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   }
 
   if (typeof document === "undefined") return null;
-  return createPortal(<div className={`player-shell ${playMode === "phone" ? "is-phone-mode" : "is-pc-mode"}`} ref={stageRef}>
+  return createPortal(<div className={`player-shell ${expandedPlayer ? "is-expanded" : ""} ${playMode === "phone" ? "is-phone-mode" : "is-pc-mode"}`} ref={stageRef}>
     <div ref={safeAreaRef} className="safe-area-probe" aria-hidden="true" />
+    {fullscreenNotice && <div className="fullscreen-notice" role="status">{fullscreenNotice}</div>}
     <div className="player-video-wrap">
       <video ref={videoRef} autoPlay playsInline tabIndex={0} aria-label={playMode === "pc" ? "Game stream. Focus to use keyboard controls." : "Game stream."} className="player-video" style={{ objectFit: videoFit }} onMouseMove={mouseMove}
         onPointerDown={event => { if (ended || connection !== "connected") return; event.preventDefault(); if (playMode === "pc") event.currentTarget.focus({ preventScroll: true });
@@ -1443,7 +1501,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
 
     <div className="player-topbar">
       <div className="player-identity"><div className="player-live"><span className="live-dot"/> LIVE SESSION</div><strong>{gameTitle}</strong></div>
-      <div className="player-top-actions"><span className={`connection-pill ${quality.toLowerCase()}`}><Signal size={15}/> {quality}</span><span className="player-time" title={session.startedAt ? "Server-confirmed session elapsed time" : "Waiting for server playback-start confirmation"}>{session.startedAt ? formatDuration(elapsedSeconds) : "Pending"}</span><button className="player-icon" onClick={() => setDetails(current => !current)} title="Connection details"><Info size={18}/></button><button className="player-icon" onClick={() => void enterFullscreen()} title="Fullscreen" aria-label="Fullscreen"><Maximize2 size={18}/></button><button className="player-end" onClick={() => setShowExitConfirm(true)} aria-label="End session">End session <X size={16}/></button></div>
+      <div className="player-top-actions"><span className={`connection-pill ${quality.toLowerCase()}`}><Signal size={15}/> {quality}</span><span className="player-time" title={session.startedAt ? "Server-confirmed session elapsed time" : "Waiting for server playback-start confirmation"}>{session.startedAt ? formatDuration(elapsedSeconds) : "Pending"}</span><button className="player-icon" onClick={() => setDetails(current => !current)} title="Connection details"><Info size={18}/></button><button className="player-icon" onClick={() => void enterFullscreen()} title={expandedPlayer ? "Exit fullscreen" : "Fullscreen"} aria-label={expandedPlayer ? "Exit fullscreen" : "Fullscreen"}>{expandedPlayer ? <Minimize2 size={18}/> : <Maximize2 size={18}/> }</button><button className="player-end" onClick={() => setShowExitConfirm(true)} aria-label="End session">End session <X size={16}/></button></div>
     </div>
 
     {!ended && <div className="player-bottom-bar">
@@ -1460,6 +1518,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         <dt>Network RTT</dt><dd>{transport === "relay" ? "Unavailable on relay" : metrics.rttMs === undefined ? "Measuring…" : `${metrics.rttMs} ms`}</dd>
         <dt>Input round trip</dt><dd>{transport === "relay" ? "Unavailable on relay" : metrics.inputRttMs === undefined ? "Measuring…" : `${metrics.inputRttMs} ms to host`}</dd>
         {transport === "relay" ? <>
+          <dt>Relay server round trip</dt><dd>{metrics.relayRttMs === undefined ? "Measuring…" : `${metrics.relayRttMs} ms · excludes host leg`}</dd>
           <dt>Buffer ahead</dt><dd>{metrics.relayBufferMs === undefined ? "Measuring…" : `${metrics.relayBufferMs} ms`}</dd>
           <dt>Queued video</dt><dd>{metrics.relayQueueBytes === undefined ? "0 B" : `${Math.round(metrics.relayQueueBytes / 1024)} KB`}</dd>
           <dt>Oldest queued</dt><dd>{metrics.relayQueueAgeMs === undefined ? "0 ms" : `${metrics.relayQueueAgeMs} ms`}</dd>

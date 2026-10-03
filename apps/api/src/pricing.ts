@@ -11,8 +11,10 @@ export function pricePerHourPaise(basePaise: number, recentDemand: number): numb
 export const MIN_HOST_RATE_COIN_UNITS_PER_HOUR = 1_000; // 10 coins
 export const MAX_HOST_RATE_COIN_UNITS_PER_HOUR = 5_000; // 50 coins
 export const DEFAULT_HOST_RATE_COIN_UNITS_PER_HOUR = 2_000; // 20 coins
-export const HOST_SHARE_BASIS_POINTS = 9_000;
-export const PLATFORM_FEE_BASIS_POINTS = 1_000;
+export const DEFAULT_COIN_SESSION_PRICE_UNITS = 500; // 5 coins
+export const COIN_PRICING_MODE = "fixed_per_session" as const;
+export const HOST_SHARE_BASIS_POINTS = 10_000;
+export const PLATFORM_FEE_BASIS_POINTS = 0;
 export const MAX_GAME_VALUE_MULTIPLIER_BPS = 12_500;
 export const MAX_DEMAND_MULTIPLIER_BPS = 12_000;
 

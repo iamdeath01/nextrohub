@@ -27,9 +27,31 @@ integration("owner-only game stays hidden, reserves free and rejects other accou
     assert.equal(recoveryDigest.rows[0].recovery_code_hash, tokenHash(owner.recoveryCode));
     assert.notEqual(recoveryDigest.rows[0].recovery_code_hash, owner.recoveryCode);
     assert.match(owner.cookie, /p2play_session=/);
-    assert.match(owner.cookie, /Max-Age=2592000/i);
+    assert.match(owner.cookie, /Max-Age=31536000/i, "signup opts into a persistent one-year cookie");
+    assert.match(owner.cookie, /httponly/i);
+    const ownerToken = owner.cookie.match(/p2play_session=([^;]+)/)?.[1];
+    assert.ok(ownerToken);
+    const signupExpiry = await pool.query("SELECT expires_at FROM auth_sessions WHERE token_hash=$1", [tokenHash(ownerToken)]);
+    assert.ok(new Date(signupExpiry.rows[0].expires_at).getTime() > Date.now() + 364 * 86_400_000);
+    await pool.query("UPDATE auth_sessions SET expires_at=now()+interval '30 days' WHERE token_hash=$1", [tokenHash(ownerToken)]);
     const restoredAccount = await app.inject({ method: "GET", url: "/auth/me", headers: { cookie: owner.cookie } });
     assert.equal(restoredAccount.json().user.id, owner.id);
+    assert.match(restoredAccount.headers["set-cookie"] as string, /Max-Age=31536000/i,
+      "a valid old session receives a renewed persistent cookie");
+    const renewedExpiry = await pool.query("SELECT expires_at FROM auth_sessions WHERE token_hash=$1", [tokenHash(ownerToken)]);
+    assert.ok(new Date(renewedExpiry.rows[0].expires_at).getTime() > Date.now() + 364 * 86_400_000,
+      "a valid /auth/me session with fewer than 335 days left is renewed to 365 days");
+    const persistentLogin = await app.inject({ method: "POST", url: "/auth/login", payload: {
+      email: owner.email, password: "strong-test-password"
+    } });
+    assert.equal(persistentLogin.statusCode, 200, persistentLogin.body);
+    const loginCookie = persistentLogin.headers["set-cookie"] as string;
+    assert.match(loginCookie, /Max-Age=31536000/i);
+    const loginToken = loginCookie.match(/p2play_session=([^;]+)/)?.[1];
+    assert.ok(loginToken);
+    const loginExpiry = await pool.query("SELECT expires_at FROM auth_sessions WHERE token_hash=$1", [tokenHash(loginToken)]);
+    assert.ok(new Date(loginExpiry.rows[0].expires_at).getTime() > Date.now() + 364 * 86_400_000,
+      "login creates a database session with the same one-year lifetime");
     const stranger = await register("personal-stranger"); strangerId = stranger.id;
     const machine = await app.inject({ method: "POST", url: "/host/machines", headers: { cookie: owner.cookie },
       payload: { name: "Private PC", gpu: "NVIDIA RTX 4060" } });
@@ -160,6 +182,12 @@ integration("owner-only game stays hidden, reserves free and rejects other accou
     assert.equal(oldLogin.statusCode, 200, oldLogin.body);
     assert.notEqual(recovered.json().recoveryCode, owner.recoveryCode);
     const recoveredCookie = recovered.headers["set-cookie"] as string;
+    assert.match(recoveredCookie, /Max-Age=31536000/i);
+    const recoveredToken = recoveredCookie.match(/p2play_session=([^;]+)/)?.[1];
+    assert.ok(recoveredToken);
+    const recoveredExpiry = await pool.query("SELECT expires_at FROM auth_sessions WHERE token_hash=$1", [tokenHash(recoveredToken)]);
+    assert.ok(new Date(recoveredExpiry.rows[0].expires_at).getTime() > Date.now() + 364 * 86_400_000,
+      "account recovery issues a matching one-year server-side session");
     assert.equal((await app.inject({ method: "GET", url: "/auth/me", headers: { cookie: owner.cookie } })).json().user, null);
     assert.equal((await app.inject({ method: "GET", url: "/auth/me", headers: { cookie: oldLogin.headers["set-cookie"] as string } })).json().user, null);
     assert.equal((await app.inject({ method: "GET", url: "/auth/me", headers: { cookie: recoveredCookie } })).json().user.id, owner.id);
@@ -183,12 +211,20 @@ integration("owner-only game stays hidden, reserves free and rejects other accou
     assert.equal(recoveryFinalized.rows[0].end_reason, "player_end");
     const logout = await app.inject({ method: "POST", url: "/auth/logout", headers: { cookie: recoveredCookie } });
     assert.equal(logout.statusCode, 200, logout.body);
+    assert.match(logout.headers["set-cookie"] as string, /Max-Age=0/i);
+    assert.equal((await pool.query("SELECT 1 FROM auth_sessions WHERE token_hash=$1", [tokenHash(recoveredToken)])).rowCount, 0,
+      "logout still revokes the server-side session");
     assert.equal((await app.inject({ method: "GET", url: "/auth/me", headers: { cookie: owner.cookie } })).json().user, null);
     const finalized = await pool.query("SELECT status,end_reason FROM sessions WHERE id=$1", [sessionId]);
     assert.equal(finalized.rows[0].status, "settled");
     assert.equal(finalized.rows[0].end_reason, "player_end");
     const ended = await app.inject({ method: "GET", url: `/sessions/${sessionId}`, headers: { cookie: stranger.cookie } });
     assert.equal(ended.statusCode, 403);
+    const strangerToken = stranger.cookie.match(/p2play_session=([^;]+)/)?.[1];
+    assert.ok(strangerToken);
+    await pool.query("UPDATE auth_sessions SET expires_at=now()-interval '1 second' WHERE token_hash=$1", [tokenHash(strangerToken)]);
+    const expiredMe = await app.inject({ method: "GET", url: "/auth/me", headers: { cookie: stranger.cookie } });
+    assert.deepEqual(expiredMe.json(), { user: null }, "expired persistent sessions are not accepted");
   } finally {
     if (sessionId) {
       await pool.query("DELETE FROM payment_orders WHERE session_id=$1", [sessionId]);

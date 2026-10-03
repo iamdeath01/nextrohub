@@ -12,9 +12,9 @@ import type { Config } from "./config.js";
 import { AppError, SessionService, publicSession, SESSION_SELECT, type PublicSession } from "./sessions.js";
 import { token, tokenHash, passwordHash, verifyPassword } from "./security.js";
 import {
-  coinPricePerHour, DEFAULT_HOST_RATE_COIN_UNITS_PER_HOUR, HOST_SHARE_BASIS_POINTS,
+  DEFAULT_HOST_RATE_COIN_UNITS_PER_HOUR, HOST_SHARE_BASIS_POINTS,
   MAX_HOST_RATE_COIN_UNITS_PER_HOUR, MIN_HOST_RATE_COIN_UNITS_PER_HOUR,
-  PLATFORM_FEE_BASIS_POINTS, prepaidCoinUnits, splitCoinCharge
+  PLATFORM_FEE_BASIS_POINTS, COIN_PRICING_MODE
 } from "./pricing.js";
 import { iceServers } from "./rtc.js";
 import { isCapturedPayment } from "./payments.js";
@@ -29,6 +29,9 @@ import { classifyGameplayMode, isOfflineGame, offlinePlayableError, onlineOnlyEr
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const LIVE_STATUSES = ["reserved", "payment_confirmed", "host_connected", "game_launched", "player_connected", "active"];
+const AUTH_SESSION_TTL_DAYS = 365;
+const AUTH_SESSION_RENEWAL_THRESHOLD_DAYS = 335;
+const AUTH_SESSION_TTL_SECONDS = AUTH_SESSION_TTL_DAYS * 86_400;
 
 function publicHostLabel(value: string | null | undefined): string | null {
   return value?.replace(/^NextroHub(?=$|[\s:·#-])/i, "P2Playr") ?? null;
@@ -70,26 +73,30 @@ function machinePublic(row: Record<string, any>, freePlayEnabled = false) {
     hostingEnabled: row.hosting_enabled, personalOnly: Boolean(row.personal_only),
     online: Boolean(row.last_seen && Date.now() - new Date(row.last_seen).getTime() < 30_000),
     reliability: Number(row.reliability),
+    coinPricingMode: COIN_PRICING_MODE,
+    potentialHostEarningsCoinUnitsPerSession: freePlayEnabled ? 0 : Number(row.potential_host_earnings_coin_units_per_session ?? 0),
     currentSession: row.current_session_id ? { id: row.current_session_id, status: row.current_session_status,
       gameTitle: row.current_game_title, startedAt: row.current_session_started_at?.toISOString() ?? null } : null,
     legacyCashEarningsPaise: Number(row.earnings_paise ?? 0),
-    potentialHostEarningsCoinUnitsPerHour: freePlayEnabled ? 0 : Number(row.potential_host_earnings_coin_units_per_hour ?? 0),
     marketActivePlayers: Number(row.market_active_players ?? 0)
   };
 }
 function gamePublic(row: Record<string, any>, freePlayEnabled = false) {
+  const sessionPrice = row.session_price_coin_units === null || row.session_price_coin_units === undefined
+    ? null : Number(row.session_price_coin_units);
   return { id: row.id, title: row.title, imageUrl: row.image_url,
-    currency: "COIN", coinScale: COIN_DISPLAY_SCALE,
-    fromPriceCoinUnits: freePlayEnabled ? 0 : row.from_price_coin_units === null ? null : row.from_price_coin_units === undefined ? null : Number(row.from_price_coin_units),
-    baseRateCoinUnitsPerHour: freePlayEnabled ? 0 : row.base_rate_coin_units_per_hour === null || row.base_rate_coin_units_per_hour === undefined ? null : Number(row.base_rate_coin_units_per_hour),
+    currency: "COIN", coinScale: COIN_DISPLAY_SCALE, coinPricingMode: COIN_PRICING_MODE,
+    sessionPriceCoinUnits: freePlayEnabled ? 0 : sessionPrice,
+    fromPriceCoinUnits: 0,
+    baseRateCoinUnitsPerHour: 0,
     availableHosts: Number(row.available_hosts), activePlayers: Number(row.active_players ?? 0),
-    surgeCoinUnits: freePlayEnabled ? 0 : Number(row.surge_coin_units ?? 0),
+    surgeCoinUnits: 0,
     gameReferencePriceCoinUnits: freePlayEnabled ? 0 : row.reference_price_coin_units === null || row.reference_price_coin_units === undefined ? null : Number(row.reference_price_coin_units),
     gameReferencePriceStatus: row.reference_price_status ?? "none",
     gameValueMultiplierBps: freePlayEnabled ? 10000 : Number(row.game_value_multiplier_bps ?? 10000),
     demandMultiplierBps: freePlayEnabled ? 10000 : Number(row.demand_multiplier_bps ?? 10000),
     demandReservations15m: freePlayEnabled ? 0 : Number(row.demand_reservations_15m ?? 0),
-    isDemoFree: Boolean(row.is_demo_free),
+    isDemoFree: freePlayEnabled || sessionPrice === 0 || (sessionPrice === null && Boolean(row.is_demo_free)),
     personalOnly: Boolean(row.personal_only), sharedFree: Boolean(row.shared_free),
     communityPublished: Boolean(row.community_published),
     gameplayMode: row.gameplay_mode ?? "unknown", libraryHidden: Boolean(row.library_hidden),
@@ -99,6 +106,13 @@ function gamePublic(row: Record<string, any>, freePlayEnabled = false) {
 interface User { id: string; name: string; email: string; role: string; }
 export function userPublic(row: Record<string, any>): User {
   return { id: row.id, name: publicHostLabel(row.name) ?? row.name, email: row.email, role: row.role };
+}
+
+function setAuthSessionCookie(reply: any, sessionToken: string, config: Config): void {
+  reply.setCookie("p2play_session", sessionToken, {
+    path: "/", httpOnly: true, sameSite: "lax", secure: config.secureCookies,
+    maxAge: AUTH_SESSION_TTL_SECONDS
+  });
 }
 
 export async function buildServer(config: Config) {
@@ -156,7 +170,7 @@ export async function buildServer(config: Config) {
   async function currentUser(request: FastifyRequest): Promise<User | null> {
     const sessionToken = request.cookies?.p2play_session;
     if (!sessionToken) return null;
-    const found = await pool.query(`SELECT u.id,u.name,u.email,u.role FROM auth_sessions a
+    const found = await pool.query(`SELECT u.id,u.name,u.email,u.role,a.expires_at FROM auth_sessions a
       JOIN users u ON u.id=a.user_id WHERE a.token_hash=$1 AND a.expires_at>now()`, [tokenHash(sessionToken)]);
     return found.rows[0] ? userPublic(found.rows[0]) : null;
   }
@@ -228,7 +242,9 @@ export async function buildServer(config: Config) {
     currency: "COIN",
     coinScale: COIN_DISPLAY_SCALE,
     coinsEnabled: true,
-    freePlayEnabled: config.freePlayEnabled,
+    freePlayEnabled: false,
+    coinPricingMode: config.coinPricingMode,
+    sessionPriceCoinUnits: config.coinSessionPriceUnits,
     cashCheckoutEnabled: false,
     starterCoinUnits: STARTER_COIN_UNITS,
     starterInviteRequired: false,
@@ -263,14 +279,14 @@ export async function buildServer(config: Config) {
           idempotencyKey: `signup-starter-v1:${id}`,
           actorTokenHash: tokenHash("system:signup-starter-v1")
         });
-        await client.query("INSERT INTO auth_sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+interval '30 days')",
-          [tokenHash(sessionToken), id]);
+        await client.query("INSERT INTO auth_sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+($3::integer * interval '1 day'))",
+          [tokenHash(sessionToken), id, AUTH_SESSION_TTL_DAYS]);
       });
     } catch (error: any) {
       if (error.code === "23505") throw new AppError(409, "Email is already registered");
       throw error;
     }
-    reply.setCookie("p2play_session", sessionToken, { path: "/", httpOnly: true, sameSite: "lax", secure: config.secureCookies, maxAge: 30 * 86400 });
+    setAuthSessionCookie(reply, sessionToken, config);
     reply.code(201);
     return { user: userPublic({ id, name, email, role: "user" }), recoveryCode };
   });
@@ -283,11 +299,11 @@ export async function buildServer(config: Config) {
       const found = await client.query("SELECT * FROM users WHERE email=$1 FOR UPDATE /* auth-login-lock */", [email]);
       const candidate = found.rows[0];
       if (!candidate || !await verifyPassword(password, candidate.password_hash)) throw new AppError(401, "Invalid email or password");
-      await client.query("INSERT INTO auth_sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+interval '30 days')",
-        [tokenHash(sessionToken), candidate.id]);
+      await client.query("INSERT INTO auth_sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+($3::integer * interval '1 day'))",
+        [tokenHash(sessionToken), candidate.id, AUTH_SESSION_TTL_DAYS]);
       return userPublic(candidate);
     });
-    reply.setCookie("p2play_session", sessionToken, { path: "/", httpOnly: true, sameSite: "lax", secure: config.secureCookies, maxAge: 30 * 86400 });
+    setAuthSessionCookie(reply, sessionToken, config);
     return { user };
   });
   app.post("/auth/logout", async (request, reply) => {
@@ -348,18 +364,29 @@ export async function buildServer(config: Config) {
       await client.query("UPDATE users SET password_hash=$2,recovery_code_hash=$3,recovery_code_issued_at=now() WHERE id=$1",
         [userRow.id, passwordDigest, tokenHash(nextRecoveryCode)]);
       await client.query("DELETE FROM auth_sessions WHERE user_id=$1", [userRow.id]);
-      await client.query("INSERT INTO auth_sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+interval '30 days')",
-        [tokenHash(authToken), userRow.id]);
+      await client.query("INSERT INTO auth_sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+($3::integer * interval '1 day'))",
+        [tokenHash(authToken), userRow.id, AUTH_SESSION_TTL_DAYS]);
       return { user: userPublic(userRow), liveSessionIds: live.rows.map((row) => row.id as string) };
     });
     for (const sessionId of recovered.liveSessionIds) {
       try { await sessions.end(sessionId, "player_end"); }
       catch (error) { app.log.error({ ...safeErrorMetadata(error), sessionId, playerId: recovered.user.id }, "Could not finalize player session after account recovery"); }
     }
-    reply.setCookie("p2play_session", authToken, { path: "/", httpOnly: true, sameSite: "lax", secure: config.secureCookies, maxAge: 30 * 86400 });
+    setAuthSessionCookie(reply, authToken, config);
     return { user: recovered.user, recoveryCode: nextRecoveryCode };
   });
-  app.get("/auth/me", async (request) => ({ user: await currentUser(request) }));
+  app.get("/auth/me", async (request, reply) => {
+    const user = await currentUser(request);
+    const sessionToken = request.cookies?.p2play_session;
+    if (user && sessionToken) {
+      const renewed = await pool.query(`UPDATE auth_sessions SET expires_at=now()+($3::integer * interval '1 day')
+        WHERE token_hash=$1 AND user_id=$2 AND expires_at>now()
+          AND expires_at<now()+($4::integer * interval '1 day') RETURNING token_hash`,
+        [tokenHash(sessionToken), user.id, AUTH_SESSION_TTL_DAYS, AUTH_SESSION_RENEWAL_THRESHOLD_DAYS]);
+      if (renewed.rowCount) setAuthSessionCookie(reply, sessionToken, config);
+    }
+    return { user };
+  });
 
   app.get("/coins/wallet", async (request) => {
     const user = await requireUser(request);
@@ -464,14 +491,12 @@ export async function buildServer(config: Config) {
       AND o.provider='coins' AND ${PAID_COIN_DEMAND_PREDICATE} GROUP BY s.game_id`);
     const demandByGame = new Map<string, number>(demand.rows.map((row) => [row.game_id, row.n]));
     return { games: result.rows.map((row) => {
-      const base = row.base_rate_coin_units_per_hour === null ? null : Number(row.base_rate_coin_units_per_hour);
       const demandCount = demandByGame.get(row.id) ?? 0;
-      const components = base === null ? null : coinPricePerHour(base,
-        row.reference_price_coin_units === null ? null : Number(row.reference_price_coin_units), demandCount, Number(row.available_hosts));
-      return gamePublic({ ...row, from_price_coin_units: components?.rateCoinUnitsPerHour ?? null,
-        surge_coin_units: components ? components.rateCoinUnitsPerHour - base! : 0,
-        base_rate_coin_units_per_hour: base, game_value_multiplier_bps: components?.gameValueMultiplierBps ?? 10000,
-        demand_multiplier_bps: components?.demandMultiplierBps ?? 10000, demand_reservations_15m: demandCount }, config.freePlayEnabled);
+      const price = Number(row.available_hosts) > 0 ? config.coinSessionPriceUnits : null;
+      return gamePublic({ ...row, is_demo_free: false, from_price_coin_units: price,
+        session_price_coin_units: price, surge_coin_units: 0,
+        base_rate_coin_units_per_hour: 0, game_value_multiplier_bps: 10000,
+        demand_multiplier_bps: 10000, demand_reservations_15m: demandCount }, config.freePlayEnabled);
     }) };
   });
   app.get("/me/games", async (request) => {
@@ -496,7 +521,7 @@ export async function buildServer(config: Config) {
         AND ($4::boolean OR NOT g.library_hidden)
       GROUP BY g.id ORDER BY g.created_at DESC`,
       [user.id, LIVE_STATUSES, includePending, includeHidden]);
-    return { games: result.rows.map((row) => gamePublic(row, config.freePlayEnabled)) };
+    return { games: result.rows.map((row) => gamePublic({ ...row, session_price_coin_units: 0 }, config.freePlayEnabled)) };
   });
   app.post("/me/games", async (request, reply) => {
     const user = await requireUser(request);
@@ -514,7 +539,8 @@ export async function buildServer(config: Config) {
       return { game: gamePublic({ id: result.rows[0].id, title, image_url: null, personal_only: true,
         is_demo_free: true, gameplay_mode: result.rows[0].gameplay_mode, library_hidden: false,
         community_published: result.rows[0].community_published,
-        from_price_coin_units: 0, base_rate_coin_units_per_hour: 0, available_hosts: 0, active_players: 0, surge_coin_units: 0 }, config.freePlayEnabled) };
+        from_price_coin_units: 0, session_price_coin_units: 0, base_rate_coin_units_per_hour: 0,
+        available_hosts: 0, active_players: 0, surge_coin_units: 0 }, config.freePlayEnabled) };
     } catch (error: any) {
       if (error.code === "23505") throw new AppError(409, "This game is already in your private library");
       throw error;
@@ -572,7 +598,7 @@ export async function buildServer(config: Config) {
       if (!result.rowCount) throw new AppError(404, "Game not found");
       return result.rows[0];
     });
-    return { game: gamePublic(updated, config.freePlayEnabled) };
+    return { game: gamePublic({ ...updated, session_price_coin_units: 0 }, config.freePlayEnabled) };
   });
   app.get<{ Params: { gameId: string } }>("/games/:gameId/hosts", async (request) => {
     const gameId = uuid(request.params.gameId, "game ID");
@@ -609,39 +635,42 @@ export async function buildServer(config: Config) {
       const quality = latencyMs === null ? "Unknown" : latencyMs < 35 && (loss ?? 0) < 1 ? "Excellent" :
         latencyMs < 80 && (loss ?? 0) < 3 ? "Good" : "Fair";
       const base = Number(row.base_rate_coin_units_per_hour);
-      const personalFree = Boolean(personal && user?.id === game.rows[0].created_by && row.owner_id === game.rows[0].created_by);
-      const ownComputer = personalFree;
+      const ownComputerFree = Boolean(user?.id && user.id === row.owner_id);
+      const personalFree = ownComputerFree;
       const reference = game.rows[0].reference_price_coin_units === null ? null : Number(game.rows[0].reference_price_coin_units);
-      const components = coinPricePerHour(base, reference, demand.rows[0].n, found.rows.length);
-      const launchFree = ownComputer || config.freePlayEnabled;
-      const price = launchFree ? 0 : components.rateCoinUnitsPerHour;
-      const hostEarnings = splitCoinCharge(price, HOST_SHARE_BASIS_POINTS).hostCoinUnits;
-      return { machineId: row.id, installationId: row.installation_id, personalFree, launchFree,
+      const launchFree = ownComputerFree;
+      const price = launchFree ? 0 : config.coinSessionPriceUnits;
+      const hostEarnings = price;
+      return { machineId: row.id, installationId: row.installation_id, personalFree, ownComputerFree, launchFree,
         name: publicHostLabel(row.name),
         hostDisplayName: publicHostLabel(row.public_host_name), gpu: row.gpu,
         ramGb: row.ram_gb, bandwidthMbps: row.bandwidth_mbps,
-        currency: "COIN", coinScale: COIN_DISPLAY_SCALE,
-        pricePerHourCoinUnits: price, rateCoinUnitsPerHour: price,
-        baseRateCoinUnitsPerHour: launchFree ? 0 : base, hardwareBaseCoinUnitsPerHour: launchFree ? 0 : base,
+        currency: "COIN", coinScale: COIN_DISPLAY_SCALE, coinPricingMode: config.coinPricingMode,
+        sessionPriceCoinUnits: price, pricePerSessionCoinUnits: price,
+        pricePerHourCoinUnits: 0, rateCoinUnitsPerHour: 0,
+        baseRateCoinUnitsPerHour: 0, hardwareBaseCoinUnitsPerHour: 0,
         gameReferencePriceCoinUnits: launchFree ? 0 : reference,
-        gameValueMultiplierBps: launchFree ? 10000 : components.gameValueMultiplierBps,
-        demandMultiplierBps: launchFree ? 10000 : components.demandMultiplierBps,
-        demandReservations15m: launchFree ? 0 : components.demandReservations15m,
+        gameValueMultiplierBps: 10000,
+        demandMultiplierBps: 10000,
+        demandReservations15m: Number(demand.rows[0].n),
         hostShareBasisPoints: HOST_SHARE_BASIS_POINTS, platformFeeBasisPoints: PLATFORM_FEE_BASIS_POINTS,
-        surgeCoinUnits: launchFree ? 0 : price - base,
-        potentialHostEarningsCoinUnitsPerHour: hostEarnings, activePlayers: 0,
+        surgeCoinUnits: 0,
+        hostEarningsCoinUnitsPerSession: hostEarnings,
+        potentialHostEarningsCoinUnitsPerSession: hostEarnings, activePlayers: 0,
         reliability: Number(row.reliability), latencyMs, connectionQuality: quality };
     });
     hosts.sort((a, b) => {
-      const aScore = (a.latencyMs ?? 70) * 2 + (100 - a.reliability) * 2 + a.pricePerHourCoinUnits / COIN_DISPLAY_SCALE;
-      const bScore = (b.latencyMs ?? 70) * 2 + (100 - b.reliability) * 2 + b.pricePerHourCoinUnits / COIN_DISPLAY_SCALE;
+      const aScore = (a.latencyMs ?? 70) * 2 + (100 - a.reliability) * 2 + a.sessionPriceCoinUnits / COIN_DISPLAY_SCALE;
+      const bScore = (b.latencyMs ?? 70) * 2 + (100 - b.reliability) * 2 + b.sessionPriceCoinUnits / COIN_DISPLAY_SCALE;
       return aScore - bScore;
     });
     const active = await pool.query("SELECT count(*)::integer AS n FROM sessions WHERE game_id=$1 AND status='active'", [gameId]);
     for (const host of hosts) host.activePlayers = active.rows[0].n;
-    const lowestHost = hosts.length ? hosts.reduce((best, item) => item.pricePerHourCoinUnits < best.pricePerHourCoinUnits ? item : best) : null;
-    return { game: gamePublic({ ...game.rows[0], shared_free: shared && game.rows[0].rights_status === "cleared",
-      available_hosts: hosts.length, from_price_coin_units: lowestHost?.pricePerHourCoinUnits ?? null,
+    const lowestHost = hosts.length ? hosts.reduce((best, item) => item.sessionPriceCoinUnits < best.sessionPriceCoinUnits ? item : best) : null;
+    return { game: gamePublic({ ...game.rows[0], is_demo_free: false,
+      shared_free: shared && game.rows[0].rights_status === "cleared",
+      available_hosts: hosts.length, from_price_coin_units: lowestHost?.sessionPriceCoinUnits ?? null,
+      session_price_coin_units: lowestHost?.sessionPriceCoinUnits ?? null,
       base_rate_coin_units_per_hour: lowestHost?.baseRateCoinUnitsPerHour ?? null,
       active_players: active.rows[0].n, surge_coin_units: lowestHost?.surgeCoinUnits ?? 0,
       game_value_multiplier_bps: lowestHost?.gameValueMultiplierBps ?? 10000,
@@ -697,11 +726,8 @@ export async function buildServer(config: Config) {
       for (const row of market.rows) {
         const machine = byId.get(row.machine_id)!;
         machine.market_active_players = Number(machine.market_active_players ?? 0) + row.active_players;
-        const quote = coinPricePerHour(Number(machine.base_rate_coin_units_per_hour),
-          row.reference_price_coin_units === null ? null : Number(row.reference_price_coin_units),
-          Number(row.recent_demand), Number(row.available_suppliers));
-        const hostShare = splitCoinCharge(quote.rateCoinUnitsPerHour, HOST_SHARE_BASIS_POINTS).hostCoinUnits;
-        machine.potential_host_earnings_coin_units_per_hour = Math.max(Number(machine.potential_host_earnings_coin_units_per_hour ?? 0), hostShare);
+        machine.potential_host_earnings_coin_units_per_session = Math.max(
+          Number(machine.potential_host_earnings_coin_units_per_session ?? 0), config.coinSessionPriceUnits);
       }
     }
     return { machines: rows.rows.map((row) => machinePublic(row, config.freePlayEnabled)) };

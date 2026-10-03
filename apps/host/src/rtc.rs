@@ -448,6 +448,321 @@ impl RtcSession {
     }
 }
 
+#[cfg(test)]
+mod live_turn_diagnostic {
+    use super::IceServer;
+    use serde_json::Value;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
+    use webrtc::api::APIBuilder;
+    use webrtc::ice_transport::ice_server::RTCIceServer;
+    use webrtc::peer_connection::configuration::RTCConfiguration;
+    use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
+    use webrtc::peer_connection::RTCPeerConnection;
+
+    static TURN_DIAGNOSTIC_ERRORS: OnceLock<Mutex<BTreeSet<&'static str>>> = OnceLock::new();
+    static TURN_DIAGNOSTIC_LOGGER: TurnDiagnosticLogger = TurnDiagnosticLogger;
+
+    struct TurnDiagnosticLogger;
+
+    impl log::Log for TurnDiagnosticLogger {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            let target = metadata.target().to_ascii_lowercase();
+            metadata.level() <= log::Level::Warn
+                && (target.contains("ice") || target.contains("stun") || target.contains("turn"))
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if !self.enabled(record.metadata()) {
+                return;
+            }
+            let message = record.args().to_string().to_ascii_lowercase();
+            let class = if message.contains("401")
+                || message.contains("unauthor")
+                || message.contains("credential")
+                || message.contains("authentication")
+            {
+                "authentication"
+            } else if message.contains("timeout") || message.contains("deadline") {
+                "timeout"
+            } else if message.contains("resolve")
+                || message.contains("dns")
+                || message.contains("no such host")
+            {
+                "dns"
+            } else if message.contains("refused")
+                || message.contains("unreachable")
+                || message.contains("reset")
+                || message.contains("network")
+                || message.contains("socket")
+            {
+                "network"
+            } else if message.contains("invalid")
+                || message.contains("unsupported")
+                || message.contains("protocol")
+                || message.contains("parse")
+            {
+                "protocol"
+            } else {
+                "other"
+            };
+            if let Some(errors) = TURN_DIAGNOSTIC_ERRORS.get() {
+                if let Ok(mut errors) = errors.lock() {
+                    errors.insert(class);
+                }
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn install_sanitized_logger() -> bool {
+        TURN_DIAGNOSTIC_ERRORS.get_or_init(|| Mutex::new(BTreeSet::new()));
+        if log::set_logger(&TURN_DIAGNOSTIC_LOGGER).is_ok() {
+            log::set_max_level(log::LevelFilter::Warn);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct CandidateSummary {
+        relay_by_protocol: BTreeMap<String, usize>,
+        non_relay_candidates: usize,
+    }
+
+    impl CandidateSummary {
+        fn relay_count(&self) -> usize {
+            self.relay_by_protocol.values().sum()
+        }
+
+        fn add_candidate(&mut self, candidate: &str) {
+            let candidate = candidate
+                .strip_prefix("a=")
+                .unwrap_or(candidate)
+                .strip_prefix("candidate:");
+            let Some(candidate) = candidate else {
+                return;
+            };
+            let fields = candidate.split_whitespace().collect::<Vec<_>>();
+            if fields.len() < 8 || fields[6] != "typ" {
+                return;
+            }
+            if fields[7] == "relay" {
+                *self
+                    .relay_by_protocol
+                    .entry(fields[2].to_ascii_lowercase())
+                    .or_default() += 1;
+            } else {
+                self.non_relay_candidates += 1;
+            }
+        }
+    }
+
+    fn summarize_candidates(sdp: &str) -> CandidateSummary {
+        let mut summary = CandidateSummary::default();
+        for candidate in sdp.lines() {
+            summary.add_candidate(candidate);
+        }
+        summary
+    }
+
+    fn turn_transport(url: &str) -> Option<&'static str> {
+        let lower = url.to_ascii_lowercase();
+        if lower.starts_with("turns:") {
+            Some("tls")
+        } else if lower.starts_with("turn:") && lower.contains("transport=tcp") {
+            Some("tcp")
+        } else if lower.starts_with("turn:") {
+            Some("udp")
+        } else {
+            None
+        }
+    }
+
+    async fn gather_relay_candidates(
+        peer: &RTCPeerConnection,
+    ) -> std::result::Result<(bool, CandidateSummary, CandidateSummary), ()> {
+        let callback_summary = std::sync::Arc::new(Mutex::new(CandidateSummary::default()));
+        let callback_summary_for_handler = callback_summary.clone();
+        peer.on_ice_candidate(Box::new(move |candidate| {
+            let callback_summary = callback_summary_for_handler.clone();
+            Box::pin(async move {
+                if let Some(candidate) = candidate {
+                    if let Ok(candidate) = candidate.to_json() {
+                        if let Ok(mut summary) = callback_summary.lock() {
+                            summary.add_candidate(&candidate.candidate);
+                        }
+                    }
+                }
+            })
+        }));
+        peer.create_data_channel("turn-diagnostic", None)
+            .await
+            .map_err(|_| ())?;
+        let offer = peer.create_offer(None).await.map_err(|_| ())?;
+        let mut gathered = peer.gathering_complete_promise().await;
+        peer.set_local_description(offer).await.map_err(|_| ())?;
+        let completed = tokio::time::timeout(Duration::from_secs(20), gathered.recv())
+            .await
+            .is_ok();
+        let summary = peer
+            .local_description()
+            .await
+            .map(|description| summarize_candidates(&description.sdp))
+            .ok_or(())?;
+        let callback_summary = callback_summary
+            .lock()
+            .map(|summary| summary.clone())
+            .map_err(|_| ())?;
+        Ok((completed, callback_summary, summary))
+    }
+
+    #[tokio::test]
+    #[ignore = "contacts configured TURN services; requires an explicit flag and a private ICE config file"]
+    async fn live_turn_relay_only_allocation_diagnostic() {
+        if std::env::var("P2PLAY_LIVE_TURN_DIAGNOSTIC").as_deref() != Ok("1") {
+            eprintln!("Live TURN diagnostic skipped; explicit opt-in flag is unset.");
+            return;
+        }
+        let config_path = std::env::var_os("P2PLAY_LIVE_ICE_CONFIG_PATH")
+            .expect("set the private ICE config path for the live TURN diagnostic");
+        let config_bytes = std::fs::read(config_path).expect("could not read private ICE config");
+        let config: Value =
+            serde_json::from_slice(&config_bytes).expect("private ICE config is not valid JSON");
+        let servers = config
+            .get("iceServers")
+            .and_then(Value::as_array)
+            .expect("private ICE config must contain an iceServers array")
+            .iter()
+            .map(|server| {
+                let urls = server
+                    .get("urls")
+                    .map(|urls| match urls {
+                        Value::String(url) => vec![url.clone()],
+                        Value::Array(urls) => urls
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect(),
+                        _ => Vec::new(),
+                    })
+                    .unwrap_or_default();
+                IceServer {
+                    urls,
+                    username: server
+                        .get("username")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    credential: server
+                        .get("credential")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let turn_servers = servers
+            .into_iter()
+            .filter(|server| server.urls.iter().any(|url| turn_transport(url).is_some()))
+            .collect::<Vec<_>>();
+        assert!(
+            !turn_servers.is_empty(),
+            "ICE config contains no TURN servers"
+        );
+        assert!(
+            turn_servers
+                .iter()
+                .all(|server| !server.username.is_empty() && !server.credential.is_empty()),
+            "TURN credentials are missing from the private ICE config"
+        );
+        let configured_transports = turn_servers
+            .iter()
+            .flat_map(|server| server.urls.iter().filter_map(|url| turn_transport(url)))
+            .collect::<BTreeSet<_>>();
+        let configured_protocols = configured_transports.into_iter().collect::<Vec<_>>();
+        let logger_installed = install_sanitized_logger();
+        assert!(
+            logger_installed,
+            "could not install sanitized ICE/TURN diagnostic logger"
+        );
+        if let Some(errors) = TURN_DIAGNOSTIC_ERRORS.get() {
+            if let Ok(mut errors) = errors.lock() {
+                errors.clear();
+            }
+        }
+        let rtc_servers = turn_servers
+            .into_iter()
+            .map(|server| RTCIceServer {
+                urls: server
+                    .urls
+                    .into_iter()
+                    .filter(|url| turn_transport(url).is_some())
+                    .collect(),
+                username: server.username,
+                credential: server.credential,
+            })
+            .collect();
+        let api = APIBuilder::new().build();
+        let peer = api
+            .new_peer_connection(RTCConfiguration {
+                ice_servers: rtc_servers,
+                ice_transport_policy: RTCIceTransportPolicy::Relay,
+                ..Default::default()
+            })
+            .await
+            .expect("could not create relay-only diagnostic peer");
+        let gathered = gather_relay_candidates(&peer).await;
+        let closed = peer.close().await;
+        assert!(closed.is_ok(), "could not close diagnostic peer");
+        let (completed, callback_summary, sdp_summary) =
+            gathered.unwrap_or_else(|_| panic!("relay-only ICE gathering failed"));
+        let callback_protocol_counts = callback_summary
+            .relay_by_protocol
+            .iter()
+            .map(|(protocol, count)| format!("{protocol}:{count}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sdp_protocol_counts = sdp_summary
+            .relay_by_protocol
+            .iter()
+            .map(|(protocol, count)| format!("{protocol}:{count}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let error_classes = TURN_DIAGNOSTIC_ERRORS
+            .get()
+            .and_then(|errors| errors.lock().ok())
+            .map(|errors| errors.iter().copied().collect::<Vec<_>>().join(","))
+            .unwrap_or_default();
+        eprintln!(
+            "Live TURN diagnostic: configured transports={}; gathering completed={}; logger installed={}; callback relay candidates={} [{}], non-relay={}; SDP relay candidates={} [{}], non-relay={}; sanitized ICE/TURN error classes={}",
+            configured_protocols.join(","),
+            completed,
+            logger_installed,
+            callback_summary.relay_count(),
+            callback_protocol_counts,
+            callback_summary.non_relay_candidates,
+            sdp_summary.relay_count(),
+            sdp_protocol_counts,
+            sdp_summary.non_relay_candidates,
+            if error_classes.is_empty() { "none" } else { &error_classes }
+        );
+        assert!(completed, "relay-only ICE gathering timed out");
+        assert_eq!(
+            callback_summary.non_relay_candidates + sdp_summary.non_relay_candidates,
+            0,
+            "relay-only ICE gathering exposed a non-relay candidate"
+        );
+        assert!(
+            callback_summary.relay_count() + sdp_summary.relay_count() > 0,
+            "TURN produced no relay candidates; inspect service logs for authentication or network errors"
+        );
+    }
+}
+
 impl Drop for RtcSession {
     fn drop(&mut self) {
         self.capture_watch.abort();

@@ -42,12 +42,12 @@ impl StreamProfile {
         }
     }
 
-    pub fn relay_limits(self) -> (u32, u32, u32, u32) {
+    pub fn relay_limits(self) -> (u32, u32, u32, u32, u32) {
         match self {
-            // Relay media fragments end at keyframes so a slow receiver can
-            // skip whole decodable units and resume without corrupting H.264.
-            Self::Phone => (960, 540, 2, 12),
-            Self::Pc => (1280, 720, 5, 12),
+            // Mobile relay spends more bits on each frame while lowering the
+            // capture rate to keep the upload and decoder queues bounded.
+            Self::Phone => (1280, 720, 4, 4, 30),
+            Self::Pc => (1280, 720, 5, 12, 60),
         }
     }
 
@@ -103,8 +103,10 @@ impl Media {
         ));
         let ffmpeg = ffmpeg_executable();
         let (max_width, max_height, bitrate_mbps, gop, level) = profile.webrtc_limits();
+        let max_framerate = 60;
         let client_size = current_client_size(hwnd as HWND)?;
-        let capture_filter = build_gfxcapture_filter(hwnd, client_size, max_width, max_height)?;
+        let capture_filter =
+            build_gfxcapture_filter(hwnd, client_size, max_width, max_height, max_framerate)?;
         let (capture_width, capture_height) =
             fit_capture_canvas(client_size.0, client_size.1, max_width, max_height)?;
         eprintln!(
@@ -115,7 +117,10 @@ impl Media {
             "hwdownload,format=bgra,scale=w='min({max_width},iw)':h='min({max_height},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,format=yuv420p"
         );
         let bitrate = format!("{bitrate_mbps}M");
-        let vbv_buffer = format!("{}k", bitrate_mbps * 100);
+        let vbv_buffer = format!(
+            "{}k",
+            one_frame_vbv_buffer_kbits(bitrate_mbps, max_framerate)
+        );
         let gop = gop.to_string();
 
         // Capture only the validated game HWND. gfxcapture uses Windows
@@ -142,7 +147,7 @@ impl Media {
                 "-c:v",
                 "h264_nvenc",
                 "-preset",
-                "p1",
+                "p3",
                 "-tune",
                 "ull",
                 "-profile:v",
@@ -165,6 +170,10 @@ impl Media {
                 "0",
                 "-rc-lookahead",
                 "0",
+                "-spatial-aq",
+                "1",
+                "-aq-strength",
+                "8",
                 "-zerolatency",
                 "1",
                 "-forced-idr",
@@ -394,17 +403,27 @@ pub(crate) fn build_gfxcapture_filter(
     client_size: (i32, i32),
     max_width: u32,
     max_height: u32,
+    max_framerate: u32,
 ) -> Result<String> {
     anyhow::ensure!(hwnd != 0, "Cannot capture a null game window handle");
+    anyhow::ensure!(max_framerate > 0, "Capture frame rate must be positive");
     let (width, height) = fit_capture_canvas(client_size.0, client_size.1, max_width, max_height)?;
     Ok(format!(
-        "gfxcapture=hwnd={hwnd}:width={width}:height={height}:capture_cursor=0:capture_border=0:display_border=0:resize_mode=scale_aspect:max_framerate=60"
+        "gfxcapture=hwnd={hwnd}:width={width}:height={height}:capture_cursor=0:capture_border=0:display_border=0:resize_mode=scale_aspect:max_framerate={max_framerate}"
     ))
+}
+
+pub(crate) fn one_frame_vbv_buffer_kbits(bitrate_mbps: u32, max_framerate: u32) -> u32 {
+    assert!(max_framerate > 0, "capture frame rate must be positive");
+    let bitrate_kbits_per_second = bitrate_mbps * 1000;
+    (bitrate_kbits_per_second + max_framerate - 1) / max_framerate
 }
 
 #[cfg(test)]
 mod profile_tests {
-    use super::{build_gfxcapture_filter, fit_capture_canvas, StreamProfile};
+    use super::{
+        build_gfxcapture_filter, fit_capture_canvas, one_frame_vbv_buffer_kbits, StreamProfile,
+    };
 
     #[test]
     fn phone_profile_uses_the_lower_bandwidth_stream() {
@@ -412,7 +431,7 @@ mod profile_tests {
             StreamProfile::Phone.webrtc_limits(),
             (1280, 720, 5, 60, "3.2")
         );
-        assert_eq!(StreamProfile::Phone.relay_limits(), (960, 540, 2, 12));
+        assert_eq!(StreamProfile::Phone.relay_limits(), (1280, 720, 4, 4, 30));
     }
 
     #[test]
@@ -421,7 +440,7 @@ mod profile_tests {
             StreamProfile::Pc.webrtc_limits(),
             (1920, 1080, 10, 60, "4.2")
         );
-        assert_eq!(StreamProfile::Pc.relay_limits(), (1280, 720, 5, 12));
+        assert_eq!(StreamProfile::Pc.relay_limits(), (1280, 720, 5, 12, 60));
     }
 
     #[test]
@@ -462,7 +481,7 @@ mod profile_tests {
             fit_capture_canvas(1920, 1200, 1920, 1080).unwrap(),
             (1728, 1080)
         );
-        let filter = build_gfxcapture_filter(42, (1920, 1200), 1920, 1080).unwrap();
+        let filter = build_gfxcapture_filter(42, (1920, 1200), 1920, 1080, 60).unwrap();
         assert!(filter.contains(":width=1728:height=1080:"));
         assert!(filter.contains(":resize_mode=scale_aspect:"));
         assert!(!filter.contains("crop"));
@@ -474,7 +493,7 @@ mod profile_tests {
             fit_capture_canvas(2048, 1280, 1920, 1080).unwrap(),
             (1728, 1080)
         );
-        let filter = build_gfxcapture_filter(42, (2048, 1280), 1920, 1080).unwrap();
+        let filter = build_gfxcapture_filter(42, (2048, 1280), 1920, 1080, 60).unwrap();
         assert!(filter.contains(":width=1728:height=1080:"));
         assert!(filter.contains(":resize_mode=scale_aspect:"));
         assert!(!filter.contains("crop"));
@@ -501,7 +520,20 @@ mod profile_tests {
         assert!(fit_capture_canvas(1080, 0, 1920, 1080).is_err());
         assert!(fit_capture_canvas(1, 1, 1920, 1080).is_err());
         assert!(fit_capture_canvas(1920, 1080, 1, 1080).is_err());
-        assert!(build_gfxcapture_filter(0, (1920, 1080), 1920, 1080).is_err());
+        assert!(build_gfxcapture_filter(0, (1920, 1080), 1920, 1080, 60).is_err());
+    }
+
+    #[test]
+    fn relay_phone_filter_caps_capture_at_30fps_without_changing_aspect() {
+        let filter = build_gfxcapture_filter(42, (1920, 1080), 1280, 720, 30).unwrap();
+        assert!(filter.contains(":width=1280:height=720:"));
+        assert!(filter.contains(":resize_mode=scale_aspect:max_framerate=30"));
+    }
+
+    #[test]
+    fn low_latency_vbv_buffer_is_about_one_frame() {
+        assert_eq!(one_frame_vbv_buffer_kbits(4, 30), 134);
+        assert_eq!(one_frame_vbv_buffer_kbits(5, 60), 84);
     }
 }
 

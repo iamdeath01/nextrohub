@@ -64,8 +64,9 @@ integration("PostgreSQL coin-only public quotes, free own-PC sessions, rights ga
     const hostList = await app.inject({ method: "GET", url: `/games/${gameId}/hosts` });
     const listedHost = hostList.json().hosts.find((item: any) => item.machineId === machineId);
     assert.ok(listedHost);
-    assert.equal(listedHost.rateCoinUnitsPerHour, 2500);
-    assert.equal(listedHost.baseRateCoinUnitsPerHour, 2500);
+    assert.equal(listedHost.rateCoinUnitsPerHour, 0);
+    assert.equal(listedHost.baseRateCoinUnitsPerHour, 0);
+    assert.equal(listedHost.sessionPriceCoinUnits, 500);
     assert.equal(listedHost.currency, "COIN");
 
     const pendingReservation = await app.inject({ method: "POST", url: "/sessions/reserve", headers: { cookie: player.cookie },
@@ -76,9 +77,12 @@ integration("PostgreSQL coin-only public quotes, free own-PC sessions, rights ga
     assert.equal(publicReservation.statusCode, 201, publicReservation.body);
     publicSessionId = publicReservation.json().session.id;
     assert.equal(publicReservation.json().quote.currency, "COIN");
-    assert.equal(publicReservation.json().quote.hardwareBaseCoinUnitsPerHour, 2500);
-    assert.ok(publicReservation.json().quote.amountCoinUnits > 0,
-      "a free title does not erase compute cost on another account's PC");
+    assert.equal(publicReservation.json().quote.coinPricingMode, "fixed_per_session");
+    assert.equal(publicReservation.json().quote.sessionPriceCoinUnits, 500);
+    assert.equal(publicReservation.json().quote.amountCoinUnits, 500);
+    assert.equal(publicReservation.json().quote.hardwareBaseCoinUnitsPerHour, 0);
+    assert.equal(publicReservation.json().session.isDemoFree, false,
+      "a demo-marked title is still charged when the player uses another account's PC");
     const cashOrder = await app.inject({ method: "POST", url: `/sessions/${publicSessionId}/payment/order`, headers: { cookie: player.cookie } });
     assert.equal(cashOrder.statusCode, 409);
     assert.match(cashOrder.json().error, /Cash checkout is disabled/);

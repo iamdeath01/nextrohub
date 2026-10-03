@@ -118,3 +118,12 @@ body.player-open{overflow:hidden}.player-shell{position:fixed;z-index:70;inset:0
 .host-steps-download:hover{color:#e5ffd3}
 @media(max-width:850px){.host-setup-grid{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:600px){.host-setup-steps{margin:22px 18px;padding:23px 20px}.host-setup-grid{grid-template-columns:1fr;gap:17px}.host-setup-grid strong{font-size:12px}}
+
+/* Fullscreen keeps browser-native video UI from stealing the touch controls. */
+.player-shell:fullscreen{width:100%;height:100%;inset:0}
+.player-shell:-webkit-full-screen{width:100%;height:100%;inset:0}
+.player-shell.is-expanded .player-identity,.player-shell.is-expanded .connection-pill,.player-shell.is-expanded .player-time,.player-shell.is-expanded .player-bottom-bar{display:none!important}
+.player-shell.is-expanded .player-topbar{justify-content:flex-end;background:none;pointer-events:none}
+.player-shell.is-expanded .player-top-actions{pointer-events:auto;opacity:.65;transition:opacity .15s}
+.player-shell.is-expanded .player-top-actions:focus-within,.player-shell.is-expanded .player-top-actions:hover{opacity:1}
+.fullscreen-notice{position:absolute;z-index:30;top:calc(env(safe-area-inset-top) + 56px);left:50%;transform:translateX(-50%);width:min(420px,85vw);padding:10px 14px;border-radius:12px;background:#162120ed;color:#e7efe9;font-size:12px;pointer-events:none;text-align:center}

@@ -5,6 +5,9 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "P2Playr — Offline PC games, streamed to you",
   description: "Find compatible offline PC games on community gaming PCs and play them from your browser.",
+  manifest: "/manifest.webmanifest",
+  appleWebApp: { capable: true, title: "P2Playr", statusBarStyle: "black-translucent" },
+  icons: { icon: "/app-icon.svg", apple: "/app-icon.png" },
 };
 
 export const viewport: Viewport = { width: "device-width", initialScale: 1, viewportFit: "cover" };

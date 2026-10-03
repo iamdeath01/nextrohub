@@ -41,14 +41,15 @@ Starter coins are not cash. There is no cash purchase, top-up, UPI payment, cash
 
 ## Pricing, refunds, and the host split
 
-The server's quote is the price to show before a paid session. Host base rates are 10–50 coins per hour. A game reference is an **operator-reviewed internal coin benchmark** used only to derive a bounded game-value multiplier; it is not an actual Steam, Epic, or other store price and is not charged directly. Never copy a current store price into this field or describe it as a store-price match.
+Shared sessions cost 5 coins (500 units) regardless of whether the player reserves 15, 30, or 60 minutes. The reservation holds this amount from the player's wallet. After confirmed playback and successful settlement, the player pays the full 5 coins and the host receives all 5 coins. There is no platform fee. If playback never becomes ready or the host is at fault, the player receives the full hold back and the host earns nothing. Personal play on the player's own PC remains free.
 
-The server adds 1% per 25 reference coins, up to a 25% game-value multiplier. It also adds 5% for each paid coin reservation measured in the preceding 15 minutes, up to 20% demand adjustment. Null or zero game reference adds no game-value adjustment; the host base rate remains the floor. Together these caps bound the hourly rate to at most 1.5 times the host base rate. The server returns the component values and reservation count in the quote, rounds to integer coin units, and locks the quote for that reservation. Later demand changes do not reprice an existing reservation or session.
-
-Demand counts active paid coin reservations that occupy host capacity and finalized sessions with a positive coin charge. Fully refunded sessions that never played, zero-charge finalized sessions, and failed sessions do not raise later quotes. The catalog, host list, host dashboard, and reservation quote use this same rule.
-
-For a **10-coin reservation** that ends after **3 coins** of play, the player receives 7 unused coins back. Of the 3-coin charge, the host receives 2.70 coins and the treasury receives 0.30 coins. For a full 30-coin charge, the host receives 27 coins and the treasury receives 3 coins. The host share is 90% and the platform fee is the exact remainder (10%); integer rounding is done in coin units. If the host is at fault, the session charge is zero and the reserved amount is refunded. Unused reservation value is returned to the player's wallet when a session ends.
+The API defaults to `COIN_PRICING_MODE=fixed_per_session` and
+`COIN_SESSION_PRICE_UNITS=500`. `FREE_PLAY_ENABLED` is deprecated and ignored,
+including when set to `true`. Existing coin sessions with no stored pricing mode
+keep the hourly rate already locked for them; new reservations use the fixed
+session price. See [COIN_PRICING.md](COIN_PRICING.md) for the response fields
+and deployment settings.
 
 ## Game reference review
 
-Reference values are set by an authorized operator through `POST /admin/games/:id/reference-price` with `gameReferencePriceCoinUnits` (an integer or `null`) and a `reason` of at least eight characters. Use a consistent internal benchmark, record the basis in the reason, and review changes before applying them. The benchmark is not a storefront lookup, quote, or cash value; demand uses measured paid reservations in the previous 15 minutes, not store popularity or an external estimate.
+Reference values are set by an authorized operator through `POST /admin/games/:id/reference-price` with `gameReferencePriceCoinUnits` (an integer or `null`) and a `reason` of at least eight characters. They remain audit metadata and do not affect the fixed session price. Do not describe a reference value as a store price or cash value.

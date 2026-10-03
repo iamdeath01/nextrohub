@@ -20,8 +20,10 @@ services:
         value: "true"
       - key: MOCK_PAYMENTS
         value: "false"
-      - key: FREE_PLAY_ENABLED
-        value: "true"
+      - key: COIN_PRICING_MODE
+        value: fixed_per_session
+      - key: COIN_SESSION_PRICE_UNITS
+        value: "500"
       - key: P2PLAY_SERVE_SITE
         value: "true"
       - key: WEB_ORIGIN

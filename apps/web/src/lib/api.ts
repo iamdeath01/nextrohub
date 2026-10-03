@@ -8,6 +8,7 @@ export type User = {
 };
 
 export type CoinCurrency = "COIN" | "INR" | null;
+export type CoinPricingMode = "fixed_per_session" | "legacy_hourly";
 
 export type Game = {
   id: string;
@@ -15,6 +16,9 @@ export type Game = {
   gameplayMode?: "unknown" | "offline" | "online";
   libraryHidden?: boolean;
   imageUrl?: string | null;
+  coinPricingMode?: CoinPricingMode;
+  sessionPriceCoinUnits?: number | null;
+  /** @deprecated Use sessionPriceCoinUnits. */
   fromPriceCoinUnits: number | null;
   availableHosts: number;
   activePlayers: number;
@@ -38,8 +42,17 @@ export type Host = {
   hostDisplayName?: string;
   gpu: string;
   ramGb?: number;
+  coinPricingMode?: CoinPricingMode;
+  sessionPriceCoinUnits?: number;
+  pricePerSessionCoinUnits?: number;
+  hostEarningsCoinUnitsPerSession?: number;
+  potentialHostEarningsCoinUnitsPerSession?: number;
+  coinScale?: number;
+  /** @deprecated Hourly pricing is no longer used for new sessions. */
   rateCoinUnitsPerHour: number;
+  /** @deprecated Hourly pricing is no longer used for new sessions. */
   baseRateCoinUnitsPerHour: number;
+  /** @deprecated Hourly pricing is no longer used for new sessions. */
   hardwareBaseCoinUnitsPerHour?: number;
   gameReferencePriceCoinUnits?: number | null;
   surgeCoinUnits?: number;
@@ -71,6 +84,10 @@ export type Session = {
   chargeCoinUnits?: number | null;
   refundCoinUnits?: number | null;
   hostEarningsCoinUnits?: number | null;
+  coinPricingMode?: CoinPricingMode | null;
+  sessionPriceCoinUnits?: number | null;
+  ownComputerFree?: boolean;
+  /** @deprecated Retained for historical session display only. */
   rateCoinUnitsPerHour?: number;
   coinScale?: number;
   // Historical INR fields are present only for legacy cash sessions.
@@ -85,9 +102,14 @@ export type Session = {
 
 export type Quote = {
   currency: "COIN";
+  coinPricingMode: "fixed_per_session";
+  sessionPriceCoinUnits: number;
   amountCoinUnits: number;
+  /** @deprecated Fixed session quotes return zero here. */
   rateCoinUnitsPerHour: number;
+  /** @deprecated Fixed session quotes return zero here. */
   baseRateCoinUnitsPerHour: number;
+  /** @deprecated Fixed session quotes return zero here. */
   hardwareBaseCoinUnitsPerHour: number;
   gameReferencePriceCoinUnits: number | null;
   gameValueMultiplierBps: number;
@@ -108,11 +130,18 @@ export type Machine = {
   cpu?: string;
   ramGb?: number;
   bandwidthMbps?: number;
+  coinPricingMode?: CoinPricingMode;
+  sessionPriceCoinUnits?: number;
+  pricePerSessionCoinUnits?: number;
+  hostEarningsCoinUnitsPerSession?: number;
+  potentialHostEarningsCoinUnitsPerSession?: number;
+  /** @deprecated Hourly pricing is no longer used for new sessions. */
   baseRateCoinUnitsPerHour: number;
   hostingEnabled: boolean;
   online: boolean;
   reliability?: number;
   earnedCoinUnits?: number;
+  /** @deprecated Hourly pricing is no longer used for new sessions. */
   potentialHostEarningsCoinUnitsPerHour?: number;
   marketActivePlayers?: number;
   currentSession?: { id: string; status: string; gameTitle?: string; startedAt?: string } | null;

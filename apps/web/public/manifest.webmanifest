@@ -1,0 +1,13 @@
+{
+  "id": "/",
+  "name": "P2Playr",
+  "short_name": "P2Playr",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#101715",
+  "theme_color": "#101715",
+  "icons": [
+    { "src": "/app-icon.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
+  ]
+}

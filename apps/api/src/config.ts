@@ -1,3 +1,5 @@
+import { DEFAULT_COIN_SESSION_PRICE_UNITS, COIN_PRICING_MODE } from "./pricing.js";
+
 export interface Config {
   port: number;
   databaseUrl: string;
@@ -5,6 +7,8 @@ export interface Config {
   secureCookies: boolean;
   mockPayments: boolean;
   freePlayEnabled: boolean;
+  coinPricingMode: typeof COIN_PRICING_MODE;
+  coinSessionPriceUnits: number;
   razorpayKeyId: string;
   razorpayKeySecret: string;
   razorpayWebhookSecret: string;
@@ -24,13 +28,25 @@ function commaList(value: string | undefined, fallback: string[]): string[] {
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
   const mockPayments = env.NODE_ENV !== "production" &&
     (env.MOCK_PAYMENTS === "true" || (env.MOCK_PAYMENTS !== "false" && !env.RAZORPAY_KEY_ID));
+  const coinPricingMode = env.COIN_PRICING_MODE ?? COIN_PRICING_MODE;
+  if (coinPricingMode !== COIN_PRICING_MODE) {
+    throw new Error(`COIN_PRICING_MODE must be ${COIN_PRICING_MODE}`);
+  }
+  const coinSessionPriceUnits = Number(env.COIN_SESSION_PRICE_UNITS ?? DEFAULT_COIN_SESSION_PRICE_UNITS);
+  if (!Number.isSafeInteger(coinSessionPriceUnits) || coinSessionPriceUnits <= 0) {
+    throw new Error("COIN_SESSION_PRICE_UNITS must be a positive safe integer");
+  }
   return {
     port: Number(env.PORT ?? env.API_PORT ?? 4000),
     databaseUrl: env.DATABASE_URL ?? "postgres://p2play:p2play@localhost:5432/p2play",
     webOrigin: env.WEB_ORIGIN ?? "http://localhost:3000",
     secureCookies: env.NODE_ENV === "production",
     mockPayments,
-    freePlayEnabled: env.FREE_PLAY_ENABLED === "true",
+    // FREE_PLAY_ENABLED is retained only for config compatibility. Shared play
+    // always follows the explicit fixed session pricing mode.
+    freePlayEnabled: false,
+    coinPricingMode,
+    coinSessionPriceUnits,
     razorpayKeyId: env.RAZORPAY_KEY_ID ?? "",
     razorpayKeySecret: env.RAZORPAY_KEY_SECRET ?? "",
     razorpayWebhookSecret: env.RAZORPAY_WEBHOOK_SECRET ?? "",

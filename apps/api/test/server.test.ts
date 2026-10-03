@@ -47,7 +47,7 @@ test("production responses add HSTS without broad subdomain scope", async () => 
   }
 });
 
-test("platform config reports free-play mode and keeps coin-only defaults", async () => {
+test("platform config reports fixed per-session coin pricing and ignores legacy free-play", async () => {
   const fetchConfig = async (env: NodeJS.ProcessEnv) => {
     const app = await buildServer(configFromEnv(env));
     try {
@@ -57,26 +57,35 @@ test("platform config reports free-play mode and keeps coin-only defaults", asyn
     } finally { await app.close(); }
   };
   assert.deepEqual(await fetchConfig({ NODE_ENV: "production" }), {
-    currency: "COIN", coinScale: 100, coinsEnabled: true, freePlayEnabled: false, cashCheckoutEnabled: false,
+    currency: "COIN", coinScale: 100, coinsEnabled: true, freePlayEnabled: false,
+    coinPricingMode: "fixed_per_session", sessionPriceCoinUnits: 500, cashCheckoutEnabled: false,
     starterCoinUnits: 10000, starterInviteRequired: false, gameplayMode: "offline", sharedDesktop: true,
-    independentDesktop: false, hostShareBasisPoints: 9000, platformFeeBasisPoints: 1000
+    independentDesktop: false, hostShareBasisPoints: 10000, platformFeeBasisPoints: 0
   });
   assert.deepEqual(await fetchConfig({ NODE_ENV: "production", RAZORPAY_KEY_ID: "rzp_test_not_live", RAZORPAY_KEY_SECRET: "test-secret" }), {
-    currency: "COIN", coinScale: 100, coinsEnabled: true, freePlayEnabled: false, cashCheckoutEnabled: false,
+    currency: "COIN", coinScale: 100, coinsEnabled: true, freePlayEnabled: false,
+    coinPricingMode: "fixed_per_session", sessionPriceCoinUnits: 500, cashCheckoutEnabled: false,
     starterCoinUnits: 10000, starterInviteRequired: false, gameplayMode: "offline", sharedDesktop: true,
-    independentDesktop: false, hostShareBasisPoints: 9000, platformFeeBasisPoints: 1000
+    independentDesktop: false, hostShareBasisPoints: 10000, platformFeeBasisPoints: 0
   });
   const configured = await fetchConfig({ NODE_ENV: "production", RAZORPAY_KEY_ID: "rzp_live_testkey", RAZORPAY_KEY_SECRET: "configured-secret" });
-  assert.deepEqual(configured, { currency: "COIN", coinScale: 100, coinsEnabled: true, freePlayEnabled: false, cashCheckoutEnabled: false,
+  assert.deepEqual(configured, { currency: "COIN", coinScale: 100, coinsEnabled: true, freePlayEnabled: false,
+    coinPricingMode: "fixed_per_session", sessionPriceCoinUnits: 500, cashCheckoutEnabled: false,
     starterCoinUnits: 10000, starterInviteRequired: false, gameplayMode: "offline", sharedDesktop: true,
-    independentDesktop: false, hostShareBasisPoints: 9000, platformFeeBasisPoints: 1000 });
+    independentDesktop: false, hostShareBasisPoints: 10000, platformFeeBasisPoints: 0 });
   assert.ok(!JSON.stringify(configured).includes("configured-secret"));
   assert.deepEqual(await fetchConfig({ NODE_ENV: "test", MOCK_PAYMENTS: "true" }), {
-    currency: "COIN", coinScale: 100, coinsEnabled: true, freePlayEnabled: false, cashCheckoutEnabled: false,
+    currency: "COIN", coinScale: 100, coinsEnabled: true, freePlayEnabled: false,
+    coinPricingMode: "fixed_per_session", sessionPriceCoinUnits: 500, cashCheckoutEnabled: false,
     starterCoinUnits: 10000, starterInviteRequired: false, gameplayMode: "offline", sharedDesktop: true,
-    independentDesktop: false, hostShareBasisPoints: 9000, platformFeeBasisPoints: 1000
+    independentDesktop: false, hostShareBasisPoints: 10000, platformFeeBasisPoints: 0
   });
-  assert.equal((await fetchConfig({ NODE_ENV: "production", FREE_PLAY_ENABLED: "true" })).freePlayEnabled, true);
+  const legacyFreeOverride = await fetchConfig({ NODE_ENV: "production", FREE_PLAY_ENABLED: "true" });
+  assert.equal(legacyFreeOverride.freePlayEnabled, false);
+  assert.equal(legacyFreeOverride.sessionPriceCoinUnits, 500);
+  assert.equal((await fetchConfig({ NODE_ENV: "production", COIN_SESSION_PRICE_UNITS: "700" })).sessionPriceCoinUnits, 700);
+  assert.throws(() => configFromEnv({ NODE_ENV: "production", COIN_PRICING_MODE: "hourly" }), /must be fixed_per_session/);
+  assert.throws(() => configFromEnv({ NODE_ENV: "production", COIN_SESSION_PRICE_UNITS: "0" }), /positive safe integer/);
 });
 
 test("legacy cash verification and mock checkout are rejected", async () => {

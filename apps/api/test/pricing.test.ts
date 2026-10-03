@@ -50,9 +50,9 @@ test("coin demand surcharge compares recent paid bookings with ready supplier ca
   assert.throws(() => coinPricePerHour(999, null, 0, 1));
 });
 
-test("coin settlement uses exact integer centicoins and returns rounding remainder to treasury", () => {
+test("fixed coin session settlement routes the full charged amount to the host", () => {
   assert.equal(usageChargeCoinUnits(2500, 30, 625), 21);
-  assert.deepEqual(splitCoinCharge(21), { hostCoinUnits: 18, treasuryFeeCoinUnits: 3 });
-  assert.deepEqual(splitCoinCharge(101), { hostCoinUnits: 90, treasuryFeeCoinUnits: 11 });
+  assert.deepEqual(splitCoinCharge(21), { hostCoinUnits: 21, treasuryFeeCoinUnits: 0 });
+  assert.deepEqual(splitCoinCharge(101), { hostCoinUnits: 101, treasuryFeeCoinUnits: 0 });
   assert.deepEqual(splitCoinCharge(0), { hostCoinUnits: 0, treasuryFeeCoinUnits: 0 });
 });

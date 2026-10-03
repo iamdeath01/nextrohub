@@ -3,7 +3,7 @@ import type { PoolClient } from "pg";
 import { pool, transaction } from "./db.js";
 import { canAdvance, isHostFault, isStaleProgress, type SessionStatus } from "./lifecycle.js";
 import {
-  coinPricePerHour, prepaidCoinUnits, settleUsagePaise, splitCoinCharge, usageChargeCoinUnits,
+  settleUsagePaise, splitCoinCharge, usageChargeCoinUnits, COIN_PRICING_MODE,
   HOST_SHARE_BASIS_POINTS, PLATFORM_FEE_BASIS_POINTS
 } from "./pricing.js";
 import { Razorpay, paymentConfirmationDecision } from "./payments.js";
@@ -22,6 +22,9 @@ export interface PublicSession {
   personalOnly: boolean; communityPublished: boolean; gameplayMode: "unknown" | "offline" | "online";
   paymentMode: string | null;
   currency: "COIN" | "INR" | null;
+  coinPricingMode: "fixed_per_session" | "legacy_hourly" | null;
+  sessionPriceCoinUnits: number | null;
+  ownComputerFree: boolean;
   playbackReadyAt: string | null;
   ratePerHourPaise: number | null; prepayAmountPaise: number | null; chargeAmountPaise: number | null;
   rateCoinUnitsPerHour: number | null; baseRateCoinUnitsPerHour: number | null; hardwareBaseCoinUnitsPerHour: number | null;
@@ -42,10 +45,11 @@ export function publicSession(row: Record<string, any>): PublicSession {
   const currency = row.currency_code === "COIN" || row.currency_code === "INR" ? row.currency_code : null;
   const coin = currency === "COIN";
   const inr = currency === "INR";
+  const ownComputerFree = Boolean(row.machine_owner_id && row.machine_owner_id === row.player_id);
   return {
     id: row.id, playerId: row.player_id, machineId: row.machine_id,
     installationId: row.installation_id, gameId: row.game_id,
-    gameTitle: row.game_title, machineName: row.machine_name, isDemoFree: row.is_demo_free,
+    gameTitle: row.game_title, machineName: row.machine_name, isDemoFree: ownComputerFree,
     // This flag selects the owner's private launch profile. A community player
     // may use a personal title, but that does not make them the machine owner.
     personalOnly: Boolean(row.personal_only) && row.player_id === row.machine_owner_id,
@@ -53,6 +57,10 @@ export function publicSession(row: Record<string, any>): PublicSession {
     gameplayMode: row.gameplay_mode ?? "unknown",
     paymentMode: row.payment_provider ?? null,
     currency,
+    coinPricingMode: coin ? (row.coin_pricing_mode ?? "legacy_hourly") : null,
+    sessionPriceCoinUnits: coin && row.prepay_coin_units !== null && row.prepay_coin_units !== undefined
+      ? Number(row.prepay_coin_units) : null,
+    ownComputerFree,
     playbackReadyAt: row.player_playback_ready_at?.toISOString() ?? null,
     status: row.status, reservedMinutes: row.reserved_minutes,
     ratePerHourPaise: inr ? row.rate_per_hour_paise : null,
@@ -103,7 +111,8 @@ export class SessionService {
   }
 
   async reserve(playerId: string, installationId: string, minutes: number): Promise<{ session: PublicSession; quote: {
-    currency: "COIN"; gameplayMode: "offline"; amountCoinUnits: number; rateCoinUnitsPerHour: number; baseRateCoinUnitsPerHour: number;
+    currency: "COIN"; gameplayMode: "offline"; coinPricingMode: "fixed_per_session"; sessionPriceCoinUnits: number;
+    amountCoinUnits: number; rateCoinUnitsPerHour: number; baseRateCoinUnitsPerHour: number;
     hardwareBaseCoinUnitsPerHour: number; gameReferencePriceCoinUnits: number | null; gameValueMultiplierBps: number;
     demandMultiplierBps: number; demandReservations15m: number; hostShareBasisPoints: number;
     platformFeeBasisPoints: number; minutes: number; coinScale: number
@@ -140,44 +149,31 @@ export class SessionService {
       const demand = await client.query(`SELECT count(*)::integer AS n FROM sessions s
         JOIN payment_orders o ON o.session_id=s.id WHERE s.game_id=$1 AND s.created_at > now() - interval '15 minutes'
         AND o.provider='coins' AND ${PAID_COIN_DEMAND_PREDICATE}`, [installation.game_id]);
-      const suppliers = await client.query(`SELECT count(DISTINCT m.id)::integer AS n
-        FROM installations i JOIN machines m ON m.id=i.machine_id JOIN games g ON g.id=i.game_id
-        WHERE i.game_id=$1 AND i.enabled AND m.hosting_enabled AND m.last_seen>now()-interval '30 seconds'
-          AND g.gameplay_mode='offline' AND NOT g.library_hidden
-          AND NOT EXISTS(SELECT 1 FROM sessions busy WHERE busy.machine_id=m.id
-            AND busy.status=ANY($3::text[]))
-          AND ((g.personal_only AND g.created_by=$2 AND m.owner_id=$2)
-            OR (g.personal_only AND g.shared_free AND g.rights_status='cleared' AND m.owner_id=g.created_by)
-            OR (g.personal_only AND g.community_published AND g.rights_status NOT IN ('revoked','blocked')
-              AND m.owner_id=g.created_by)
-            OR (NOT g.personal_only AND g.rights_status='cleared' AND NOT m.personal_only AND m.owner_id<>$2))`,
-        [installation.game_id, playerId, ["reserved", "payment_confirmed", "host_connected", "game_launched", "player_connected", "active"]]);
       const ownComputer = installation.owner_id === playerId;
       const referencePrice = installation.reference_price_coin_units === null ? null : Number(installation.reference_price_coin_units);
       const measuredDemand = Number(demand.rows[0].n);
-      const availableSuppliers = Number(suppliers.rows[0].n);
-      const launchFree = ownComputer || this.config.freePlayEnabled;
-      const effectiveReferencePrice = launchFree ? 0 : referencePrice;
-      const components = launchFree ? {
-        rateCoinUnitsPerHour: 0, baseRateCoinUnitsPerHour: 0, gameValueMultiplierBps: 10000,
-        demandMultiplierBps: 10000, demandReservations15m: 0
-      } : coinPricePerHour(Number(installation.base_rate_coin_units_per_hour), referencePrice, measuredDemand, availableSuppliers);
-      const prepay = prepaidCoinUnits(components.rateCoinUnitsPerHour, minutes);
+      const sessionPrice = ownComputer ? 0 : this.config.coinSessionPriceUnits;
+      const components = {
+        rateCoinUnitsPerHour: 0, baseRateCoinUnitsPerHour: 0,
+        gameValueMultiplierBps: 10_000, demandMultiplierBps: 10_000,
+        demandReservations15m: measuredDemand
+      };
       await client.query(`INSERT INTO sessions(id,player_id,machine_id,installation_id,game_id,status,reserved_minutes,
         rate_per_hour_paise,prepay_amount_paise,currency_code,rate_coin_units_per_hour,base_rate_coin_units_per_hour,
         game_reference_price_coin_units,prepay_coin_units,
         game_value_multiplier_bps,demand_multiplier_bps,demand_reservations_15m,host_share_basis_points,
-        platform_fee_basis_points,reservation_expires_at)
-        VALUES($1,$2,$3,$4,$5,'reserved',$6,0,0,'COIN',$7,$8,$9,$10,$11,$12,$13,$14,$15,now()+interval '5 minutes')`,
+        platform_fee_basis_points,reservation_expires_at,coin_pricing_mode)
+        VALUES($1,$2,$3,$4,$5,'reserved',$6,0,0,'COIN',$7,$8,$9,$10,$11,$12,$13,$14,$15,now()+interval '5 minutes',$16)`,
         [sessionId, playerId, installation.machine_id, installationId, installation.game_id, minutes,
-          components.rateCoinUnitsPerHour, components.baseRateCoinUnitsPerHour, effectiveReferencePrice, prepay,
+          components.rateCoinUnitsPerHour, components.baseRateCoinUnitsPerHour, referencePrice, sessionPrice,
           components.gameValueMultiplierBps, components.demandMultiplierBps,
-          components.demandReservations15m, HOST_SHARE_BASIS_POINTS, PLATFORM_FEE_BASIS_POINTS]);
-      return { ...components, referencePriceCoinUnits: effectiveReferencePrice };
+          components.demandReservations15m, HOST_SHARE_BASIS_POINTS, PLATFORM_FEE_BASIS_POINTS, COIN_PRICING_MODE]);
+      return { ...components, referencePriceCoinUnits: referencePrice, sessionPriceCoinUnits: sessionPrice };
     });
     const session = (await this.get(sessionId))!;
     this.onChanged(session);
-    return { session, quote: { currency: "COIN", gameplayMode: "offline", amountCoinUnits: pricing.rateCoinUnitsPerHour === 0 ? 0 : session.prepayCoinUnits!,
+    return { session, quote: { currency: "COIN", gameplayMode: "offline", coinPricingMode: COIN_PRICING_MODE,
+      sessionPriceCoinUnits: pricing.sessionPriceCoinUnits, amountCoinUnits: session.prepayCoinUnits!,
       rateCoinUnitsPerHour: pricing.rateCoinUnitsPerHour, baseRateCoinUnitsPerHour: pricing.baseRateCoinUnitsPerHour,
       hardwareBaseCoinUnitsPerHour: pricing.baseRateCoinUnitsPerHour, gameReferencePriceCoinUnits: pricing.referencePriceCoinUnits,
       gameValueMultiplierBps: pricing.gameValueMultiplierBps, demandMultiplierBps: pricing.demandMultiplierBps,
@@ -364,7 +360,10 @@ export class SessionService {
         const order = await client.query("SELECT provider FROM payment_orders WHERE session_id=$1", [sessionId]);
         if (order.rows[0]?.provider === "coins") {
           const reservedUnits = Number(row.prepay_coin_units ?? 0);
-          charge = isHostFault(reason) ? 0 : usageChargeCoinUnits(Number(row.rate_coin_units_per_hour ?? 0), seconds, reservedUnits);
+          const playbackConfirmed = Boolean(row.player_playback_ready_at);
+          charge = row.coin_pricing_mode === COIN_PRICING_MODE
+            ? (playbackConfirmed && !isHostFault(reason) ? reservedUnits : 0)
+            : (isHostFault(reason) ? 0 : usageChargeCoinUnits(Number(row.rate_coin_units_per_hour ?? 0), seconds, reservedUnits));
           refund = reservedUnits - charge;
           const split = splitCoinCharge(charge, Number(row.host_share_basis_points ?? HOST_SHARE_BASIS_POINTS));
           hostEarnings = split.hostCoinUnits;

@@ -10,9 +10,9 @@ const integration = process.env.P2PLAY_INTEGRATION_DB === "1" ? test : test.skip
 
 integration("coin grants, transfers, reservation spending and usage settlement are atomic", async () => {
   await assertIntegrationDatabaseIsolated();
-  const adminToken = `coin-test-${randomUUID()}`;
-  const config = configFromEnv({ ...process.env, NODE_ENV: "test", MOCK_PAYMENTS: "true", FREE_PLAY_ENABLED: "false", ADMIN_TOKEN: adminToken });
-  const app = await buildServer(config);
+    const adminToken = `coin-test-${randomUUID()}`;
+    const config = configFromEnv({ ...process.env, NODE_ENV: "test", MOCK_PAYMENTS: "true", FREE_PLAY_ENABLED: "false", ADMIN_TOKEN: adminToken });
+    const app = await buildServer(config);
   const suffix = randomUUID().slice(0, 8);
   const users: string[] = [];
   let machineId = "", gameId = "", personalGameId = "", sessionId = "";
@@ -71,6 +71,11 @@ integration("coin grants, transfers, reservation spending and usage settlement a
     assert.equal(emptyWallet.json().balanceCoinUnits, 10_000, "every new account receives the fixed signup starter balance");
     assert.equal(emptyWallet.json().inviteClaim.inviteRequired, false);
     assert.equal(emptyWallet.json().inviteClaim.starterCoinUnits, 10_000);
+    const policy = await app.inject({ method: "GET", url: "/platform/config" });
+    assert.equal(policy.json().coinPricingMode, "fixed_per_session");
+    assert.equal(policy.json().sessionPriceCoinUnits, 500);
+    assert.equal(policy.json().hostShareBasisPoints, 10_000);
+    assert.equal(policy.json().platformFeeBasisPoints, 0);
     const machine = await app.inject({ method: "POST", url: "/host/machines", headers: hostCookie,
       payload: { name: "Coin test PC", gpu: "NVIDIA RTX 4060", basePricePerHourPaise: 2500 } });
     assert.equal(machine.statusCode, 201, machine.body);
@@ -195,12 +200,19 @@ integration("coin grants, transfers, reservation spending and usage settlement a
     assert.equal(reserve.statusCode, 201, reserve.body);
     sessionId = reserve.json().session.id;
     const heldUnits = reserve.json().quote.amountCoinUnits as number;
+    assert.equal(heldUnits, 500);
+    assert.equal(reserve.json().quote.coinPricingMode, "fixed_per_session");
+    assert.equal(reserve.json().quote.sessionPriceCoinUnits, 500);
+    assert.equal(reserve.json().session.sessionPriceCoinUnits, 500);
+    assert.equal(reserve.json().session.coinPricingMode, "fixed_per_session");
     assert.equal(heldUnits, reserve.json().session.prepayCoinUnits);
-    assert.equal(reserve.json().quote.hardwareBaseCoinUnitsPerHour, 2500);
+    assert.equal(reserve.json().quote.hardwareBaseCoinUnitsPerHour, 0);
     assert.equal(reserve.json().quote.currency, "COIN");
     const paid = await app.inject({ method: "POST", url: `/sessions/${sessionId}/payment/coins`, headers: playerCookie, payload: {} });
     assert.equal(paid.statusCode, 200, paid.body);
     assert.equal(paid.json().session.status, "payment_confirmed");
+    assert.equal((await app.inject({ method: "GET", url: "/coins/wallet", headers: playerCookie })).json().balanceCoinUnits, 11_500,
+      "the fixed 500-unit quote is held as soon as coin payment is confirmed");
     const activePaidCatalog = await app.inject({ method: "GET", url: "/games" });
     const activePaidGame = activePaidCatalog.json().games.find((item: any) => item.id === gameId);
     assert.equal(activePaidGame.demandReservations15m, 1, "an active paid coin reservation counts as demand");
@@ -223,27 +235,32 @@ integration("coin grants, transfers, reservation spending and usage settlement a
     const ended = await service.end(sessionId, "player_end");
     assert.equal(ended.status, "settled");
     const chargedUnits = ended.chargeCoinUnits ?? 0;
-    assert.ok(chargedUnits > 0 && chargedUnits < 100, `30 seconds should charge exact sub-coin usage, got ${chargedUnits}`);
+    assert.equal(chargedUnits, 500, "confirmed playback charges the fixed session price regardless of elapsed seconds");
+    assert.equal(ended.refundCoinUnits, 0);
+    assert.equal(ended.hostEarningsCoinUnits, 500);
     await service.settle(sessionId);
     const playerWallet = await app.inject({ method: "GET", url: "/coins/wallet", headers: playerCookie });
     const hostWallet = await app.inject({ method: "GET", url: "/coins/wallet", headers: hostCookie });
     const recipientWallet = await app.inject({ method: "GET", url: "/coins/wallet", headers: recipientCookie });
-    const hostShare = Math.floor(chargedUnits * 0.9);
-    const treasuryFee = chargedUnits - hostShare;
-    assert.equal(playerWallet.json().balanceCoinUnits, 12_000 - chargedUnits);
-    assert.equal(hostWallet.json().balanceCoinUnits, 10_000 + hostShare);
+    const hostShare = 500;
+    assert.equal(playerWallet.json().balanceCoinUnits, 11_500);
+    assert.equal(hostWallet.json().balanceCoinUnits, 10_500);
     assert.equal(hostWallet.json().earnedCoinUnits, hostShare);
     assert.equal(recipientWallet.json().balanceCoinUnits, 11_000);
     const rows = await pool.query("SELECT user_id,kind,delta FROM coin_ledger WHERE session_id=$1 ORDER BY kind", [sessionId]);
     assert.deepEqual(rows.rows.map((row) => [row.kind, Number(row.delta)]), [
-      ["session_earn", hostShare],
-      ["session_refund", heldUnits - chargedUnits],
-      ["session_spend", -heldUnits]
+      ["session_earn", 500], ["session_spend", -500]
     ]);
+    await service.settle(sessionId);
+    const settlementCounts = await pool.query(`SELECT kind,count(*)::integer AS count FROM coin_ledger
+      WHERE session_id=$1 GROUP BY kind ORDER BY kind`, [sessionId]);
+    assert.deepEqual(settlementCounts.rows.map((row) => [row.kind, row.count]), [
+      ["session_earn", 1], ["session_spend", 1]
+    ], "repeated settlement does not duplicate the hold or host earning");
     await assert.rejects(pool.query("UPDATE coin_ledger SET delta=delta WHERE session_id=$1", [sessionId]), /append only/);
     await assert.rejects(pool.query("DELETE FROM coin_ledger WHERE session_id=$1", [sessionId]), /append only/);
     const feeRow = await pool.query("SELECT delta FROM coin_treasury_ledger WHERE session_id=$1 AND kind='session_fee'", [sessionId]);
-    assert.equal(Number(feeRow.rows[0].delta), treasuryFee);
+    assert.equal(feeRow.rowCount, 0, "the host receives the full 5-coin session price with no platform fee");
     const firstReconciliation = await app.inject({ method: "GET", url: "/admin/coins/reconciliation", headers: { "x-admin-token": adminToken } });
     assert.equal(firstReconciliation.statusCode, 200, firstReconciliation.body);
     const issuanceTotals = await pool.query("SELECT coalesce(sum(units),0)::bigint AS units FROM coin_issuances");
@@ -275,12 +292,20 @@ integration("coin grants, transfers, reservation spending and usage settlement a
     assert.equal(startupFault.status, "settled");
     assert.equal(startupFault.chargeCoinUnits, 0);
     assert.equal(startupFault.refundCoinUnits, unusedHeld);
+    assert.equal(unusedHeld, 500);
+    await service.settle(unusedId);
+    await service.settle(unusedId);
     const afterStartupRefund = await app.inject({ method: "GET", url: "/coins/wallet", headers: playerCookie });
     assert.equal(afterStartupRefund.json().balanceCoinUnits, playerBeforeStartupFault);
     const noHostEarning = await pool.query("SELECT id FROM coin_ledger WHERE session_id=$1 AND kind='session_earn'", [unusedId]);
     const noTreasuryFee = await pool.query("SELECT id FROM coin_treasury_ledger WHERE session_id=$1 AND kind='session_fee'", [unusedId]);
     assert.equal(noHostEarning.rowCount, 0);
     assert.equal(noTreasuryFee.rowCount, 0);
+    const startupLedgerCounts = await pool.query(`SELECT kind,count(*)::integer AS count FROM coin_ledger
+      WHERE session_id=$1 GROUP BY kind ORDER BY kind`, [unusedId]);
+    assert.deepEqual(startupLedgerCounts.rows.map((row) => [row.kind, row.count]), [
+      ["session_refund", 1], ["session_spend", 1]
+    ], "no-playback refunds remain idempotent across settlement retries");
     const afterRefundReconciliation = await app.inject({ method: "GET", url: "/admin/coins/reconciliation", headers: { "x-admin-token": adminToken } });
     assert.equal(afterRefundReconciliation.json().treasuryBalanceCoinUnits, treasuryBeforeStartupFault);
     assert.equal(afterRefundReconciliation.json().reconciles, true);
@@ -316,7 +341,7 @@ integration("coin grants, transfers, reservation spending and usage settlement a
     assert.equal(hostDemandRow.demandMultiplierBps, 10_000);
     const hostMachines = await app.inject({ method: "GET", url: "/host/machines", headers: hostCookie });
     const demandMachine = hostMachines.json().machines.find((item: any) => item.id === machineId);
-    assert.equal(demandMachine.potentialHostEarningsCoinUnitsPerHour, Math.floor(2_500 * 0.9));
+    assert.equal(demandMachine.potentialHostEarningsCoinUnitsPerSession, 500);
 
     // A failed row must be excluded even if it carries a positive historical
     // charge; this is a guarded fixture mutation of the successful row above.
@@ -331,7 +356,7 @@ integration("coin grants, transfers, reservation spending and usage settlement a
     assert.equal(failedHost.demandMultiplierBps, 10_000);
     const failedMachineList = await app.inject({ method: "GET", url: "/host/machines", headers: hostCookie });
     const failedMachine = failedMachineList.json().machines.find((item: any) => item.id === machineId);
-    assert.equal(failedMachine.potentialHostEarningsCoinUnitsPerHour, Math.floor(2_500 * 0.9));
+    assert.equal(failedMachine.potentialHostEarningsCoinUnitsPerSession, 500);
     const failedDemandProbe = await app.inject({ method: "POST", url: "/sessions/reserve", headers: playerCookie,
       payload: { installationId: installation.json().installation.id, minutes: 15 } });
     assert.equal(failedDemandProbe.statusCode, 201, failedDemandProbe.body);

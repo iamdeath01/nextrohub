@@ -117,6 +117,7 @@ integration("community publication keeps personal titles private until owner app
     assert.ok(publicTitle, "a published personal offline title is public despite pending publisher rights");
     assert.equal(publicTitle.communityPublished, true);
     assert.equal(publicTitle.rightsStatus, "pending");
+    assert.equal(publicTitle.isDemoFree, false, "a shared title does not advertise free playback");
     assert.ok(!publicCatalog.json().games.some((game: any) => [privateGameId, blockedGameId].includes(game.id)));
     const ownerLibrary = await app.inject({ method: "GET", url: "/me/games", headers: ownerCookie });
     assert.equal(ownerLibrary.json().games.filter((game: any) => game.id === communityGameId).length, 1,
@@ -132,12 +133,16 @@ integration("community publication keeps personal titles private until owner app
     assert.equal(signedOutHosts.json().hosts[0].personalFree, false);
     const playerHosts = await app.inject({ method: "GET", url: `/games/${communityGameId}/hosts`, headers: playerCookie });
     assert.equal(playerHosts.statusCode, 200, playerHosts.body);
+    assert.equal(playerHosts.json().game.isDemoFree, false, "the game-level free flag cannot waive shared checkout");
     assert.equal(playerHosts.json().hosts[0].personalFree, false);
-    assert.ok(playerHosts.json().hosts[0].pricePerHourCoinUnits > 0);
+    assert.equal(playerHosts.json().hosts[0].ownComputerFree, false);
+    assert.equal(playerHosts.json().hosts[0].sessionPriceCoinUnits, 500);
+    assert.equal(playerHosts.json().hosts[0].hostEarningsCoinUnitsPerSession, 500);
     const ownerHosts = await app.inject({ method: "GET", url: `/games/${communityGameId}/hosts`, headers: ownerCookie });
     assert.equal(ownerHosts.statusCode, 200, ownerHosts.body);
     assert.equal(ownerHosts.json().hosts[0].personalFree, true);
-    assert.equal(ownerHosts.json().hosts[0].pricePerHourCoinUnits, 0);
+    assert.equal(ownerHosts.json().hosts[0].ownComputerFree, true);
+    assert.equal(ownerHosts.json().hosts[0].sessionPriceCoinUnits, 0);
 
     assert.equal((await app.inject({ method: "GET", url: `/games/${privateGameId}/hosts`, headers: playerCookie })).statusCode, 404);
     assert.equal((await app.inject({ method: "GET", url: `/games/${blockedGameId}/hosts`, headers: playerCookie })).statusCode, 404);
@@ -164,7 +169,10 @@ integration("community publication keeps personal titles private until owner app
     assert.equal(reserved.json().session.personalOnly, false, "community player does not inherit the owner's private profile");
     assert.equal(reserved.json().session.communityPublished, true);
     const held = reserved.json().quote.amountCoinUnits as number;
-    assert.ok(held > 0, "a nonowner pays coins for a community personal title");
+    assert.equal(held, 500, "a nonowner pays the flat price for a community personal title");
+    assert.equal(reserved.json().quote.coinPricingMode, "fixed_per_session");
+    assert.equal(reserved.json().session.isDemoFree, false,
+      "a community title marked demo-free in storage is paid when played on another owner's PC");
     const paid = await app.inject({ method: "POST", url: `/sessions/${nonownerSessionId}/payment/coins`,
       headers: playerCookie, payload: {} });
     assert.equal(paid.statusCode, 200, paid.body);
@@ -180,16 +188,15 @@ integration("community publication keeps personal titles private until owner app
     await pool.query("UPDATE sessions SET active_at=now()-interval '30 seconds' WHERE id=$1", [nonownerSessionId]);
     const ended = await service.end(nonownerSessionId, "player_end");
     assert.equal(ended.status, "settled");
-    assert.ok((ended.chargeCoinUnits ?? 0) > 0);
-    assert.ok((ended.hostEarningsCoinUnits ?? 0) > 0);
+    assert.equal(ended.chargeCoinUnits, 500);
+    assert.equal(ended.hostEarningsCoinUnits, 500);
     const playerWallet = await app.inject({ method: "GET", url: "/coins/wallet", headers: playerCookie });
     const ownerWallet = await app.inject({ method: "GET", url: "/coins/wallet", headers: ownerCookie });
-    assert.equal(playerWallet.json().balanceCoinUnits, initialPlayerBalance - (ended.chargeCoinUnits ?? 0));
-    assert.equal(ownerWallet.json().earnedCoinUnits, ended.hostEarningsCoinUnits);
+    assert.equal(playerWallet.json().balanceCoinUnits, initialPlayerBalance - 500);
+    assert.equal(ownerWallet.json().earnedCoinUnits, 500);
     const ledger = await pool.query("SELECT user_id,kind,delta FROM coin_ledger WHERE session_id=$1 ORDER BY kind", [nonownerSessionId]);
     assert.deepEqual(ledger.rows.map((row) => [row.user_id, row.kind, Number(row.delta)]), [
       [owner.id, "session_earn", ended.hostEarningsCoinUnits],
-      [player.id, "session_refund", held - (ended.chargeCoinUnits ?? 0)],
       [player.id, "session_spend", -held]
     ]);
 
@@ -222,6 +229,8 @@ integration("community publication keeps personal titles private until owner app
     assert.equal(ownerReservation.json().quote.amountCoinUnits, 0);
     assert.equal(ownerReservation.json().session.personalOnly, true);
     assert.equal(ownerReservation.json().session.communityPublished, false);
+    assert.equal(ownerReservation.json().session.ownComputerFree, true);
+    assert.equal(ownerReservation.json().session.isDemoFree, true);
     const ownerBalanceBeforeRejectedCoins = (await app.inject({ method: "GET", url: "/coins/wallet", headers: ownerCookie })).json().balanceCoinUnits;
     const freeCoinPayment = await app.inject({ method: "POST", url: `/sessions/${ownerSessionId}/payment/coins`,
       headers: ownerCookie, payload: {} });
@@ -229,7 +238,20 @@ integration("community publication keeps personal titles private until owner app
     assert.match(freeCoinPayment.json().error, /free personal sessions/i);
     assert.equal((await app.inject({ method: "GET", url: "/coins/wallet", headers: ownerCookie })).json().balanceCoinUnits,
       ownerBalanceBeforeRejectedCoins);
-    await service.end(ownerSessionId, "player_end");
+    const freePayment = await app.inject({ method: "POST", url: `/sessions/${ownerSessionId}/payment/free`, headers: ownerCookie });
+    assert.equal(freePayment.statusCode, 200, freePayment.body);
+    for (const status of ["host_connected", "game_launched", "player_connected"] as const) {
+      await service.advance(ownerSessionId, ownerMachine.id, status);
+    }
+    await service.markPlaybackReady(ownerSessionId, owner.id);
+    const freeEnded = await service.end(ownerSessionId, "player_end");
+    assert.equal(freeEnded.status, "settled");
+    const ownPcLedger = await pool.query("SELECT kind,delta FROM coin_ledger WHERE session_id=$1", [ownerSessionId]);
+    assert.equal(ownPcLedger.rowCount, 0, "own-PC playback neither debits nor earns coins");
+    await assert.rejects(pool.query(`INSERT INTO coin_ledger(id,user_id,delta,kind,session_id)
+      VALUES($1,$2,500,'session_earn',$3)`, [randomUUID(), owner.id, ownerSessionId]), /cannot earn from their own PC/);
+    assert.equal((await app.inject({ method: "GET", url: "/coins/wallet", headers: ownerCookie })).json().balanceCoinUnits,
+      ownerBalanceBeforeRejectedCoins, "own-PC playback adds no self-play bonus");
   } finally {
     for (const sessionId of sessionIds) {
       try { await new SessionService(config).end(sessionId, "host_stop"); } catch { /* Cleanup only for unfinished test sessions. */ }

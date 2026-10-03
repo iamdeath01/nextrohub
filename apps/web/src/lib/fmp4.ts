@@ -176,7 +176,7 @@ export class RelayMediaQueue {
     this.queue.push({ unit, queuedAt });
     this.queueBytes += unit.bytes.byteLength;
     const oldest = this.queue.find(item => item.unit.kind === "media");
-    if (this.queueBytes > 256 * 1024 || (oldest && queuedAt - oldest.queuedAt > 500)) {
+    if (this.queueBytes > 192 * 1024 || (oldest && queuedAt - oldest.queuedAt > 250)) {
       let latestKeyframe = -1;
       for (let index = 0; index < this.queue.length; index += 1) {
         if (this.queue[index].unit.kind === "media" && this.queue[index].unit.keyframe) latestKeyframe = index;

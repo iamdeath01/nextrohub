@@ -40,22 +40,22 @@ test("owner can play a community-published game for free", () => {
   assert.equal(isFreeSession(game({ communityPublished: true }), host({ personalFree: true })), true);
 });
 
-test("launch-free community hosts are free for any player", () => {
-  assert.equal(isFreeSession(game({ communityPublished: true }), host({ launchFree: true })), true);
+test("old launch-free metadata does not make community sessions free", () => {
+  assert.equal(isFreeSession(game({ communityPublished: true }), host({ launchFree: true })), false);
 });
 
-test("legacy private, shared-free, and demo-free sessions remain free", () => {
+test("only private own-PC play stays free; shared and demo flags do not waive the session price", () => {
   assert.equal(isPrivateGame(game({ personalOnly: true })), true);
   assert.equal(isFreeSession(game({ personalOnly: true }), host()), true);
-  assert.equal(isFreeSession(game({ sharedFree: true }), host()), true);
-  assert.equal(isFreeSession(game({ isDemoFree: true }), host()), true);
+  assert.equal(isFreeSession(game({ personalOnly: true, sharedFree: true }), host()), false);
+  assert.equal(isFreeSession(game({ isDemoFree: true }), host()), false);
 });
 
 test("community publication takes precedence over old demo-free metadata", () => {
   assert.equal(isFreeSession(game({ communityPublished: true, isDemoFree: true }), host()), false);
 });
 
-test("community publication takes precedence over legacy free sharing for nonowners", () => {
+test("community publication and legacy sharing metadata do not waive the fixed price for nonowners", () => {
   const published = game({ communityPublished: true, sharedFree: true, personalOnly: true, isDemoFree: true });
   assert.equal(isPrivateGame(published), false);
   assert.equal(isFreeSession(published, host()), false);

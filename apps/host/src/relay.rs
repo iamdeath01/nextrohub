@@ -6,7 +6,7 @@ use crate::game::window_belongs_to;
 use crate::input::{InputEvent, InputQueueResult, InputWorker};
 use crate::media::{
     build_gfxcapture_filter, current_client_size, ffmpeg_executable, fit_capture_canvas,
-    StreamProfile,
+    one_frame_vbv_buffer_kbits, StreamProfile,
 };
 use crate::rtc::Envelope;
 use crate::window_target::GameWindowTarget;
@@ -32,10 +32,14 @@ const RELAY_UPLOAD_GRACE: std::time::Duration = std::time::Duration::from_secs(5
 const GEOMETRY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const GEOMETRY_STABLE_DEBOUNCE: Duration = Duration::from_secs(1);
 const GEOMETRY_RESTART_COOLDOWN: Duration = Duration::from_secs(2);
-// gfxcapture provides variable-rate frames: a 12-frame GOP can last much
-// longer than 200 ms in a menu or a game rendering below 60 fps. Cut only on
-// video IDRs, but request those by media time as well as by frame count.
-const RELAY_KEYFRAME_EXPRESSION: &str = "expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+0.2))";
+// gfxcapture provides variable-rate frames. Cut only on video IDRs, with a
+// media-time request plus a short GOP as a frame-count upper bound.
+const RELAY_KEYFRAME_INTERVAL_MILLIS: u64 = 125;
+
+fn relay_keyframe_expression() -> String {
+    let interval_seconds = RELAY_KEYFRAME_INTERVAL_MILLIS as f64 / 1000.0;
+    format!("expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+{interval_seconds:.3}))")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CaptureGeometry {
@@ -119,7 +123,7 @@ fn geometry_for_client_size(
     client_size: (i32, i32),
     profile: StreamProfile,
 ) -> Result<CaptureGeometry> {
-    let (max_width, max_height, _, _) = profile.relay_limits();
+    let (max_width, max_height, _, _, _) = profile.relay_limits();
     Ok(CaptureGeometry {
         hwnd_id: 0,
         client_size,
@@ -424,17 +428,22 @@ impl RelayEncoder {
         if !window_belongs_to(pid, hwnd_id as HWND) {
             bail!("Game window changed before relay capture");
         }
-        let (max_width, max_height, bitrate_mbps, gop) = profile.relay_limits();
+        let (max_width, max_height, bitrate_mbps, gop, max_framerate) = profile.relay_limits();
         let (capture_width, capture_height) =
             fit_capture_canvas(client_size.0, client_size.1, max_width, max_height)?;
         eprintln!(
             "HTTPS relay {session_id}: capturing client {}x{} into {}x{} canvas",
             client_size.0, client_size.1, capture_width, capture_height
         );
-        let capture_filter = build_gfxcapture_filter(hwnd_id, client_size, max_width, max_height)?;
+        let capture_filter =
+            build_gfxcapture_filter(hwnd_id, client_size, max_width, max_height, max_framerate)?;
         let filter = format!("hwdownload,format=bgra,scale=w='min({max_width},iw)':h='min({max_height},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,format=yuv420p");
         let bitrate = format!("{bitrate_mbps}M");
-        let vbv = format!("{}k", bitrate_mbps * 100);
+        let vbv = format!(
+            "{}k",
+            one_frame_vbv_buffer_kbits(bitrate_mbps, max_framerate)
+        );
+        let keyframe_expression = relay_keyframe_expression();
         let mut child = Command::new(ffmpeg_executable())
             .creation_flags(0x08000000) // CREATE_NO_WINDOW: no encoder console over the game.
             .args([
@@ -475,7 +484,7 @@ impl RelayEncoder {
                 "-c:v",
                 "h264_nvenc",
                 "-preset",
-                "p1",
+                "p3",
                 "-tune",
                 "ull",
                 "-profile:v",
@@ -493,11 +502,15 @@ impl RelayEncoder {
                 "-g",
                 &gop.to_string(),
                 "-force_key_frames:v",
-                RELAY_KEYFRAME_EXPRESSION,
+                &keyframe_expression,
                 "-bf",
                 "0",
                 "-rc-lookahead",
                 "0",
+                "-spatial-aq",
+                "1",
+                "-aq-strength",
+                "8",
                 "-zerolatency",
                 "1",
                 "-forced-idr",
@@ -827,8 +840,9 @@ pub async fn stream(
 #[cfg(test)]
 mod tests {
     use super::{
-        geometry_for_client_size, FragmentedMp4Packetizer, GeometryChangeDetector, Mp4Unit,
-        PendingRelayUnits, RelayUploadQueue, MAX_RELAY_UNIT_BYTES,
+        geometry_for_client_size, relay_keyframe_expression, FragmentedMp4Packetizer,
+        GeometryChangeDetector, Mp4Unit, PendingRelayUnits, RelayUploadQueue, MAX_RELAY_UNIT_BYTES,
+        RELAY_KEYFRAME_INTERVAL_MILLIS,
     };
     use crate::media::StreamProfile;
     use std::time::{Duration, Instant};
@@ -871,6 +885,23 @@ mod tests {
     }
 
     #[test]
+    fn phone_relay_requests_125ms_idrs_and_uses_four_frame_gop_at_30fps() {
+        let (width, height, bitrate_mbps, gop, max_framerate) = StreamProfile::Phone.relay_limits();
+        assert_eq!(
+            (width, height, bitrate_mbps, gop, max_framerate),
+            (1280, 720, 4, 4, 30)
+        );
+        assert_eq!(RELAY_KEYFRAME_INTERVAL_MILLIS, 125);
+        assert_eq!(
+            relay_keyframe_expression(),
+            "expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+0.125))"
+        );
+        // At 30fps, the first frame on or after 125ms is the fourth frame.
+        assert_eq!((125 * max_framerate + 999) / 1000, 4);
+        assert_eq!(4 * 1000 / max_framerate, 133);
+    }
+
+    #[test]
     fn packetizer_rejects_unbounded_and_overlarge_boxes() {
         let mut packetizer = FragmentedMp4Packetizer::default();
         assert!(packetizer
@@ -899,8 +930,8 @@ mod tests {
         let start = Instant::now();
         let initial = geometry_for_client_size((2048, 1280), StreamProfile::Phone).unwrap();
         let widescreen = geometry_for_client_size((1920, 1080), StreamProfile::Phone).unwrap();
-        assert_eq!(initial.canvas_size, (864, 540));
-        assert_eq!(widescreen.canvas_size, (960, 540));
+        assert_eq!(initial.canvas_size, (1152, 720));
+        assert_eq!(widescreen.canvas_size, (1280, 720));
 
         let mut detector = GeometryChangeDetector::new(initial, start);
         assert_eq!(
@@ -966,10 +997,19 @@ mod tests {
         let mut replacement = initial;
         replacement.hwnd_id = 2;
         let mut detector = GeometryChangeDetector::new(initial, start);
-        assert_eq!(detector.observe(replacement, start + Duration::from_secs(1)), None);
-        assert_eq!(detector.observe(replacement, start + Duration::from_secs(2)), Some(replacement));
+        assert_eq!(
+            detector.observe(replacement, start + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            detector.observe(replacement, start + Duration::from_secs(2)),
+            Some(replacement)
+        );
         detector.restarted(replacement, start + Duration::from_secs(2));
-        assert_eq!(detector.observe(replacement, start + Duration::from_secs(3)), None);
+        assert_eq!(
+            detector.observe(replacement, start + Duration::from_secs(3)),
+            None
+        );
     }
 
     #[test]

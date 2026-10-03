@@ -11,7 +11,7 @@ import { WalletModal } from "@/components/WalletModal";
 import { SessionHistoryModal } from "@/components/SessionHistoryModal";
 import { RecoveryCodeModal } from "@/components/RecoveryCodeModal";
 import { loadPlayMode, savePlayMode, type PlayMode } from "@/lib/playModePreference";
-import { checkoutOptions, type PlatformPaymentConfig } from "@/lib/checkoutOptions";
+import { checkoutOptions, DEFAULT_SESSION_PRICE_COIN_UNITS, type PlatformPaymentConfig } from "@/lib/checkoutOptions";
 import { checkoutWalletAction } from "@/lib/checkoutWalletAction";
 import { mergeLibraryGames } from "@/lib/library";
 import { isFreeSession, isPrivateGame } from "@/lib/gameAccess";
@@ -23,13 +23,10 @@ function savedPlayMode(): PlayMode {
   catch { return coarsePointer ? "phone" : "pc"; }
 }
 
-function GameCard({ game, index, onClick, launchFree }: { game: Game; index: number; onClick: () => void; launchFree: boolean }) {
+function GameCard({ game, index, onClick, coinScale, sessionPriceCoinUnits }: { game: Game; index: number; onClick: () => void; coinScale: number; sessionPriceCoinUnits: number }) {
   const live = game.availableHosts > 0;
-  const gameOffer = game.communityPublished ? launchFree || game.fromPriceCoinUnits === 0 ? "Free during launch" : game.fromPriceCoinUnits != null ? `From ${coinAmount(game.fromPriceCoinUnits, 100)} coins/hr` : "Community · coin play"
-    : game.sharedFree ? "Shared · free on the host PC"
-      : isPrivateGame(game) ? "Private · free on your PC"
-        : game.isDemoFree ? "Free campus play"
-          : game.fromPriceCoinUnits != null ? `From ${coinAmount(game.fromPriceCoinUnits, 100)} coins/hr` : "See host options";
+  const gameOffer = isPrivateGame(game) ? "Free on your PC" :
+    `${coinAmount(game.sessionPriceCoinUnits ?? sessionPriceCoinUnits, coinScale)} coins/session`;
   return <button className={`game-card card-art-${index % 6}`} onClick={onClick} aria-label={`View hosts for ${game.title}`}>
     {game.imageUrl && <span className="game-card-image" style={{ backgroundImage: `url(${game.imageUrl})` }}/>}
     <span className="game-card-shine"/>
@@ -43,11 +40,6 @@ function coinAmount(units: number, scale: number) {
   return (units / (scale || 100)).toLocaleString(undefined, { maximumFractionDigits: 2 });
 }
 
-function multiplier(basisPoints?: number) {
-  if (basisPoints === undefined) return "—";
-  return `${(basisPoints / 10000).toLocaleString(undefined, { maximumFractionDigits: 2 })}×`;
-}
-
 function newSessionErrorMessage(cause: unknown, isFree: boolean) {
   const message = cause instanceof Error ? cause.message : "";
   if (/cash checkout is disabled|different payment method is already selected/i.test(message)) {
@@ -56,12 +48,12 @@ function newSessionErrorMessage(cause: unknown, isFree: boolean) {
       : "This coin reservation could not be confirmed. Review the quote and try again.";
   }
   if (/not enough coins|insufficient.*balance/i.test(message)) {
-    return "Not enough coins for this reservation. Open your wallet or choose a shorter play time.";
+    return "Not enough coins for this session. Open your wallet and try again.";
   }
   return message || "Could not start your session.";
 }
 
-function HostPicker({ game, onClose, onPlay, coinScale, launchFree }: { game: Game; onClose: () => void; onPlay: (host: Host) => void; coinScale: number; launchFree: boolean }) {
+function HostPicker({ game, onClose, onPlay, coinScale, sessionPriceCoinUnits }: { game: Game; onClose: () => void; onPlay: (host: Host) => void; coinScale: number; sessionPriceCoinUnits: number }) {
   const [hosts, setHosts] = useState<Host[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -75,19 +67,18 @@ function HostPicker({ game, onClose, onPlay, coinScale, launchFree }: { game: Ga
     finally { setLoading(false); }
   }, [game.id, game.gameplayMode]);
   useEffect(() => { void load(); const refresh = window.setInterval(() => void load(), 15000); return () => window.clearInterval(refresh); }, [load]);
-  const communityLaunchFree = launchFree || hosts.some(host => host.launchFree === true);
-
   return <div className="modal-backdrop" onMouseDown={onClose}><section className="host-picker surface" role="dialog" aria-modal="true" aria-label={`${game.title} hosts`} onMouseDown={event => event.stopPropagation()}>
-    <div className="picker-heading"><div><span className="eyebrow">{isPrivateGame(game) ? "YOUR GAMING PC" : "CHOOSE A HOST PC"}</span><h2>{game.title}</h2><p>{game.sharedFree && !game.communityPublished ? "Play the game shared by this host." : isPrivateGame(game) ? "Stream this private game from your own PC." : communityLaunchFree ? "Community games are free during launch." : "Choose a host by connection and coin rate."}</p></div><button className="icon-button" onClick={onClose} aria-label="Close"><X size={22}/></button></div>
+    <div className="picker-heading"><div><span className="eyebrow">{isPrivateGame(game) ? "YOUR GAMING PC" : "CHOOSE A HOST PC"}</span><h2>{game.title}</h2><p>{isPrivateGame(game) ? "Stream this private game from your own PC." : `Community play costs ${coinAmount(game.sessionPriceCoinUnits ?? sessionPriceCoinUnits, coinScale)} coins per session. Your own PC is free.`}</p></div><button className="icon-button" onClick={onClose} aria-label="Close"><X size={22}/></button></div>
     <div className="picker-summary"><span><span className="live-dot"/> {loading ? "Finding available PCs…" : error ? "PC availability couldn’t be checked" : `${hosts.length} ${hosts.length === 1 ? "PC" : "PCs"} available now · ${game.activePlayers} playing`}</span><span><ShieldCheck size={15}/>{isPrivateGame(game) ? "Only your account can start this game" : "Host availability is checked live"}</span></div>
     {loading ? <div className="picker-state"><div className="skeleton-row"/><div className="skeleton-row"/></div> : error ? <div className="picker-state"><CircleHelp size={30}/><h3>Couldn't load hosts</h3><p>{error}</p><button className="button button-secondary" onClick={() => void load()}>Try again</button></div> : hosts.length === 0 ? <div className="picker-state"><MonitorPlay size={34}/><h3>No PC online for this game yet</h3><p>Hosts choose when their gaming PCs are available. Check back shortly or browse another offline game.</p><button className="button button-secondary" onClick={onClose}>Browse offline games</button></div> : <div className="host-list">
       {hosts.map((host, index) => {
-        const launchFreeForHost = launchFree || host.launchFree === true;
-        const freeForHost = launchFreeForHost || isFreeSession(game, host);
+        const freeForHost = isFreeSession(game, host);
         const personalPlay = isPrivateGame(game) || host.personalFree === true;
+        const pricePerSession = host.sessionPriceCoinUnits ?? host.pricePerSessionCoinUnits ?? game.sessionPriceCoinUnits ?? sessionPriceCoinUnits;
+        const hostShare = host.hostEarningsCoinUnitsPerSession ?? host.potentialHostEarningsCoinUnitsPerSession ?? pricePerSession;
         return <div className={`host-option ${index === 0 ? "best-host" : ""}`} key={host.installationId}>
         <div className="host-rank"><div className="host-icon"><MonitorPlay size={21}/></div><div><span className="host-badge">{index === 0 ? <><Zap size={13}/> BEST CONNECTION</> : `OPTION ${index + 1}`}</span><h3>{host.gpu}</h3><span className="muted">Hosted by {host.hostDisplayName || "Community host"} · {host.name}{host.ramGb ? ` · ${host.ramGb} GB RAM` : ""}</span></div></div>
-        <div className="host-facts"><div><span>CONNECTION</span><strong className="quality-text"><Signal size={16}/> {host.connectionQuality || "Available"}</strong><small>{host.latencyMs === null || host.latencyMs === undefined ? "Measured on connect" : `${host.latencyMs} ms estimated`}</small></div><div><span>RELIABILITY SCORE</span><strong>{host.reliability === undefined ? "New host" : `${Math.round(host.reliability)}/100`}</strong><small>Based on session history</small></div><div><span>PRICE</span><strong>{freeForHost ? "Free" : `${coinAmount(host.rateCoinUnitsPerHour, coinScale)} coins`}<em>{personalPlay ? " personal play" : launchFreeForHost ? " during launch" : freeForHost ? " free play" : "/hour"}</em></strong>{!freeForHost && <small>{host.gameReferencePriceCoinUnits === undefined || host.gameReferencePriceCoinUnits === null ? "Game reference value unavailable" : `Game reference value ${coinAmount(host.gameReferencePriceCoinUnits, coinScale)} coins`} · value {multiplier(host.gameValueMultiplierBps)} · demand {multiplier(host.demandMultiplierBps)}{host.demandReservations15m !== undefined ? ` · ${host.demandReservations15m} recent reservations` : ""}</small>}{!personalPlay && launchFreeForHost && <small>Host earnings are 0 during launch and may begin when payments launch.</small>}{!personalPlay && !freeForHost && host.potentialHostEarningsCoinUnitsPerHour !== undefined && <small>Host share: {coinAmount(host.potentialHostEarningsCoinUnitsPerHour, coinScale)} coins/hr estimate</small>}</div></div>
+        <div className="host-facts"><div><span>CONNECTION</span><strong className="quality-text"><Signal size={16}/> {host.connectionQuality || "Available"}</strong><small>{host.latencyMs === null || host.latencyMs === undefined ? "Measured on connect" : `${host.latencyMs} ms estimated`}</small></div><div><span>RELIABILITY SCORE</span><strong>{host.reliability === undefined ? "New host" : `${Math.round(host.reliability)}/100`}</strong><small>Based on session history</small></div><div><span>SESSION PRICE</span><strong>{freeForHost ? "Free" : `${coinAmount(pricePerSession, coinScale)} coins`}<em>{personalPlay ? " personal play" : " /session"}</em></strong>{!freeForHost && <small>Host receives {coinAmount(hostShare, coinScale)} coins after playback starts.</small>}</div></div>
         <button className={`button ${index === 0 ? "button-primary" : "button-secondary"} host-play`} onClick={() => onPlay(host)}>Play on this PC <ArrowRight size={17}/></button>
       </div>;
       })}
@@ -111,13 +102,11 @@ function Checkout({ game, host, onClose, onStarted, onOpenWallet, walletRevision
   const privateGame = isPrivateGame(game);
   const personalFree = host.personalFree === true;
   const personalPlay = privateGame || personalFree;
-  const launchFree = platformConfig?.freePlayEnabled === true || host.launchFree === true;
-  const isFree = launchFree || isFreeSession(game, host);
-  const launchFreePublicPlay = launchFree && !personalPlay;
-  const legacyFree = game.communityPublished !== true && (game.sharedFree === true || game.isDemoFree === true);
-  const paymentOptions = checkoutOptions(privateGame, isFree || legacyFree, platformConfig);
+  const isFree = personalPlay || isFreeSession(game, host);
+  const paymentOptions = checkoutOptions(isFree, platformConfig);
   const coinScale = currentQuote?.coinScale ?? platformConfig?.coinScale ?? walletScale;
-  const estimatedCoinUnits = isFree ? 0 : currentQuote?.amountCoinUnits ?? Math.ceil(host.rateCoinUnitsPerHour * minutes / 60);
+  const estimatedCoinUnits = isFree ? 0 : currentQuote?.amountCoinUnits ?? host.sessionPriceCoinUnits ??
+    host.pricePerSessionCoinUnits ?? game.sessionPriceCoinUnits ?? platformConfig?.sessionPriceCoinUnits ?? DEFAULT_SESSION_PRICE_COIN_UNITS;
   const walletAction = checkoutWalletAction({ isFree, quoteConfirmed: currentQuote !== null, walletLoading, balanceCoinUnits: coinBalanceUnits, requiredCoinUnits: estimatedCoinUnits });
   const coinDisplay = (units: number) => coinAmount(units, coinScale);
   const refreshWallet = useCallback(async () => {
@@ -140,15 +129,6 @@ function Checkout({ game, host, onClose, onStarted, onOpenWallet, walletRevision
     try { savePlayMode(window.localStorage, mode); } catch { /* The current choice still applies to this session. */ }
   }
 
-  function preparePhoneMode() {
-    if (playMode !== "phone" || document.fullscreenElement) return;
-    const fullscreen = document.documentElement.requestFullscreen?.();
-    void fullscreen?.then(() => {
-      const orientation = screen.orientation as ScreenOrientation & { lock?: (mode: string) => Promise<void> };
-      return orientation.lock?.("landscape");
-    }).catch(() => {});
-  }
-
   async function startSession() {
     if (game.gameplayMode !== "offline") {
       setError("This game isn’t confirmed for offline play.");
@@ -158,7 +138,6 @@ function Checkout({ game, host, onClose, onStarted, onOpenWallet, walletRevision
       setError(paymentConfigLoading ? "Checking coin availability…" : "Coin play is unavailable right now.");
       return;
     }
-    preparePhoneMode();
     setBusy(true); setError(""); setQuoteNotice("");
     let sessionId: string | undefined;
     try {
@@ -166,12 +145,14 @@ function Checkout({ game, host, onClose, onStarted, onOpenWallet, walletRevision
       const reservation = await post<{ session: Session; quote: Quote }>("/sessions/reserve", { installationId: host.installationId, minutes });
       sessionId = reservation.session.id;
       const quote = reservation.quote;
-      const quoteChanged = currentQuote !== null && (quote.amountCoinUnits !== currentQuote.amountCoinUnits || quote.rateCoinUnitsPerHour !== currentQuote.rateCoinUnitsPerHour || quote.baseRateCoinUnitsPerHour !== currentQuote.baseRateCoinUnitsPerHour || quote.hardwareBaseCoinUnitsPerHour !== currentQuote.hardwareBaseCoinUnitsPerHour || quote.gameReferencePriceCoinUnits !== currentQuote.gameReferencePriceCoinUnits || quote.gameValueMultiplierBps !== currentQuote.gameValueMultiplierBps || quote.demandMultiplierBps !== currentQuote.demandMultiplierBps || quote.demandReservations15m !== currentQuote.demandReservations15m || quote.hostShareBasisPoints !== currentQuote.hostShareBasisPoints || quote.platformFeeBasisPoints !== currentQuote.platformFeeBasisPoints);
+      const quoteChanged = currentQuote !== null && (quote.coinPricingMode !== currentQuote.coinPricingMode ||
+        quote.sessionPriceCoinUnits !== currentQuote.sessionPriceCoinUnits || quote.amountCoinUnits !== currentQuote.amountCoinUnits ||
+        quote.hostShareBasisPoints !== currentQuote.hostShareBasisPoints);
       const needsQuoteReview = !currentQuote || quoteChanged;
       if (!isFree && needsQuoteReview) {
         await post(`/sessions/${sessionId}/end`); sessionId = undefined;
         setReviewQuote(quote);
-        setQuoteNotice(`${currentQuote ? "The coin rate changed. Review the updated" : "Review the confirmed"} ${coinDisplay(quote.amountCoinUnits)}-coin total and pricing details before starting.`);
+        setQuoteNotice(`${currentQuote ? "The session price changed. Review the updated" : "Review the confirmed"} ${coinDisplay(quote.amountCoinUnits)}-coin session price before starting.`);
         return;
       }
       const result = isFree
@@ -188,34 +169,27 @@ function Checkout({ game, host, onClose, onStarted, onOpenWallet, walletRevision
 
   return <div className="modal-backdrop" onMouseDown={onClose}><section className="checkout-modal surface" role="dialog" aria-modal="true" aria-label="Start game" onMouseDown={event => event.stopPropagation()}>
     <div className="checkout-top"><span className="eyebrow">READY TO PLAY?</span><button className="icon-button" onClick={onClose} aria-label="Close"><X size={21}/></button></div>
-    <h2>{personalPlay ? "Play from your PC." : isFree ? "Play for free." : "One step to game time."}</h2><p className="muted">{isFree ? "Choose your play time. No coins or wallet are needed." : "Choose your play time. The coin quote is locked before your session starts."}</p>
+    <h2>{personalPlay ? "Play from your PC." : isFree ? "Play for free." : "One step to game time."}</h2><p className="muted">{isFree ? "Choose your play time. Your own PC is free to play." : "Choose a session length. The fixed session price is paid upfront."}</p>
     <div className="checkout-game"><span className="checkout-game-icon"><Gamepad2 size={22}/></span><div><strong>{game.title}</strong><span>{!(host.gpu || "").trim() || host.gpu.trim().toLowerCase() === "unknown" ? "Gaming PC" : host.gpu} · {host.connectionQuality || "Available connection"}</span></div></div>
     <div className="play-mode-picker" role="group" aria-label="Choose how you will play">
       <button type="button" className={playMode === "phone" ? "selected" : ""} aria-pressed={playMode === "phone"} onClick={() => setAndSaveMode("phone")}><Smartphone size={20}/><span><strong>Phone</strong><small>Touch controls · landscape recommended</small></span></button>
       <button type="button" className={playMode === "pc" ? "selected" : ""} aria-pressed={playMode === "pc"} onClick={() => setAndSaveMode("pc")}><MonitorPlay size={20}/><span><strong>PC</strong><small>Keyboard and mouse</small></span></button>
     </div>
-    <div className="checkout-section-title"><span>PLAY TIME</span><span>{isFree ? personalPlay ? "Free personal play" : launchFreePublicPlay ? "Free during launch" : "Free play" : `${coinDisplay(currentQuote?.rateCoinUnitsPerHour ?? host.rateCoinUnitsPerHour)} coins/hour`}</span></div>
+    <div className="checkout-section-title"><span>PLAY TIME</span><span>{isFree ? "Free on your PC" : `${coinDisplay(currentQuote?.sessionPriceCoinUnits ?? estimatedCoinUnits)} coins/session`}</span></div>
     <div className="duration-options">{([15, 30, 60] as const).map(value => <button key={value} className={minutes === value ? "selected" : ""} onClick={() => { setMinutes(value); setReviewQuote(null); setError(""); setQuoteNotice(""); }}><strong>{value}</strong><span>min</span></button>)}</div>
-    {isFree ? <div className="price-total"><span>{personalPlay ? "Personal play" : launchFreePublicPlay ? "Free during launch" : "Free play"}</span><strong>Free</strong></div> : <div className="price-lines">
-      {currentQuote ? <>
-        <div><span>Host base rate</span><strong>{coinDisplay(currentQuote.baseRateCoinUnitsPerHour)} coins/hour</strong></div>
-        <div><span>Hardware reference</span><strong>{coinDisplay(currentQuote.hardwareBaseCoinUnitsPerHour)} coins/hour</strong></div>
-        <div><span>Game reference value</span><strong>{currentQuote.gameReferencePriceCoinUnits === null ? "Not available" : `${coinDisplay(currentQuote.gameReferencePriceCoinUnits)} coins`}</strong></div>
-        <div><span>Game value adjustment</span><strong>{multiplier(currentQuote.gameValueMultiplierBps)}</strong></div>
-        <div><span>Demand adjustment · {currentQuote.demandReservations15m} recent reservations</span><strong>{multiplier(currentQuote.demandMultiplierBps)}</strong></div>
-        <div><span>Adjusted hourly rate</span><strong>{coinDisplay(currentQuote.rateCoinUnitsPerHour)} coins/hour</strong></div>
-      </> : <div><span>Live quote</span><strong>Confirmed before play starts</strong></div>}
-      <div className="price-total"><span>Total · {minutes} min</span><strong>{coinDisplay(estimatedCoinUnits)} coins</strong></div>
-      {currentQuote && <small className="field-hint">Host receives {currentQuote.hostShareBasisPoints / 100}% of each settled charge; {currentQuote.platformFeeBasisPoints / 100}% goes to the platform treasury. The split is included in the price.</small>}
+    {isFree ? <div className="price-total"><span>Personal play</span><strong>Free</strong></div> : <div className="price-lines">
+      {currentQuote ? <div><span>Fixed session price</span><strong>{coinDisplay(currentQuote.sessionPriceCoinUnits)} coins</strong></div> : <div><span>Fixed session price</span><strong>{coinDisplay(estimatedCoinUnits)} coins</strong></div>}
+      <div className="price-total"><span>Pay upfront · {minutes}-minute session</span><strong>{coinDisplay(estimatedCoinUnits)} coins</strong></div>
+      <small className="field-hint">The host receives the full session price after playback is confirmed. If the game never starts, your coins are refunded in full.</small>
     </div>}
     {error && <div className="inline-error" role="alert">{error}</div>}{quoteNotice && <div className="picker-summary" role="status">{quoteNotice}</div>}
-      {(paymentOptions.showPlay || paymentOptions.showCoins) && <button className="button button-primary full checkout-pay" onClick={() => void startSession()} disabled={busy || (!isFree && currentQuote !== null && (walletLoading || coinBalanceUnits === null || coinBalanceUnits < estimatedCoinUnits))} title={!isFree && currentQuote !== null && coinBalanceUnits === null && !walletLoading ? "Wallet balance unavailable" : undefined}>{!isFree && <Coins size={17} />}{busy ? "Starting your session…" : isFree ? personalPlay ? "Play from my PC" : launchFreePublicPlay ? "Play free during launch" : "Start free session" : currentQuote === null ? "Review live coin quote" : walletLoading ? "Checking wallet…" : coinBalanceUnits === null ? "Wallet unavailable" : coinBalanceUnits < estimatedCoinUnits ? `Need ${coinDisplay(estimatedCoinUnits)} coins · balance ${coinDisplay(coinBalanceUnits)}` : `Use ${coinDisplay(estimatedCoinUnits)} coins`}<ArrowRight size={19}/></button>}
+      {(paymentOptions.showPlay || paymentOptions.showCoins) && <button className="button button-primary full checkout-pay" onClick={() => void startSession()} disabled={busy || (!isFree && currentQuote !== null && (walletLoading || coinBalanceUnits === null || coinBalanceUnits < estimatedCoinUnits))} title={!isFree && currentQuote !== null && coinBalanceUnits === null && !walletLoading ? "Wallet balance unavailable" : undefined}>{!isFree && <Coins size={17} />}{busy ? "Starting your session…" : isFree ? "Play from my PC" : currentQuote === null ? "Review session price" : walletLoading ? "Checking wallet…" : coinBalanceUnits === null ? "Wallet unavailable" : coinBalanceUnits < estimatedCoinUnits ? `Need ${coinDisplay(estimatedCoinUnits)} coins · balance ${coinDisplay(coinBalanceUnits)}` : `Pay ${coinDisplay(estimatedCoinUnits)} coins`}<ArrowRight size={19}/></button>}
       {walletAction === "retry" && <div className="picker-summary" role="alert"><span>{walletError || "Your wallet balance is unavailable."}</span><button className="button button-outline" type="button" onClick={() => void refreshWallet()} disabled={walletLoading}>Retry balance</button><button className="button button-outline" type="button" onClick={onOpenWallet}>Open wallet</button></div>}
-      {walletAction === "open" && <div className="picker-summary" role="status"><span>Not enough coins. Open your wallet to claim an eligible invite, then return here.</span><button className="button button-outline" type="button" onClick={onOpenWallet}>Open wallet</button></div>}
+      {walletAction === "open" && <div className="picker-summary" role="status"><span>Not enough coins for this session. New accounts receive 100 starter coins automatically; open your wallet to check your balance.</span><button className="button button-outline" type="button" onClick={onOpenWallet}>Open wallet</button></div>}
       {paymentOptions.paidPublic && !platformConfig && <div className={paymentConfigError ? "inline-error" : "picker-summary"} role={paymentConfigError ? "alert" : "status"}>{paymentConfigLoading ? "Checking coin availability…" : paymentConfigError ? <>Coin pricing could not be checked. Paid play is paused. <button className="button button-outline" type="button" onClick={() => void paymentConfigRetry()} disabled={paymentConfigLoading}>Retry</button></> : "Checking coin availability…"}</div>}
       {paymentOptions.paidPublic && platformConfig && !paymentOptions.showCoins && <div className="picker-summary" role="status">Coin play is unavailable for this game right now.</div>}
-      {!isFree && <small className="field-hint" style={{ display: "block", textAlign: "center" }}>Your wallet reserves the quoted amount before play. Unused coins are returned when the session ends.</small>}
-      {isFree && <p className="checkout-note"><ShieldCheck size={15}/>{privateGame ? "Only your account can launch this game." : personalFree ? "Your own PC is free for you to play." : launchFreePublicPlay ? "Free for every signed-in player during launch. No coin wallet is needed." : "Free session. No coins are needed."}</p>}
+      {!isFree && <small className="field-hint" style={{ display: "block", textAlign: "center" }}>Ending early does not refund unused time. A full refund is issued if the game never starts.</small>}
+      {isFree && <p className="checkout-note"><ShieldCheck size={15}/>{privateGame ? "Only your account can launch this game." : "Your own PC is free for you to play."}</p>}
   </section></div>;
 }
 
@@ -324,15 +298,15 @@ export default function HomePage() {
         <section className="hero"><div className="hero-copy"><span className="eyebrow hero-eyebrow"><span className="eyebrow-line"/> OFFLINE PC GAMES</span><h1>Play offline PC<br/><em>games anywhere.</em></h1><p>Play on your phone or PC browser; you don’t need to own a gaming PC. Games run from community Windows PCs. Steam or EA may need an initial sign-in; games that require online servers aren’t supported.</p><div className="hero-search"><Search size={22}/><input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search offline games…" aria-label="Search games"/>{query && <button onClick={() => setQuery("")} aria-label="Clear search"><X size={18}/></button>}<span className="search-shortcut">EXPLORE</span></div><div className="hero-quick"><span className="eyebrow">{liveCount ? "READY NOW" : "IN THE LIBRARY"}</span>{quickGames.map(game => <button key={game.id} onClick={() => setSelectedGame(game)}>{game.title}<span>{game.availableHosts ? `${game.availableHosts} PC ready` : "View game"}</span><ArrowRight size={14}/></button>)}</div></div><div className="hero-visual" aria-hidden="true"><div className="visual-orbit orbit-one"/><div className="visual-orbit orbit-two"/><div className="visual-monitor"><div className="visual-screen"><div className="visual-horizon"/><div className="visual-sun"/><div className="visual-mountain mountain-back"/><div className="visual-mountain mountain-front"/><span className="screen-chip"><span className="live-dot"/> STREAMING</span></div><div className="visual-monitor-stand"/></div><div className="floating-controller"><Gamepad2 size={54} strokeWidth={1.5}/></div><div className="visual-stat"><Signal size={15}/><span>LIVE GAME STREAM</span></div></div></section>
 
         <section className="catalog" id="games"><div className="section-heading"><div><span className="eyebrow">YOUR GAME LIBRARY</span><h2>{query ? "Search results" : "Offline PC games"}</h2><p>{query ? `Games matching “${query}”` : user ? `Browse games to play. Signed in as ${user.email}.` : "Browse available offline PC games. Sign in when you’re ready to book a PC."}</p></div><div className="catalog-count"><SlidersHorizontal size={15}/>{libraryLoading ? "Loading games…" : `${filtered.length} ${filtered.length === 1 ? "game" : "games"}`}</div></div>
-          {libraryLoading ? <div className="game-grid" aria-label="Loading offline games"><div className="game-card-skeleton"/><div className="game-card-skeleton"/><div className="game-card-skeleton"/></div> : filtered.length ? <div className="game-grid">{filtered.map((game, index) => <GameCard key={game.id} game={game} index={index} launchFree={platformConfig?.freePlayEnabled === true} onClick={() => setSelectedGame(game)}/>)}</div> : loadError || (personalLoadError && games.length === 0) ? <div className="catalog-empty"><Wifi size={30}/><h3>Couldn’t load games</h3><p>{loadError || personalLoadError}</p><button className="button button-secondary" onClick={() => void loadGames()}>Try again</button></div> : query ? <div className="catalog-empty"><Search size={30}/><h3>No matching games</h3><p>Try another search or browse all games.</p><button className="button button-secondary" onClick={() => setQuery("")}>Show all games</button></div> : <div className="catalog-empty"><MonitorPlay size={30}/><h3>No offline games are listed yet</h3><p>Compatible games will appear here when a host PC is available. Sign in when you’re ready to book one.</p>{!user && <button className="button button-primary" onClick={() => setAuthOpen(true)}>Sign in to book a PC <ArrowRight size={16}/></button>}</div>}
+          {libraryLoading ? <div className="game-grid" aria-label="Loading offline games"><div className="game-card-skeleton"/><div className="game-card-skeleton"/><div className="game-card-skeleton"/></div> : filtered.length ? <div className="game-grid">{filtered.map((game, index) => <GameCard key={game.id} game={game} index={index} coinScale={platformConfig?.coinScale ?? 100} sessionPriceCoinUnits={platformConfig?.sessionPriceCoinUnits ?? DEFAULT_SESSION_PRICE_COIN_UNITS} onClick={() => setSelectedGame(game)}/>)}</div> : loadError || (personalLoadError && games.length === 0) ? <div className="catalog-empty"><Wifi size={30}/><h3>Couldn’t load games</h3><p>{loadError || personalLoadError}</p><button className="button button-secondary" onClick={() => void loadGames()}>Try again</button></div> : query ? <div className="catalog-empty"><Search size={30}/><h3>No matching games</h3><p>Try another search or browse all games.</p><button className="button button-secondary" onClick={() => setQuery("")}>Show all games</button></div> : <div className="catalog-empty"><MonitorPlay size={30}/><h3>No offline games are listed yet</h3><p>Compatible games will appear here when a host PC is available. Sign in when you’re ready to book one.</p>{!user && <button className="button button-primary" onClick={() => setAuthOpen(true)}>Sign in to book a PC <ArrowRight size={16}/></button>}</div>}
         </section>
 
-        <section className="how-panel"><div><span className="eyebrow">HOW IT WORKS</span><h2>From search to play,<br/><em>just like that.</em></h2></div><div className="steps"><div><span>01</span><Search size={22}/><strong>Find your game</strong><p>Browse compatible offline PC games.</p></div><div><span>02</span><Signal size={22}/><strong>Choose a host</strong><p>Community games are free during launch.</p></div><div><span>03</span><Gamepad2 size={22}/><strong>Play in your browser</strong><p>Stream the host PC’s game to your device.</p></div></div></section>
+        <section className="how-panel"><div><span className="eyebrow">HOW IT WORKS</span><h2>From search to play,<br/><em>just like that.</em></h2></div><div className="steps"><div><span>01</span><Search size={22}/><strong>Find your game</strong><p>Browse compatible offline PC games.</p></div><div><span>02</span><Signal size={22}/><strong>Choose a host</strong><p>Community play costs 5 coins per session. Your own PC is free.</p></div><div><span>03</span><Gamepad2 size={22}/><strong>Play in your browser</strong><p>Stream the host PC’s game to your device.</p></div></div></section>
         <section className="host-callout"><div className="host-callout-glow"/><div><span className="eyebrow">OWN A GAMING PC?</span><h2>Host offline PC<br/>games on your PC.</h2><p>Download the Windows Host app, choose and test a compatible game, then publish it when you’re ready. Players can join from a phone or PC browser.</p><div className="host-hero-actions"><a href="/downloads/P2PlayrHostSetup.exe" download className="button button-primary">Download Host for Windows <ArrowRight size={18}/></a><Link href="/host" className="button button-outline">Host setup steps</Link></div></div><div className="earn-card"><span className="earn-card-icon"><MonitorPlay size={22}/></span><span>YOUR PC</span><strong>Ready to host.</strong><div><span>YOU CONTROL</span><b>Games · Availability</b></div></div></section>
       </main>
       <footer className="site-footer"><Link href="/" className="brand" aria-label="P2Playr home"><span className="brand-mark"><Gamepad2 size={18}/></span><span>P2Playr</span></Link><span>Offline PC games hosted by the community.</span><Link href="/host">Host offline games <ArrowUpRight size={14}/></Link></footer>
     </div>
-    {selectedGame && !selectedHost && <HostPicker game={selectedGame} onClose={() => setSelectedGame(null)} onPlay={chooseHost} coinScale={platformConfig?.coinScale ?? 100} launchFree={platformConfig?.freePlayEnabled === true}/>}
+    {selectedGame && !selectedHost && <HostPicker game={selectedGame} onClose={() => setSelectedGame(null)} onPlay={chooseHost} coinScale={platformConfig?.coinScale ?? 100} sessionPriceCoinUnits={platformConfig?.sessionPriceCoinUnits ?? DEFAULT_SESSION_PRICE_COIN_UNITS}/>}
     {selectedGame && selectedHost && !player && <Checkout game={selectedGame} host={selectedHost} platformConfig={platformConfig} paymentConfigLoading={paymentConfigLoading} paymentConfigError={paymentConfigError} paymentConfigRetry={loadPlatformConfig} walletRevision={walletRevision} onOpenWallet={() => setWalletOpen(true)} onClose={() => setSelectedHost(null)} onStarted={(session, playMode, personalFree) => { setPlayer({ session, game: selectedGame, playMode, personalFree }); setSelectedHost(null); setSelectedGame(null); }}/>}
     {authOpen && <AuthModal onClose={() => { setAuthOpen(false); setPendingHost(null); }} onSuccess={authSuccess}/>}
     {walletOpen && <WalletModal onClose={() => { setWalletOpen(false); setWalletRevision(current => current + 1); }}/>}
