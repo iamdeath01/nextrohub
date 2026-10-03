@@ -18,7 +18,7 @@ function newButtonId() {
     : `custom-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onTapActionChange, fit, onFitChange, onScreenSettingsChange, overlayStyle }: { send: (message: InputMessage) => void; show: boolean; onToggle: () => void; gameTitle: string; tapAction: string; onTapActionChange: (action: string) => void; fit: VideoFit; onFitChange: (fit: VideoFit) => void; onScreenSettingsChange?: (settings: ScreenTouchSettings) => void; overlayStyle?: CSSProperties }) {
+export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onTapActionChange, fit, onFitChange, onScreenSettingsChange, onConfigure, overlayStyle }: { send: (message: InputMessage) => void; show: boolean; onToggle: () => void; gameTitle: string; tapAction: string; onTapActionChange: (action: string) => void; fit: VideoFit; onFitChange: (fit: VideoFit) => void; onScreenSettingsChange?: (settings: ScreenTouchSettings) => void; onConfigure?: () => void; overlayStyle?: CSSProperties }) {
   const storageKey = touchProfileStorageKey(gameTitle);
   const rootRef = useRef<HTMLDivElement>(null);
   const axesRef = useRef([0, 0, 0, 0]);
@@ -48,6 +48,7 @@ export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onT
   const lastReportedScreenSettings = useRef<{ storageKey: string; settings: ScreenTouchSettings } | null>(null);
   const rightStickVisible = settings.mode === "gamepad" || settings.showLookJoystick;
   screenSettingsCallbackRef.current = onScreenSettingsChange;
+  useEffect(() => { if (panel || edit) onConfigure?.(); }, [panel, edit, onConfigure]);
 
   useEffect(() => { setSettings(readSettings(storageKey, gameTitle)); setLoadedStorageKey(storageKey); }, [storageKey, gameTitle]);
   useEffect(() => { if (loadedStorageKey === storageKey) { try { localStorage.setItem(storageKey, JSON.stringify(settings)); } catch { /* Keep controls usable when storage is unavailable. */ } } }, [settings, loadedStorageKey, storageKey]);
