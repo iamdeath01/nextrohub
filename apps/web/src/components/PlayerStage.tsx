@@ -244,6 +244,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         ancestor = ancestor.parentElement;
       }
       const orientation = screen.orientation;
+      const fullscreenElement = document.fullscreenElement || (document as Document & { webkitFullscreenElement?: Element }).webkitFullscreenElement;
       const info: DisplayInfo = {
         geometry,
         stageLeft: stageRect.left,
@@ -260,7 +261,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
           pageLeft: window.visualViewport.pageLeft, pageTop: window.visualViewport.pageTop,
           scale: window.visualViewport.scale,
         } : null,
-        fullscreen: Boolean(document.fullscreenElement && document.fullscreenElement.contains(stage)) || Boolean(
+        fullscreen: Boolean(fullscreenElement && fullscreenElement.contains(stage)) || Boolean(
           (video as HTMLVideoElement & { webkitDisplayingFullscreen?: boolean }).webkitDisplayingFullscreen,
         ),
         safeArea: {
@@ -269,8 +270,8 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
           bottom: Number.parseFloat(safe?.paddingBottom || "0") || 0,
           left: Number.parseFloat(safe?.paddingLeft || "0") || 0,
         },
-        fullscreenElement: document.fullscreenElement
-          ? `${document.fullscreenElement.tagName.toLowerCase()}.${typeof (document.fullscreenElement as HTMLElement).className === "string" ? (document.fullscreenElement as HTMLElement).className : ""}`
+        fullscreenElement: fullscreenElement
+          ? `${fullscreenElement.tagName.toLowerCase()}.${typeof (fullscreenElement as HTMLElement).className === "string" ? (fullscreenElement as HTMLElement).className : ""}`
           : null,
         screen: { width: screen.width, height: screen.height, orientation: orientation?.type || "unavailable", angle: orientation?.angle ?? null },
         stageStyle: {
@@ -298,6 +299,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
     window.addEventListener("resize", schedule);
     window.addEventListener("orientationchange", schedule);
     document.addEventListener("fullscreenchange", schedule);
+    document.addEventListener("webkitfullscreenchange", schedule);
     window.visualViewport?.addEventListener("resize", schedule);
     window.visualViewport?.addEventListener("scroll", schedule);
     schedule();
@@ -309,6 +311,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
       window.removeEventListener("resize", schedule);
       window.removeEventListener("orientationchange", schedule);
       document.removeEventListener("fullscreenchange", schedule);
+      document.removeEventListener("webkitfullscreenchange", schedule);
       window.visualViewport?.removeEventListener("resize", schedule);
       window.visualViewport?.removeEventListener("scroll", schedule);
       videoGeometryRef.current = null;
@@ -1541,7 +1544,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         <dt>Player stage rect</dt><dd>{displayInfo ? `${displayInfo.stageRect.left.toFixed(1)}, ${displayInfo.stageRect.top.toFixed(1)} · ${displayInfo.stageRect.width.toFixed(1)}×${displayInfo.stageRect.height.toFixed(1)} px` : "Measuring…"}</dd>
         <dt>Video element rect</dt><dd>{displayInfo ? `${displayInfo.videoRect.left.toFixed(1)}, ${displayInfo.videoRect.top.toFixed(1)} · ${displayInfo.videoRect.width.toFixed(1)}×${displayInfo.videoRect.height.toFixed(1)} px` : "Measuring…"}</dd>
         <dt>Intrinsic video</dt><dd>{displayInfo?.intrinsicVideo.width && displayInfo.intrinsicVideo.height ? `${displayInfo.intrinsicVideo.width}×${displayInfo.intrinsicVideo.height}` : "Waiting for video metadata"}</dd>
-        <dt>Fullscreen</dt><dd>{displayInfo?.fullscreen ? "Active" : "Inactive / unavailable"}</dd>
+        <dt>Fullscreen</dt><dd>{displayInfo?.fullscreen ? "Native fullscreen" : expandedPlayer ? "Expanded player" : "Inactive"}</dd>
         <dt>Build IDs</dt><dd>Web {webBuildId} · API {apiBuild.version || "?"}/{apiBuild.buildId || "?"} (p{apiBuild.protocolMajor ?? "?"}) · Host {hostBuild.version || "legacy/unknown"}/{hostBuild.buildId || "unknown"} (p{hostBuild.protocolMajor ?? "?"})</dd>
         <dt>Input</dt><dd>{controlReady ? "Ready" : "Connecting"}</dd>
         <dt>Peer</dt><dd>{diagnostics.peer}</dd><dt>ICE</dt><dd>{diagnostics.ice}</dd><dt>Signalling</dt><dd>{diagnostics.signal}</dd>

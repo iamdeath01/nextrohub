@@ -11,6 +11,7 @@ use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
+use webrtc::ice::url::{ProtoType, SchemeType};
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::interceptor::registry::Registry;
@@ -59,6 +60,139 @@ pub struct IceServer {
     pub username: String,
     #[serde(default)]
     pub credential: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HostIceNormalizationStats {
+    source_servers: usize,
+    host_servers: usize,
+    source_urls: usize,
+    kept_urls: usize,
+    dropped_urls: usize,
+    dropped_empty_servers: usize,
+}
+
+fn host_supports_ice_url(raw_url: &str) -> bool {
+    let Ok(url) = webrtc::ice::url::Url::parse_url(raw_url) else {
+        return false;
+    };
+    url.proto == ProtoType::Udp && matches!(url.scheme, SchemeType::Stun | SchemeType::Turn)
+}
+
+fn normalize_host_ice_servers(
+    ice_servers: &[IceServer],
+) -> (Vec<RTCIceServer>, HostIceNormalizationStats) {
+    let mut stats = HostIceNormalizationStats {
+        source_servers: ice_servers.len(),
+        ..Default::default()
+    };
+    let mut normalized = Vec::with_capacity(ice_servers.len());
+    for server in ice_servers {
+        stats.source_urls += server.urls.len();
+        let urls = server
+            .urls
+            .iter()
+            .filter_map(|url| {
+                if host_supports_ice_url(url) {
+                    stats.kept_urls += 1;
+                    Some(url.clone())
+                } else {
+                    stats.dropped_urls += 1;
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        if urls.is_empty() {
+            stats.dropped_empty_servers += 1;
+            continue;
+        }
+        normalized.push(RTCIceServer {
+            urls,
+            username: server.username.clone(),
+            credential: server.credential.clone(),
+        });
+    }
+    stats.host_servers = normalized.len();
+    (normalized, stats)
+}
+
+#[cfg(test)]
+mod host_ice_normalization_tests {
+    use super::{
+        host_supports_ice_url, normalize_host_ice_servers, HostIceNormalizationStats, IceServer,
+    };
+
+    #[test]
+    fn mixed_server_urls_keep_stun_and_udp_turn_and_preserve_credentials() {
+        let (normalized, stats) = normalize_host_ice_servers(&[
+            IceServer {
+                urls: vec![
+                    "stun:stun.example.test:3478".into(),
+                    "turn:relay.example.test:80".into(),
+                    "turn:relay.example.test:80?transport=udp".into(),
+                    "turn:relay.example.test:80?transport=tcp".into(),
+                    "turns:relay.example.test:443?transport=tcp".into(),
+                    "stuns:stun.example.test:5349".into(),
+                    "turn:relay.example.test:80?transport=sctp".into(),
+                ],
+                username: "test-user".into(),
+                credential: "test-only-secret".into(),
+            },
+            IceServer {
+                urls: vec!["turn:relay.example.test:80?transport=tcp".into()],
+                username: "unused-user".into(),
+                credential: "unused-secret".into(),
+            },
+        ]);
+
+        assert_eq!(
+            stats,
+            HostIceNormalizationStats {
+                source_servers: 2,
+                host_servers: 1,
+                source_urls: 8,
+                kept_urls: 3,
+                dropped_urls: 5,
+                dropped_empty_servers: 1,
+            }
+        );
+        assert_eq!(normalized.len(), 1);
+        assert_eq!(
+            normalized[0].urls,
+            [
+                "stun:stun.example.test:3478",
+                "turn:relay.example.test:80",
+                "turn:relay.example.test:80?transport=udp",
+            ]
+        );
+        assert_eq!(normalized[0].username, "test-user");
+        assert_eq!(normalized[0].credential, "test-only-secret");
+    }
+
+    #[test]
+    fn omitted_turn_transport_defaults_to_udp_and_invalid_only_entries_are_dropped() {
+        assert!(host_supports_ice_url("turn:relay.example.test:80"));
+        assert!(host_supports_ice_url(
+            "turn:relay.example.test:80?transport=udp"
+        ));
+        assert!(!host_supports_ice_url(
+            "turn:relay.example.test:80?transport=tcp"
+        ));
+        assert!(!host_supports_ice_url("turns:relay.example.test:443"));
+        assert!(!host_supports_ice_url("not-an-ice-url"));
+
+        let (normalized, stats) = normalize_host_ice_servers(&[IceServer {
+            urls: vec![
+                "turns:relay.example.test:443".into(),
+                "turn:relay.example.test:80?transport=bogus".into(),
+            ],
+            username: "test-user".into(),
+            credential: "test-only-secret".into(),
+        }]);
+        assert!(normalized.is_empty());
+        assert_eq!(stats.dropped_urls, 2);
+        assert_eq!(stats.dropped_empty_servers, 1);
+    }
 }
 
 pub struct RtcSession {
@@ -134,14 +268,7 @@ impl RtcSession {
             .with_setting_engine(settings)
             .with_interceptor_registry(registry)
             .build();
-        let servers = ice_servers
-            .iter()
-            .map(|server| RTCIceServer {
-                urls: server.urls.clone(),
-                username: server.username.clone(),
-                credential: server.credential.clone(),
-            })
-            .collect();
+        let (servers, ice_normalization) = normalize_host_ice_servers(ice_servers);
         let peer = Arc::new(
             api.new_peer_connection(RTCConfiguration {
                 ice_servers: servers,
@@ -150,15 +277,12 @@ impl RtcSession {
             .await?,
         );
         eprintln!(
-            "WebRTC {session_id}: peer created with {} ICE server entries; TURN entries={}",
-            ice_servers.len(),
-            ice_servers
-                .iter()
-                .filter(|server| server
-                    .urls
-                    .iter()
-                    .any(|url| url.starts_with("turn:") || url.starts_with("turns:")))
-                .count()
+            "WebRTC {session_id}: host ICE URLs normalized; source servers={}, host servers={}, URLs kept={}, URLs dropped={}, empty servers dropped={}",
+            ice_normalization.source_servers,
+            ice_normalization.host_servers,
+            ice_normalization.kept_urls,
+            ice_normalization.dropped_urls,
+            ice_normalization.dropped_empty_servers
         );
 
         let video_track = Arc::new(TrackLocalStaticRTP::new(
@@ -450,13 +574,13 @@ impl RtcSession {
 
 #[cfg(test)]
 mod live_turn_diagnostic {
-    use super::IceServer;
+    use super::{normalize_host_ice_servers, IceServer};
     use serde_json::Value;
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
     use webrtc::api::APIBuilder;
-    use webrtc::ice_transport::ice_server::RTCIceServer;
+    use webrtc::ice::url::{ProtoType, SchemeType};
     use webrtc::peer_connection::configuration::RTCConfiguration;
     use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
     use webrtc::peer_connection::RTCPeerConnection;
@@ -570,15 +694,12 @@ mod live_turn_diagnostic {
     }
 
     fn turn_transport(url: &str) -> Option<&'static str> {
-        let lower = url.to_ascii_lowercase();
-        if lower.starts_with("turns:") {
-            Some("tls")
-        } else if lower.starts_with("turn:") && lower.contains("transport=tcp") {
-            Some("tcp")
-        } else if lower.starts_with("turn:") {
-            Some("udp")
-        } else {
-            None
+        let url = webrtc::ice::url::Url::parse_url(url).ok()?;
+        match (url.scheme, url.proto) {
+            (SchemeType::Turn, ProtoType::Udp) => Some("udp"),
+            (SchemeType::Turn, ProtoType::Tcp) => Some("tcp"),
+            (SchemeType::Turns, _) => Some("tls"),
+            _ => None,
         }
     }
 
@@ -694,18 +815,11 @@ mod live_turn_diagnostic {
                 errors.clear();
             }
         }
-        let rtc_servers = turn_servers
-            .into_iter()
-            .map(|server| RTCIceServer {
-                urls: server
-                    .urls
-                    .into_iter()
-                    .filter(|url| turn_transport(url).is_some())
-                    .collect(),
-                username: server.username,
-                credential: server.credential,
-            })
-            .collect();
+        let (rtc_servers, normalization) = normalize_host_ice_servers(&turn_servers);
+        assert!(
+            !rtc_servers.is_empty(),
+            "host ICE normalization removed every TURN URL"
+        );
         let api = APIBuilder::new().build();
         let peer = api
             .new_peer_connection(RTCConfiguration {
@@ -738,8 +852,11 @@ mod live_turn_diagnostic {
             .map(|errors| errors.iter().copied().collect::<Vec<_>>().join(","))
             .unwrap_or_default();
         eprintln!(
-            "Live TURN diagnostic: configured transports={}; gathering completed={}; logger installed={}; callback relay candidates={} [{}], non-relay={}; SDP relay candidates={} [{}], non-relay={}; sanitized ICE/TURN error classes={}",
+            "Live TURN diagnostic: configured transports={}; host-supported transports=udp; host URLs kept={}, dropped={}, empty servers dropped={}; gathering completed={}; logger installed={}; callback relay candidates={} [{}], non-relay={}; SDP relay candidates={} [{}], non-relay={}; sanitized ICE/TURN error classes={}",
             configured_protocols.join(","),
+            normalization.kept_urls,
+            normalization.dropped_urls,
+            normalization.dropped_empty_servers,
             completed,
             logger_installed,
             callback_summary.relay_count(),

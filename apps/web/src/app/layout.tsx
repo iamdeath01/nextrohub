@@ -7,6 +7,7 @@ export const metadata: Metadata = {
   description: "Find compatible offline PC games on community gaming PCs and play them from your browser.",
   manifest: "/manifest.webmanifest",
   appleWebApp: { capable: true, title: "P2Playr", statusBarStyle: "black-translucent" },
+  other: { "apple-mobile-web-app-capable": "yes" },
   icons: { icon: "/app-icon.svg", apple: "/app-icon.png" },
 };
 
