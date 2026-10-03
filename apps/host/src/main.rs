@@ -26,6 +26,8 @@ mod power;
 mod relay;
 #[cfg(windows)]
 mod rtc;
+#[cfg(windows)]
+mod window_target;
 
 #[cfg(windows)]
 #[tokio::main]

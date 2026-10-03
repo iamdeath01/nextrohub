@@ -3,8 +3,8 @@ import { AuthProvider } from "@/components/AuthProvider";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "P2Playr — Play PC games from your browser",
-  description: "Choose a game, find an available gaming PC, and play instantly from your browser.",
+  title: "P2Playr — Offline PC games, streamed to you",
+  description: "Find compatible offline PC games on community gaming PCs and play them from your browser.",
 };
 
 export const viewport: Viewport = { width: "device-width", initialScale: 1, viewportFit: "cover" };

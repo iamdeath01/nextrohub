@@ -9,6 +9,7 @@ use crate::media::{
     StreamProfile,
 };
 use crate::rtc::Envelope;
+use crate::window_target::GameWindowTarget;
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -38,6 +39,7 @@ const RELAY_KEYFRAME_EXPRESSION: &str = "expr:if(isnan(prev_forced_t),1,gte(t,pr
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CaptureGeometry {
+    hwnd_id: usize,
     client_size: (i32, i32),
     canvas_size: (u32, u32),
 }
@@ -68,14 +70,14 @@ impl GeometryChangeDetector {
     }
 
     fn observe(&mut self, observed: CaptureGeometry, now: Instant) -> Option<CaptureGeometry> {
-        if observed.canvas_size == self.current.canvas_size {
+        if same_capture_surface(observed, self.current) {
             self.current = observed;
             self.pending = None;
             return None;
         }
 
         let pending = match self.pending.as_mut() {
-            Some(pending) if pending.geometry.canvas_size == observed.canvas_size => {
+            Some(pending) if same_capture_surface(pending.geometry, observed) => {
                 pending.geometry = observed;
                 pending
             }
@@ -109,12 +111,17 @@ impl GeometryChangeDetector {
     }
 }
 
+fn same_capture_surface(left: CaptureGeometry, right: CaptureGeometry) -> bool {
+    left.hwnd_id == right.hwnd_id && left.canvas_size == right.canvas_size
+}
+
 fn geometry_for_client_size(
     client_size: (i32, i32),
     profile: StreamProfile,
 ) -> Result<CaptureGeometry> {
     let (max_width, max_height, _, _) = profile.relay_limits();
     Ok(CaptureGeometry {
+        hwnd_id: 0,
         client_size,
         canvas_size: fit_capture_canvas(client_size.0, client_size.1, max_width, max_height)?,
     })
@@ -129,24 +136,27 @@ fn read_capture_geometry(
     if !window_belongs_to(pid, hwnd) {
         bail!("Game window changed before relay capture");
     }
-    geometry_for_client_size(current_client_size(hwnd)?, profile)
+    let mut geometry = geometry_for_client_size(current_client_size(hwnd)?, profile)?;
+    geometry.hwnd_id = hwnd_id;
+    Ok(geometry)
 }
 
 fn poll_capture_geometry(
-    pid: u32,
-    hwnd_id: usize,
+    target: &GameWindowTarget,
     profile: StreamProfile,
 ) -> Result<Option<CaptureGeometry>> {
-    let hwnd = hwnd_id as HWND;
-    if !window_belongs_to(pid, hwnd) {
-        bail!("Game window changed during relay capture");
-    }
+    let Some(hwnd) = target.refresh()? else {
+        return Ok(None);
+    };
     let client_size = match current_client_size(hwnd) {
         Ok(size) => size,
         Err(_) => return Ok(None),
     };
     match geometry_for_client_size(client_size, profile) {
-        Ok(geometry) => Ok(Some(geometry)),
+        Ok(mut geometry) => {
+            geometry.hwnd_id = hwnd as usize;
+            Ok(Some(geometry))
+        }
         Err(_) => Ok(None),
     }
 }
@@ -588,9 +598,8 @@ pub async fn stream(
     outgoing: mpsc::UnboundedSender<Envelope>,
     stop: mpsc::UnboundedSender<String>,
 ) -> Result<()> {
-    if !window_belongs_to(pid, hwnd_id as HWND) {
-        bail!("Game window changed before relay capture");
-    }
+    let target = GameWindowTarget::new(pid, hwnd_id as HWND)?;
+    let hwnd_id = target.current() as usize;
     let mut url = Url::parse(&format!(
         "{}/ws/relay/host",
         config.api_url.trim_end_matches('/')
@@ -607,7 +616,7 @@ pub async fn stream(
         .await
         .context("Relay connection failed")?;
     let (mut sender, mut receiver) = socket.split();
-    let input = InputWorker::start(pid, hwnd_id as HWND);
+    let input = InputWorker::start_scoped(target.clone());
     let input_queue = input.queue();
     let encoder_id = session_id.clone();
     let (mut encoder, initial_geometry) = tokio::task::spawn_blocking(move || {
@@ -660,12 +669,19 @@ pub async fn stream(
     let mut media_units = 0u64;
     let mut largest_unit_bytes = 0usize;
     let mut last_unit_report = std::time::Instant::now();
+    let mut missing_window_since: Option<Instant> = None;
+    let mut encoder_ended_at: Option<Instant> = None;
+    let mut encoder_recoveries = 0u8;
     loop {
         let mut restart_for_geometry = None;
         tokio::select! {
-            read = encoder.output.read(&mut buffer) => {
+            read = encoder.output.read(&mut buffer), if encoder_ended_at.is_none() => {
                 let size = read.context("Game relay capture read failed")?;
-                if size == 0 { bail!("Game relay capture ended"); }
+                if size == 0 {
+                    encoder_ended_at = Some(Instant::now());
+                    eprintln!("HTTPS relay {session_id}: capture ended; waiting for a live game render surface");
+                    continue;
+                }
                 for unit in packetizer.push(&buffer[..size])? {
                     if unit.kind == 1 {
                         media_units += 1;
@@ -707,18 +723,33 @@ pub async fn stream(
                 }
             }
             _ = geometry_poll.tick() => {
+                let poll_target = target.clone();
                 let observed = tokio::task::spawn_blocking(move || {
-                    poll_capture_geometry(pid, hwnd_id, profile)
+                    poll_capture_geometry(&poll_target, profile)
                 })
                 .await
                 .context("Relay geometry poll worker failed")??;
                 match observed {
                     Some(geometry) => {
+                        missing_window_since = None;
                         if let Some(stable) = geometry_detector.observe(geometry, Instant::now()) {
                             restart_for_geometry = Some(stable);
                         }
+                        if encoder_ended_at.is_some_and(|since| since.elapsed() >= GEOMETRY_STABLE_DEBOUNCE)
+                            && geometry_detector.last_restart.elapsed() >= GEOMETRY_RESTART_COOLDOWN {
+                            if encoder_recoveries >= 3 {
+                                bail!("Game capture repeatedly stopped despite a live render surface; check the graphics driver or game crash report");
+                            }
+                            restart_for_geometry = Some(geometry);
+                        }
                     }
-                    None => geometry_detector.invalid_sample(),
+                    None => {
+                        geometry_detector.invalid_sample();
+                        let since = missing_window_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= Duration::from_secs(5) {
+                            bail!("The game process is alive but its render window was unavailable for five seconds");
+                        }
+                    },
                 }
             }
         }
@@ -727,14 +758,17 @@ pub async fn stream(
             let previous_geometry = geometry_detector.current();
             let upload_for_restart = upload.clone();
             let restart_id = session_id.clone();
+            let restart_target = target.clone();
+            let restart_ended_encoder = encoder_ended_at.is_some();
             let (next_encoder, latest_geometry, restarted) =
                 tokio::task::spawn_blocking(move || {
-                    let Some(latest_geometry) = poll_capture_geometry(pid, hwnd_id, profile)?
+                    let Some(latest_geometry) = poll_capture_geometry(&restart_target, profile)?
                     else {
                         return Ok::<_, anyhow::Error>((encoder, None, false));
                     };
-                    if latest_geometry.canvas_size == previous_geometry.canvas_size
-                        || latest_geometry.canvas_size != stable_geometry.canvas_size
+                    if (!restart_ended_encoder
+                        && same_capture_surface(latest_geometry, previous_geometry))
+                        || !same_capture_surface(latest_geometry, stable_geometry)
                     {
                         return Ok((encoder, Some(latest_geometry), false));
                     }
@@ -747,7 +781,7 @@ pub async fn stream(
                     let next = RelayEncoder::start_with_client_size(
                         &restart_id,
                         pid,
-                        hwnd_id,
+                        latest_geometry.hwnd_id,
                         latest_geometry.client_size,
                         profile,
                     )?;
@@ -758,6 +792,9 @@ pub async fn stream(
             encoder = next_encoder;
             match (latest_geometry, restarted) {
                 (Some(actual), true) => {
+                    if encoder_ended_at.take().is_some() {
+                        encoder_recoveries += 1;
+                    }
                     eprintln!(
                         "HTTPS relay {session_id}: restarting encoder after stable game client geometry change {}x{} -> {}x{} (canvas {}x{} -> {}x{})",
                         previous_geometry.client_size.0,
@@ -919,6 +956,20 @@ mod tests {
             detector.observe(widescreen, start + Duration::from_millis(2500)),
             Some(widescreen)
         );
+    }
+
+    #[test]
+    fn replacement_game_window_restarts_even_when_resolution_is_unchanged() {
+        let start = Instant::now();
+        let mut initial = geometry_for_client_size((1920, 1080), StreamProfile::Phone).unwrap();
+        initial.hwnd_id = 1;
+        let mut replacement = initial;
+        replacement.hwnd_id = 2;
+        let mut detector = GeometryChangeDetector::new(initial, start);
+        assert_eq!(detector.observe(replacement, start + Duration::from_secs(1)), None);
+        assert_eq!(detector.observe(replacement, start + Duration::from_secs(2)), Some(replacement));
+        detector.restarted(replacement, start + Duration::from_secs(2));
+        assert_eq!(detector.observe(replacement, start + Duration::from_secs(3)), None);
     }
 
     #[test]

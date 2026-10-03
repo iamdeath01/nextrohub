@@ -1,6 +1,7 @@
 //! WebRTC data channel input is decoded to a small set of window messages or
 //! an optional ViGEm virtual Xbox controller. No remote shell/path API exists.
 use crate::game::window_belongs_to;
+use crate::window_target::GameWindowTarget;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -8,7 +9,7 @@ use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use vigem_client::{Client, TargetId, XButtons, XGamepad, Xbox360Wired};
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
@@ -283,6 +284,14 @@ impl InputWorker {
     }
 
     pub fn start(pid: u32, hwnd: HWND) -> Self {
+        Self::start_with_target(pid, hwnd, None)
+    }
+
+    pub(crate) fn start_scoped(target: Arc<GameWindowTarget>) -> Self {
+        Self::start_with_target(target.pid(), target.current(), Some(target))
+    }
+
+    fn start_with_target(pid: u32, hwnd: HWND, target: Option<Arc<GameWindowTarget>>) -> Self {
         let (sender, receiver) = mpsc::sync_channel(256);
         let stopped = Arc::new(AtomicBool::new(false));
         let stop_flag = stopped.clone();
@@ -304,10 +313,10 @@ impl InputWorker {
                 let hwnd = hwnd_id as HWND;
                 let mut state = InputState::new(pid, hwnd);
                 let mut warned_unfocused = false;
-                let mut last_focus_attempt = Instant::now() - Duration::from_secs(2);
                 // A session starts from another device, so the game cannot rely
-                // on a local click to become the foreground Windows app.
-                focus_game_window(pid, hwnd, false);
+                // on a local click to become foreground. Request focus once at
+                // launch; afterwards switching apps belongs to the host.
+                focus_game_window(pid, hwnd);
                 while !stop_flag.load(Ordering::SeqCst) {
                     if release_flag.swap(false, Ordering::SeqCst) {
                         state.release_controls();
@@ -322,7 +331,20 @@ impl InputWorker {
                         }
                     }
                     if stop_flag.load(Ordering::SeqCst) { break; }
-                    if !window_belongs_to(pid, hwnd) {
+                    let active_hwnd = target.as_ref().map_or(hwnd, |target| target.current());
+                    if state.hwnd != active_hwnd {
+                        state.release_controls();
+                        worker_queue.clear_replaceable();
+                        if drain_pending_after_overflow(&receiver) {
+                            stop_flag.store(true, Ordering::SeqCst);
+                        }
+                        state.hwnd = active_hwnd;
+                    }
+                    let owned = target.as_ref().map_or_else(
+                        || window_belongs_to(pid, active_hwnd),
+                        |target| target.owns(active_hwnd),
+                    );
+                    if !owned {
                         state.release_controls();
                         worker_queue.clear_replaceable();
                         if drain_pending_after_overflow(&receiver) {
@@ -332,25 +354,14 @@ impl InputWorker {
                         std::thread::sleep(Duration::from_millis(50));
                         continue;
                     }
-                    if !foreground_is_game(pid) && last_focus_attempt.elapsed() >= Duration::from_secs(1) {
-                        focus_game_window(pid, hwnd, false);
-                        last_focus_attempt = Instant::now();
-                    }
                     if !foreground_is_game(pid) {
                         state.release_controls();
                         worker_queue.clear_replaceable();
                         match receiver.recv_timeout(Duration::from_millis(8)) {
                             Ok(InputCommand::Shutdown) => break,
-                            Ok(InputCommand::Event(event)) => {
-                                focus_game_window(pid, hwnd, true);
-                                if foreground_is_game(pid) {
-                                    if warned_unfocused { eprintln!("Remote input resumed: game window is foreground"); }
-                                    warned_unfocused = false;
-                                    state.apply(event);
-                                } else if !warned_unfocused {
-                                    let mut foreground_pid = 0;
-                                    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut foreground_pid) };
-                                    eprintln!("Remote input paused: foreground PID {foreground_pid}, game PID {pid}");
+                            Ok(InputCommand::Event(_)) => {
+                                if !warned_unfocused {
+                                    eprintln!("Remote input paused while the host uses another app; return to the game to resume");
                                     warned_unfocused = true;
                                 }
                             }
@@ -427,7 +438,7 @@ fn foreground_is_game(pid: u32) -> bool {
     foreground_pid == pid
 }
 
-fn focus_game_window(pid: u32, hwnd: HWND, from_player_input: bool) {
+fn focus_game_window(pid: u32, hwnd: HWND) {
     if hwnd.is_null() || foreground_is_game(pid) {
         return;
     }
@@ -460,33 +471,6 @@ fn focus_game_window(pid: u32, hwnd: HWND, from_player_input: bool) {
         // another device. This Windows switch path handles the normal focus
         // restrictions that SetForegroundWindow can impose on that host.
         unsafe { SwitchToThisWindow(hwnd, 0) };
-    }
-    if from_player_input && !foreground_is_game(pid) {
-        // Windows grants foreground access after an Alt key transition. Limit
-        // this to a real remote input attempt so hosting does not continually
-        // steal the owner's desktop while the player is idle.
-        let alt_down = INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: 0x12,
-                    ..Default::default()
-                },
-            },
-        };
-        let alt_up = INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: 0x12,
-                    dwFlags: KEYEVENTF_KEYUP,
-                    ..Default::default()
-                },
-            },
-        };
-        let transitions = [alt_down, alt_up];
-        unsafe { SendInput(2, transitions.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
-        unsafe { SetForegroundWindow(hwnd) };
     }
 }
 

@@ -15,8 +15,7 @@ pub struct DetectedGame {
     pub store: &'static str,
     pub title: String,
     pub install_dir: PathBuf,
-    /// A manifest-provided Epic game executable. Steam has no safe general
-    /// mapping from app ID to the playable executable, so it remains empty.
+    /// A safe manifest-provided or uniquely identified game executable.
     pub suggested_exe: Option<PathBuf>,
     pub launch_strategy: LaunchStrategy,
 }
@@ -136,12 +135,14 @@ fn discover_steam() -> Vec<DetectedGame> {
                 continue;
             };
             let install_dir = library.join("steamapps/common").join(install_dir);
-            if install_dir.is_dir() {
+            if install_dir.is_dir() && is_discoverable_game("Steam", &title, &app_id) {
+                let suggested_exe = suggested_steam_exe(&app_id, &install_dir)
+                    .or_else(|| unique_plausible_exe(&install_dir));
                 games.push(DetectedGame {
                     store: "Steam",
                     title,
                     install_dir,
-                    suggested_exe: None,
+                    suggested_exe,
                     launch_strategy: LaunchStrategy {
                         version: LAUNCH_STRATEGY_VERSION,
                         method: LaunchMethod::SteamApp {
@@ -198,7 +199,7 @@ fn discover_epic() -> Vec<DetectedGame> {
                 .filter(|name| is_valid_epic_identity(name))?
                 .to_owned();
             let install_dir = PathBuf::from(data.get("InstallLocation")?.as_str()?);
-            if !install_dir.is_dir() {
+            if !install_dir.is_dir() || !is_discoverable_game("Epic Games", &title, "") {
                 return None;
             }
             let suggested_exe = data
@@ -213,7 +214,8 @@ fn discover_epic() -> Vec<DetectedGame> {
                         install_dir.join(exe)
                     }
                 })
-                .filter(|exe| exe.is_file() && is_under(exe, &install_dir));
+                .filter(|exe| exe.is_file() && is_under(exe, &install_dir))
+                .or_else(|| unique_plausible_exe(&install_dir));
             Some(DetectedGame {
                 store: "Epic Games",
                 title,
@@ -231,6 +233,87 @@ fn discover_epic() -> Vec<DetectedGame> {
             })
         })
         .collect()
+}
+
+fn is_discoverable_game(store: &str, title: &str, app_id: &str) -> bool {
+    let title = title.trim().to_ascii_lowercase();
+    if title.contains("valorant") || title.contains("fortnite") {
+        return false;
+    }
+    if store.eq_ignore_ascii_case("steam")
+        && (app_id == "230410"
+            || app_id == "228980"
+            || title.contains("warframe")
+            || title.contains("steamworks common redistributables"))
+    {
+        return false;
+    }
+    true
+}
+
+fn suggested_steam_exe(app_id: &str, install_dir: &Path) -> Option<PathBuf> {
+    if app_id != "1222670" {
+        return None;
+    }
+    let candidate = install_dir.join("Game").join("Bin").join("TS4_x64.exe");
+    (candidate.is_file() && is_under(&candidate, install_dir)).then_some(candidate)
+}
+
+fn unique_plausible_exe(install_dir: &Path) -> Option<PathBuf> {
+    let canonical_root = install_dir.canonicalize().ok()?;
+    let mut pending = vec![(canonical_root.clone(), 0usize)];
+    let mut candidate = None;
+    while let Some((directory, depth)) = pending.pop() {
+        let entries = fs::read_dir(&directory).ok()?;
+        let mut entries = entries.flatten().collect::<Vec<_>>();
+        entries.sort_by_key(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase());
+        for entry in entries {
+            let file_type = entry.file_type().ok()?;
+            let path = entry.path();
+            if file_type.is_dir() {
+                if depth < 3 {
+                    pending.push((path, depth + 1));
+                }
+                continue;
+            }
+            if !file_type.is_file()
+                || !path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+                || is_non_game_executable(&path)
+                || !is_under(&path, &canonical_root)
+            {
+                continue;
+            }
+            if candidate.is_some() {
+                return None;
+            }
+            candidate = Some(path);
+        }
+    }
+    candidate
+}
+
+fn is_non_game_executable(path: &Path) -> bool {
+    let Some(name) = path.file_stem().and_then(|name| name.to_str()) else {
+        return true;
+    };
+    let name = name.to_ascii_lowercase();
+    [
+        "crash",
+        "uninstall",
+        "unins",
+        "installer",
+        "setup",
+        "launcher",
+        "bootstrap",
+        "support",
+        "crashpad",
+        "updater",
+        "redist",
+    ]
+    .iter()
+    .any(|marker| name.contains(marker))
 }
 
 fn is_under(path: &Path, root: &Path) -> bool {
@@ -489,8 +572,9 @@ fn vdf_tokens(input: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        deduplicate_detected_games, is_numeric_id, is_under, is_valid_epic_identity, steam_app_id,
-        vdf_pairs, DetectedGame,
+        deduplicate_detected_games, is_discoverable_game, is_numeric_id, is_under,
+        is_valid_epic_identity, steam_app_id, suggested_steam_exe, unique_plausible_exe, vdf_pairs,
+        DetectedGame,
     };
     use crate::config::{LaunchMethod, LaunchStrategy, LAUNCH_STRATEGY_VERSION};
     use std::path::{Path, PathBuf};
@@ -531,6 +615,64 @@ mod tests {
         assert!(!is_numeric_id("230410?run"));
         assert!(is_valid_epic_identity("ExampleApp_01-x"));
         assert!(!is_valid_epic_identity("../ExampleApp"));
+    }
+
+    #[test]
+    fn known_online_and_runtime_entries_are_excluded_without_excluding_other_steam_games() {
+        assert!(!is_discoverable_game("Steam", "Warframe", "230410"));
+        assert!(!is_discoverable_game("Steam", "Different title", "230410"));
+        assert!(!is_discoverable_game(
+            "Steam",
+            "Steamworks Common Redistributables",
+            "228980"
+        ));
+        assert!(!is_discoverable_game("Steam", "VALORANT", "999"));
+        assert!(!is_discoverable_game("Epic Games", "Fortnite", ""));
+        assert!(is_discoverable_game(
+            "Steam",
+            "A game not on the deny list",
+            "999"
+        ));
+    }
+
+    #[test]
+    fn sims_four_suggestion_requires_the_expected_exe_inside_its_install_root() {
+        let root =
+            std::env::temp_dir().join(format!("p2playr-sims-suggestion-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Game/Bin")).unwrap();
+        assert_eq!(suggested_steam_exe("1222670", &root), None);
+
+        let expected = root.join("Game/Bin/TS4_x64.exe");
+        std::fs::write(&expected, b"test").unwrap();
+        assert_eq!(suggested_steam_exe("1222670", &root), Some(expected));
+        assert_eq!(suggested_steam_exe("570", &root), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn generic_exe_suggestion_is_unique_bounded_and_skips_support_programs() {
+        let root =
+            std::env::temp_dir().join(format!("p2playr-exe-heuristic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let game_exe = root.join("Binaries/GameClient.exe");
+        let deep_exe = root.join("a/b/c/d/too_deep.exe");
+        std::fs::create_dir_all(game_exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(deep_exe.parent().unwrap()).unwrap();
+        std::fs::write(&game_exe, b"game").unwrap();
+        std::fs::write(root.join("crash_reporter.exe"), b"support").unwrap();
+        std::fs::write(root.join("setup.exe"), b"installer").unwrap();
+        std::fs::write(&deep_exe, b"too deep").unwrap();
+
+        assert_eq!(
+            unique_plausible_exe(&root),
+            Some(game_exe.canonicalize().unwrap())
+        );
+        let second_game_exe = root.join("Bin/AnotherGame.exe");
+        std::fs::create_dir_all(second_game_exe.parent().unwrap()).unwrap();
+        std::fs::write(second_game_exe, b"game").unwrap();
+        assert_eq!(unique_plausible_exe(&root), None);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -73,7 +73,7 @@ export function AuthModal({ onClose, onSuccess, initialMode = "login" }: { onClo
 
   const needsCodeAcknowledgement = Boolean(issuedCode);
   const title = mode === "login" ? "Welcome back." : mode === "register" ? "Get in the game." : "Recover your account.";
-  const description = mode === "login" ? "Sign in to reserve a gaming PC and start your session." : mode === "register" ? "Create an account to play instantly from your browser." : "Enter your recovery code and choose a new password. A new recovery code will be issued after you sign in.";
+  const description = mode === "login" ? "Sign in to reserve a gaming PC and start your session." : mode === "register" ? "Create an account to reserve and play an available offline PC game." : "Enter your recovery code and choose a new password. A new recovery code will be issued after you sign in.";
 
   return <div className="modal-backdrop" role="presentation" onMouseDown={() => { if (!busy && !needsCodeAcknowledgement) onClose(); }}>
     <section className="auth-modal surface" role="dialog" aria-modal="true" aria-label={needsCodeAcknowledgement ? "Save your recovery code" : title} onMouseDown={event => event.stopPropagation()}>

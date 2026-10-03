@@ -572,6 +572,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         if (!isActiveSource(state) || video.readyState < 2) return;
         if (!state.playbackConfirmed) {
           state.playbackConfirmed = true;
+          recordRouteEvent("Relay video source has a decoded frame; playback is ready");
           setConnection("connected");
           setError("");
           void video.play().then(() => {

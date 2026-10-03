@@ -12,6 +12,8 @@ export type CoinCurrency = "COIN" | "INR" | null;
 export type Game = {
   id: string;
   title: string;
+  gameplayMode?: "unknown" | "offline" | "online";
+  libraryHidden?: boolean;
   imageUrl?: string | null;
   fromPriceCoinUnits: number | null;
   availableHosts: number;

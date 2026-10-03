@@ -58,19 +58,23 @@ test("platform config is coin-only regardless of gateway configuration", async (
   };
   assert.deepEqual(await fetchConfig({ NODE_ENV: "production" }), {
     currency: "COIN", coinScale: 100, coinsEnabled: true, cashCheckoutEnabled: false,
-    starterCoinUnits: 3000, starterInviteRequired: true, hostShareBasisPoints: 9000, platformFeeBasisPoints: 1000
+    starterCoinUnits: 3000, starterInviteRequired: true, gameplayMode: "offline", sharedDesktop: true,
+    independentDesktop: false, hostShareBasisPoints: 9000, platformFeeBasisPoints: 1000
   });
   assert.deepEqual(await fetchConfig({ NODE_ENV: "production", RAZORPAY_KEY_ID: "rzp_test_not_live", RAZORPAY_KEY_SECRET: "test-secret" }), {
     currency: "COIN", coinScale: 100, coinsEnabled: true, cashCheckoutEnabled: false,
-    starterCoinUnits: 3000, starterInviteRequired: true, hostShareBasisPoints: 9000, platformFeeBasisPoints: 1000
+    starterCoinUnits: 3000, starterInviteRequired: true, gameplayMode: "offline", sharedDesktop: true,
+    independentDesktop: false, hostShareBasisPoints: 9000, platformFeeBasisPoints: 1000
   });
   const configured = await fetchConfig({ NODE_ENV: "production", RAZORPAY_KEY_ID: "rzp_live_testkey", RAZORPAY_KEY_SECRET: "configured-secret" });
   assert.deepEqual(configured, { currency: "COIN", coinScale: 100, coinsEnabled: true, cashCheckoutEnabled: false,
-    starterCoinUnits: 3000, starterInviteRequired: true, hostShareBasisPoints: 9000, platformFeeBasisPoints: 1000 });
+    starterCoinUnits: 3000, starterInviteRequired: true, gameplayMode: "offline", sharedDesktop: true,
+    independentDesktop: false, hostShareBasisPoints: 9000, platformFeeBasisPoints: 1000 });
   assert.ok(!JSON.stringify(configured).includes("configured-secret"));
   assert.deepEqual(await fetchConfig({ NODE_ENV: "test", MOCK_PAYMENTS: "true" }), {
     currency: "COIN", coinScale: 100, coinsEnabled: true, cashCheckoutEnabled: false,
-    starterCoinUnits: 3000, starterInviteRequired: true, hostShareBasisPoints: 9000, platformFeeBasisPoints: 1000
+    starterCoinUnits: 3000, starterInviteRequired: true, gameplayMode: "offline", sharedDesktop: true,
+    independentDesktop: false, hostShareBasisPoints: 9000, platformFeeBasisPoints: 1000
   });
 });
 

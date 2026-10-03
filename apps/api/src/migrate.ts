@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { assertIntegrationDatabaseIsolated, pool, transaction } from "./db.js";
 
-const migrations = ["001_initial", "002_public_host_name", "003_personal_play", "004_shared_personal_games", "005_rebrand_starter_game", "006_coin_ledger", "007_coin_ledger_hardening", "008_database_api_boundary", "009_game_title_scope", "010_account_recovery", "011_coin_economy", "012_host_pairing_codes"];
+const migrations = ["001_initial", "002_public_host_name", "003_personal_play", "004_shared_personal_games", "005_rebrand_starter_game", "006_coin_ledger", "007_coin_ledger_hardening", "008_database_api_boundary", "009_game_title_scope", "010_account_recovery", "011_coin_economy", "012_host_pairing_codes", "013_offline_gameplay_mode"];
 
 try {
   if (process.env.P2PLAY_INTEGRATION_DB === "1") await assertIntegrationDatabaseIsolated();

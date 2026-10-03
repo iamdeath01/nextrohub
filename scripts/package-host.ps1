@@ -137,9 +137,9 @@ and FFmpeg with the gfxcapture filter, h264_nvenc encoder, and libopus encoder.
    that expires in five minutes. Permanent credentials stay encrypted for
    this Windows account. If the link cannot open, paste the short-lived code
    into Enter pairing details... in the app and choose Connect this PC.
-2. Refresh installed games and select a Steam or Epic title. Choose its actual
+2. Refresh installed games and select an offline Steam or Epic title. Choose its actual
    game executable when needed. Use Add custom game... for a custom .exe, then
-   choose Add game on this PC. Test selected
+   confirm This game supports offline play, then choose Add game on this PC. Test selected
    game verifies launch and capture before enabling that local installation.
    Store launchers may require their own sign-in, update or Play click locally.
    The Host captures the selected game, never the launcher's account screen.
@@ -147,6 +147,11 @@ and FFmpeg with the gfxcapture filter, h264_nvenc encoder, and libopus encoder.
    mode. Stop hosting ends active sessions and makes this PC unavailable.
    Host requests that Windows keep the PC running while hosting is enabled.
    Keep laptops plugged in; lid-close, manual sleep and battery policies still apply.
+4. Run Host in background minimizes the setup app while hosting stays on.
+   Reopening Host restores the same app. The game uses this Windows desktop.
+   Switching to another app pauses remote keyboard/mouse input; returning to
+   the game resumes it. An independent game desktop requires a separate
+   supported Windows/graphics session or another PC.
 
 If the app requests its video component, use Install video component. PC setup checks
 the required capture, video and audio components. The optional virtual

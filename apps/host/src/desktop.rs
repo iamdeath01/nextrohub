@@ -13,20 +13,23 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::runtime::Handle;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowTextLengthW,
-    GetWindowTextW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetTimer,
-    SetWindowTextW, ShowWindow, TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW,
-    CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_PASSWORD, HMENU, LBS_NOINTEGRALHEIGHT,
-    LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, MSG, SW_HIDE, SW_SHOW,
-    SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION,
-    WM_TIMER, WNDCLASSW, WS_CHILD, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_PASSWORD, HMENU,
+    LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
+    MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_ENDSESSION,
+    WM_QUERYENDSESSION, WM_TIMER, WNDCLASSW, WS_CHILD, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const ID_PAIR: i32 = 104;
@@ -53,6 +56,11 @@ const ID_PAIR_CODE: i32 = 124;
 const ID_USE_CUSTOM: i32 = 125;
 const ID_SUBTITLE: i32 = 126;
 const ID_ADD_CUSTOM: i32 = 127;
+const ID_OFFLINE_CONFIRM: i32 = 131;
+const ID_RUN_BACKGROUND: i32 = 132;
+const ID_GAMES_SAVED_LABEL: i32 = 133;
+const ID_STATUS_LABEL: i32 = 134;
+const ID_DESKTOP_NOTICE: i32 = 135;
 const TIMER_ID: usize = 7;
 
 #[derive(Debug)]
@@ -118,11 +126,17 @@ static mut GUI_STATE: *mut GuiState = std::ptr::null_mut();
 
 pub fn run(runtime: Handle) -> Result<()> {
     unsafe {
+        let class_name = wide("P2PlayrHostWindow");
+        let existing = FindWindowW(class_name.as_ptr(), std::ptr::null());
+        if !existing.is_null() {
+            ShowWindow(existing, SW_RESTORE);
+            SetForegroundWindow(existing);
+            return Ok(());
+        }
         let instance = GetModuleHandleW(std::ptr::null());
         if instance.is_null() {
             anyhow::bail!("Could not load the Windows UI module");
         }
-        let class_name = wide("P2PlayrHostWindow");
         let mut window_class: WNDCLASSW = std::mem::zeroed();
         window_class.style = CS_HREDRAW | CS_VREDRAW;
         window_class.lpfnWndProc = Some(window_proc);
@@ -432,6 +446,16 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
         26,
         false,
     )?;
+    checkbox(
+        hwnd,
+        instance,
+        ID_OFFLINE_CONFIRM,
+        "This game supports offline play",
+        24,
+        418,
+        320,
+        26,
+    )?;
     button(
         hwnd,
         instance,
@@ -455,7 +479,7 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
         false,
     )?;
 
-    label(
+    let games_saved_label = label(
         hwnd,
         instance,
         "Games saved on this PC",
@@ -521,14 +545,45 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
         32,
         true,
     )?;
-    label(hwnd, instance, "Status", 24, 663, 65, 22, 0)?;
-    let status = label(hwnd, instance, "Ready", 92, 661, 695, 72, 0)?;
+    let status_label = label(hwnd, instance, "Status", 24, 663, 65, 22, 0)?;
+    let status = label(hwnd, instance, "Ready", 92, 661, 510, 72, 0)?;
     state_mut()
         .context("Missing GUI state")?
         .controls
         .insert(ID_STATUS, status);
+    button(
+        hwnd,
+        instance,
+        ID_RUN_BACKGROUND,
+        "Run Host in background",
+        620,
+        661,
+        167,
+        32,
+        false,
+    )?;
+    if let Some(background_button) =
+        state_mut().and_then(|state| state.controls.get(&ID_RUN_BACKGROUND).copied())
+    {
+        ShowWindow(background_button, SW_HIDE);
+    }
+    let desktop_notice = label(
+        hwnd,
+        instance,
+        "P2Playr shares this Windows desktop; local app use can pause remote game input.",
+        24,
+        738,
+        763,
+        24,
+        0,
+    )?;
     let state = state_mut().context("Missing GUI state")?;
     state.controls.insert(ID_SUBTITLE, subtitle);
+    state
+        .controls
+        .insert(ID_GAMES_SAVED_LABEL, games_saved_label);
+    state.controls.insert(ID_STATUS_LABEL, status_label);
+    state.controls.insert(ID_DESKTOP_NOTICE, desktop_notice);
     state.manual_connect_controls = vec![
         code_label,
         state.controls[&ID_PAIR_CODE],
@@ -622,6 +677,56 @@ unsafe fn edit(
         .controls
         .insert(id, control);
     Ok(())
+}
+
+unsafe fn checkbox(
+    hwnd: HWND,
+    instance: windows_sys::Win32::Foundation::HINSTANCE,
+    id: i32,
+    text: &str,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Result<()> {
+    let class = wide("BUTTON");
+    let text = wide(text);
+    let control = CreateWindowExW(
+        0,
+        class.as_ptr(),
+        text.as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+        scale(x),
+        scale(y),
+        scale(width),
+        scale(height),
+        hwnd,
+        id as HMENU,
+        instance,
+        std::ptr::null(),
+    );
+    if control.is_null() {
+        anyhow::bail!("Could not create the offline-play confirmation");
+    }
+    state_mut()
+        .context("Missing GUI state")?
+        .controls
+        .insert(id, control);
+    Ok(())
+}
+
+unsafe fn offline_play_confirmation_checked() -> bool {
+    state_mut()
+        .and_then(|state| state.controls.get(&ID_OFFLINE_CONFIRM).copied())
+        .is_some_and(|control| SendMessageW(control, BM_GETCHECK, 0, 0) == BST_CHECKED as isize)
+}
+
+unsafe fn clear_offline_confirmation() {
+    if let Some(control) =
+        state_mut().and_then(|state| state.controls.get(&ID_OFFLINE_CONFIRM).copied())
+    {
+        SendMessageW(control, BM_SETCHECK, BST_UNCHECKED as usize, 0);
+    }
 }
 
 unsafe fn multiline_edit(
@@ -784,6 +889,10 @@ unsafe fn handle_command(id: i32, notification: u16) {
         ID_ADVANCED => toggle_advanced(),
         ID_USE_CUSTOM => toggle_custom_launch(),
         ID_ADD_CUSTOM => begin_custom_game_import(),
+        ID_RUN_BACKGROUND => minimize_host_window(),
+        ID_GAME_ID | ID_TITLE | ID_EXECUTABLE if notification == 0x0300 => {
+            clear_offline_confirmation()
+        }
         _ => {}
     }
 }
@@ -898,7 +1007,77 @@ unsafe fn set_advanced_visible(visible: bool) {
             );
         }
     }
+    reposition_advanced_layout(visible);
     update_custom_launch_button();
+}
+
+unsafe fn reposition_advanced_layout(visible: bool) {
+    let offset = if visible { 32 } else { 0 };
+    for (id, base_y) in [
+        (ID_OFFLINE_CONFIRM, 418),
+        (ID_ADD_GAME, 456),
+        (ID_ADVANCED, 456),
+        (ID_USE_CUSTOM, 456),
+        (ID_GAMES_SAVED_LABEL, 497),
+        (ID_INSTALLED, 526),
+        (ID_TEST, 615),
+        (ID_CHECK_PC, 615),
+        (ID_INSTALL_FFMPEG, 615),
+        (ID_ENABLE, 615),
+        (ID_STOP, 615),
+        (ID_STATUS_LABEL, 663),
+        (ID_STATUS, 661),
+        (ID_RUN_BACKGROUND, 661),
+        (ID_DESKTOP_NOTICE, 738),
+    ] {
+        move_control_to_y(id, base_y + offset);
+    }
+
+    let Some(hwnd) = state_mut().map(|state| state.hwnd) else {
+        return;
+    };
+    if hwnd.is_null() {
+        return;
+    }
+    let mut rect: RECT = std::mem::zeroed();
+    let width = if GetWindowRect(hwnd, &mut rect) != 0 {
+        rect.right - rect.left
+    } else {
+        scale(820)
+    };
+    SetWindowPos(
+        hwnd,
+        std::ptr::null_mut(),
+        0,
+        0,
+        width,
+        scale(if visible { 860 } else { 810 }),
+        SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+    );
+}
+
+unsafe fn move_control_to_y(id: i32, y: i32) {
+    if let Some(control) = state_mut().and_then(|state| state.controls.get(&id).copied()) {
+        SetWindowPos(
+            control,
+            std::ptr::null_mut(),
+            0,
+            scale(y),
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+    }
+}
+
+unsafe fn minimize_host_window() {
+    if let Some(state) = state_mut() {
+        if state.host_child.is_some() {
+            ShowWindow(state.hwnd, SW_MINIMIZE);
+            return;
+        }
+    }
+    set_status("Start hosting before minimizing the P2Playr Host window.");
 }
 
 unsafe fn poll_pairing_state() {
@@ -970,6 +1149,7 @@ unsafe fn select_detected_game() {
         state.selected_discovered = Some(index);
         state.launch_strategy_override = None;
     }
+    clear_offline_confirmation();
     set_field(ID_TITLE, &title);
     clear_field(ID_EXECUTABLE);
     let suggested_hint = suggested_exe
@@ -1016,6 +1196,7 @@ unsafe fn begin_custom_game_import() {
             SendMessageW(*list, LB_SETCURSEL, usize::MAX, 0);
         }
     }
+    clear_offline_confirmation();
     clear_field(ID_GAME_ID);
     clear_field(ID_TITLE);
     clear_field(ID_EXECUTABLE);
@@ -1120,6 +1301,7 @@ unsafe fn browse_executable() {
         })
         .unwrap_or_default();
     if let Some(path) = choose_executable(&initial) {
+        clear_offline_confirmation();
         set_field(ID_EXECUTABLE, &path.to_string_lossy());
         if field_text(ID_TITLE).trim().is_empty() {
             if let Some(title) = path.file_stem() {
@@ -1167,6 +1349,10 @@ unsafe fn choose_executable(initial: &PathBuf) -> Option<PathBuf> {
 }
 
 unsafe fn add_game() {
+    if !offline_play_confirmation_checked() {
+        set_status("Confirm that this game supports offline play before adding it.");
+        return;
+    }
     let game_id = field_text(ID_GAME_ID).trim().to_owned();
     let title = field_text(ID_TITLE).trim().to_owned();
     let exe = PathBuf::from(field_text(ID_EXECUTABLE).trim());
@@ -1510,6 +1696,7 @@ unsafe fn pump_completions() {
                         set_status(&format!("Found {count} installed game(s). Select one, choose its exact game EXE, then add and test it. Imported games stay private unless rights-cleared."));
                     }
                 }
+                clear_offline_confirmation();
                 update_custom_launch_button();
             }
             Completion::Added(Ok(id)) => {
@@ -1658,6 +1845,9 @@ unsafe fn start_host_child() {
             if let Some(state) = state_mut() {
                 state.host_child = Some(child);
                 state.host_stdin = child_stdin;
+                if let Some(button) = state.controls.get(&ID_RUN_BACKGROUND) {
+                    ShowWindow(*button, SW_SHOW);
+                }
             }
             set_status(&format!(
                 "Host agent started. This PC is becoming available to players. Log: {}",
@@ -1683,6 +1873,9 @@ unsafe fn poll_host_process() {
             let stop_confirmed = state.stop_confirmed;
             state.host_child = None;
             state.host_stdin = None;
+            if let Some(button) = state.controls.get(&ID_RUN_BACKGROUND) {
+                ShowWindow(*button, SW_HIDE);
+            }
             let confirmation_pending = was_stopping && stop_confirmed.is_none();
             if confirmation_pending {
                 // The child can exit before app::off() reports its API result.

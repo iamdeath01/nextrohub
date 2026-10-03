@@ -73,7 +73,7 @@ integration("coin grants, transfers, reservation spending and usage settlement a
     machineId = machine.json().machine.id;
     const agent = { authorization: `Bearer ${machine.json().agentToken}` };
     const personal = await app.inject({ method: "POST", url: `/host/machines/${machineId}/personal-games`, headers: agent,
-      payload: { title: `Owner game ${suffix}`, type: "executable" } });
+      payload: { title: `Owner game ${suffix}`, type: "executable", offlinePlayable: true } });
     assert.equal(personal.statusCode, 201, personal.body);
     personalGameId = personal.json().gameId;
     assert.equal(personal.json().installation.enabled, false);
@@ -92,7 +92,7 @@ integration("coin grants, transfers, reservation spending and usage settlement a
     assert.equal((await app.inject({ method: "GET", url: `/host/installations/${personal.json().installation.id}`,
       headers: otherAgent })).statusCode, 401);
     const personalReplay = await app.inject({ method: "POST", url: `/host/machines/${machineId}/personal-games`, headers: agent,
-      payload: { title: `Owner game ${suffix}`, type: "executable" } });
+      payload: { title: `Owner game ${suffix}`, type: "executable", offlinePlayable: true } });
     assert.equal(personalReplay.statusCode, 200, personalReplay.body);
     assert.equal(personalReplay.json().gameId, personalGameId);
     const re9Host = await app.inject({ method: "POST", url: `/host/machines/${machineId}/personal-games`, headers: agent,
@@ -125,7 +125,7 @@ integration("coin grants, transfers, reservation spending and usage settlement a
       payload: { title: `Path game ${suffix}`, type: "executable", executablePath: "C:\\private\\game.exe" } });
     assert.equal(pathRejected.statusCode, 400);
     gameId = randomUUID();
-    await pool.query("INSERT INTO games(id,title,rights_status,rights_evidence_url,cleared_at) VALUES($1,$2,'cleared','coin-integration-test',now())", [gameId, `Coin test ${suffix}`]);
+    await pool.query("INSERT INTO games(id,title,rights_status,rights_evidence_url,cleared_at,gameplay_mode) VALUES($1,$2,'cleared','coin-integration-test',now(),'offline')", [gameId, `Coin test ${suffix}`]);
     const installation = await app.inject({ method: "POST", url: `/host/machines/${machineId}/installations`, headers: agent,
       payload: { gameId, type: "executable", enabled: true } });
     assert.equal(installation.statusCode, 201, installation.body);

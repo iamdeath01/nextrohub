@@ -19,7 +19,7 @@ export class AppError extends Error {
 export interface PublicSession {
   id: string; playerId: string; machineId: string; installationId: string; gameId: string;
   gameTitle: string; machineName: string; status: SessionStatus; reservedMinutes: number; isDemoFree: boolean;
-  personalOnly: boolean;
+  personalOnly: boolean; gameplayMode: "unknown" | "offline" | "online";
   paymentMode: string | null;
   currency: "COIN" | "INR" | null;
   playbackReadyAt: string | null;
@@ -47,6 +47,7 @@ export function publicSession(row: Record<string, any>): PublicSession {
     installationId: row.installation_id, gameId: row.game_id,
     gameTitle: row.game_title, machineName: row.machine_name, isDemoFree: row.is_demo_free,
     personalOnly: Boolean(row.personal_only),
+    gameplayMode: row.gameplay_mode ?? "unknown",
     paymentMode: row.payment_provider ?? null,
     currency,
     playbackReadyAt: row.player_playback_ready_at?.toISOString() ?? null,
@@ -80,7 +81,7 @@ export function publicSession(row: Record<string, any>): PublicSession {
   };
 }
 
-export const SESSION_SELECT = `SELECT s.*, g.title AS game_title, g.is_demo_free, g.personal_only, m.name AS machine_name
+export const SESSION_SELECT = `SELECT s.*, g.title AS game_title, g.is_demo_free, g.personal_only, g.gameplay_mode, m.name AS machine_name
     ,(SELECT provider FROM payment_orders po WHERE po.session_id=s.id) AS payment_provider
   FROM sessions s JOIN games g ON g.id=s.game_id JOIN machines m ON m.id=s.machine_id`;
 
@@ -98,7 +99,7 @@ export class SessionService {
   }
 
   async reserve(playerId: string, installationId: string, minutes: number): Promise<{ session: PublicSession; quote: {
-    currency: "COIN"; amountCoinUnits: number; rateCoinUnitsPerHour: number; baseRateCoinUnitsPerHour: number;
+    currency: "COIN"; gameplayMode: "offline"; amountCoinUnits: number; rateCoinUnitsPerHour: number; baseRateCoinUnitsPerHour: number;
     hardwareBaseCoinUnitsPerHour: number; gameReferencePriceCoinUnits: number | null; gameValueMultiplierBps: number;
     demandMultiplierBps: number; demandReservations15m: number; hostShareBasisPoints: number;
     platformFeeBasisPoints: number; minutes: number; coinScale: number
@@ -112,7 +113,8 @@ export class SessionService {
       if (playerLive.rowCount) throw new AppError(409, "You already have an active reservation or game session");
       const found = await client.query(`SELECT i.id, i.machine_id, i.game_id, i.enabled,
         m.base_rate_coin_units_per_hour, m.hosting_enabled, m.last_seen, m.owner_id,
-        g.rights_status,g.is_demo_free,g.personal_only,g.shared_free,g.created_by AS game_owner_id,
+        g.rights_status,g.is_demo_free,g.personal_only,g.shared_free,g.gameplay_mode,g.library_hidden,
+        g.created_by AS game_owner_id,
         g.reference_price_coin_units,
         m.personal_only AS machine_personal_only FROM installations i JOIN machines m ON m.id=i.machine_id
         JOIN games g ON g.id=i.game_id WHERE i.id=$1 AND g.id<>$2 FOR UPDATE OF m`,
@@ -125,6 +127,7 @@ export class SessionService {
         gameOwnerId: installation.game_owner_id, personalOnly: installation.personal_only,
         sharedFree: installation.shared_free,
         machinePersonalOnly: installation.machine_personal_only,
+        gameplayMode: installation.gameplay_mode, libraryHidden: installation.library_hidden,
         installationEnabled: installation.enabled, hostingEnabled: installation.hosting_enabled,
         lastSeen: installation.last_seen ? new Date(installation.last_seen) : null,
         occupied: Boolean(live.rowCount) }, playerId);
@@ -154,7 +157,7 @@ export class SessionService {
     });
     const session = (await this.get(sessionId))!;
     this.onChanged(session);
-    return { session, quote: { currency: "COIN", amountCoinUnits: pricing.rateCoinUnitsPerHour === 0 ? 0 : session.prepayCoinUnits!,
+    return { session, quote: { currency: "COIN", gameplayMode: "offline", amountCoinUnits: pricing.rateCoinUnitsPerHour === 0 ? 0 : session.prepayCoinUnits!,
       rateCoinUnitsPerHour: pricing.rateCoinUnitsPerHour, baseRateCoinUnitsPerHour: pricing.baseRateCoinUnitsPerHour,
       hardwareBaseCoinUnitsPerHour: pricing.baseRateCoinUnitsPerHour, gameReferencePriceCoinUnits: pricing.referencePriceCoinUnits,
       gameValueMultiplierBps: pricing.gameValueMultiplierBps, demandMultiplierBps: pricing.demandMultiplierBps,

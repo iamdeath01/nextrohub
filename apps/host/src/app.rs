@@ -557,7 +557,7 @@ pub(crate) async fn add_personal_game_with_strategy(
             &format!("/host/machines/{}/personal-games", config.machine_id),
         )?)
         .bearer_auth(&config.agent_token)
-        .json(&json!({"title":title,"type":"executable"}))
+        .json(&json!({"title":title,"type":"executable","offlinePlayable":true}))
         .send()
         .await?
         .error_for_status()

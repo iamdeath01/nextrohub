@@ -9,9 +9,13 @@ export interface ReservationCandidate {
   personalOnly?: boolean;
   sharedFree?: boolean;
   machinePersonalOnly?: boolean;
+  gameplayMode?: string;
+  libraryHidden?: boolean;
 }
 
 export function reservationBlock(candidate: ReservationCandidate, playerId: string, now = Date.now()): string | null {
+  if (candidate.gameplayMode !== "offline") return "This title is not confirmed for offline play";
+  if (candidate.libraryHidden) return "This title is hidden from its owner's library";
   if (candidate.personalOnly) {
     if (candidate.gameOwnerId !== candidate.ownerId || (!candidate.sharedFree && candidate.ownerId !== playerId))
       return "Personal game access denied";

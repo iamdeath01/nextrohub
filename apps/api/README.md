@@ -6,7 +6,13 @@ Fastify control plane for accounts, machine listings, matchmaking, reservations,
 
 From the repository root, run `pnpm install`, start the PostgreSQL service in `infra/compose.yaml`, then run `pnpm --dir apps/api migrate` and `pnpm dev:api`. The API listens on port 4000 by default. `GET /health` checks the process; `GET /ready` checks PostgreSQL.
 
-Migrations do not seed or publish a game catalog. Public listings require an existing rights-cleared title and a paired host that has actually installed it; private owner titles remain private unless the title is rights-cleared and the owner explicitly shares it free. VALORANT is rejected from public sharing. Integration tests create their own free-game fixture in a disposable database schema.
+Migrations do not seed or publish a game catalog. Public listings require an existing rights-cleared, offline-playable title and a paired host that has actually installed it; private owner titles remain private unless the title is rights-cleared and the owner explicitly shares it free. Integration tests create their own free-game fixture in a disposable database schema.
+
+## Offline gameplay policy
+
+Every game stores `gameplayMode` as `unknown`, `offline`, or `online`. The migration classifies known offline titles (RE9 / Resident Evil Requiem, A Plague Tale: Requiem, PRAGMATA, and The Sims 4) and known online titles (Warframe and VALORANT). New unrecognized personal titles stay out of playable lists until their owner confirms offline support with `offlinePlayable: true` when creating the title or with `PATCH /me/games/:id`. `GET /me/games?includePending=1` returns offline and unknown personal titles so the owner can confirm one. Host imports may omit the flag only for recognized offline titles. Known online titles cannot be opted into offline play.
+
+Public game discovery, host quotes, and reservations use the stored mode. Online personal installations are disabled by the migration, while their game rows are hidden from the normal personal library. Owners can inspect hidden rows with `GET /me/games?includeHidden=1` and reverse the hide with `PATCH /me/games/:id` and `{ "libraryHidden": false }`; this does not make an online title playable. Sessions, coin ledger entries, and history remain intact.
 
 ## Configuration
 

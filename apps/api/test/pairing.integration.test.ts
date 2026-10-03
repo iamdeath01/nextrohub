@@ -54,8 +54,8 @@ integration("pairing codes are owner-issued, short-lived, single-use, and blocke
     const oldExchange = await app.inject({ method: "POST", url: "/host/pairing-codes/exchange", payload: { code: firstCode } });
     assert.equal(oldExchange.statusCode, 409);
 
-    await pool.query(`INSERT INTO games(id,title,rights_status,rights_evidence_url,cleared_at)
-      VALUES($1,$2,'cleared','pairing-integration-test',now())`, [gameId, `Pairing test ${suffix}`]);
+    await pool.query(`INSERT INTO games(id,title,rights_status,rights_evidence_url,cleared_at,gameplay_mode)
+      VALUES($1,$2,'cleared','pairing-integration-test',now(),'offline')`, [gameId, `Pairing test ${suffix}`]);
     const agentHeaders = { authorization: `Bearer ${originalToken}` };
     const install = await app.inject({ method: "POST", url: `/host/machines/${machineId}/installations`, headers: agentHeaders,
       payload: { gameId, type: "executable", enabled: true } });

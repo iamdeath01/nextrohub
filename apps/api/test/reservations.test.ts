@@ -5,7 +5,8 @@ import { reservationBlock, type ReservationCandidate } from "../src/reservations
 const now = 1_800_000_000_000;
 function candidate(patch: Partial<ReservationCandidate> = {}): ReservationCandidate {
   return { ownerId: "host", rightsStatus: "cleared", installationEnabled: true,
-    hostingEnabled: true, lastSeen: new Date(now - 1000), occupied: false, ...patch };
+    hostingEnabled: true, lastSeen: new Date(now - 1000), occupied: false,
+    gameplayMode: "offline", libraryHidden: false, ...patch };
 }
 
 test("only online cleared unoccupied installations can be reserved", () => {
@@ -34,4 +35,10 @@ test("owner-shared free game can run for another account only on its owner's PC"
   assert.equal(reservationBlock(shared, "owner", now), null);
   assert.match(reservationBlock({ ...shared, ownerId: "different-host" }, "other", now)!, /access denied/);
   assert.match(reservationBlock({ ...shared, rightsStatus: "cleared", occupied: true }, "other", now)!, /already in use/);
+});
+
+test("unknown, online, and hidden titles cannot be reserved", () => {
+  assert.match(reservationBlock(candidate({ gameplayMode: "unknown" }), "player", now)!, /offline play/);
+  assert.match(reservationBlock(candidate({ gameplayMode: "online" }), "player", now)!, /offline play/);
+  assert.match(reservationBlock(candidate({ libraryHidden: true }), "player", now)!, /hidden/);
 });

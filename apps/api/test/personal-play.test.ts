@@ -41,7 +41,7 @@ integration("owner-only game stays hidden, reserves free and rejects other accou
     assert.equal(privateMode.statusCode, 200, privateMode.body);
     assert.equal(privateMode.json().machine.personalOnly, true);
     const game = await app.inject({ method: "POST", url: "/me/games", headers: { cookie: owner.cookie },
-      payload: { title: `My game ${suffix}` } });
+      payload: { title: `My game ${suffix}`, offlinePlayable: true } });
     assert.equal(game.statusCode, 201, game.body); gameId = game.json().game.id;
     const install = await app.inject({ method: "POST", url: `/host/machines/${machineId}/installations`,
       headers: agentHeaders, payload: { gameId, type: "executable", enabled: true } });

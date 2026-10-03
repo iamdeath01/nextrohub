@@ -38,13 +38,13 @@ integration("PostgreSQL coin-only public quotes, free own-PC sessions, rights ga
     machineId = machine.json().machine.id;
     const agentToken = machine.json().agentToken as string;
     const agentHeaders = { authorization: `Bearer ${agentToken}` };
-    await pool.query(`INSERT INTO games(id,title,rights_status,is_demo_free,rights_evidence_url,cleared_at)
-      VALUES($1,'Integration free fixture','cleared',true,'integration-test-only',now())`, [gameId]);
+    await pool.query(`INSERT INTO games(id,title,rights_status,is_demo_free,rights_evidence_url,cleared_at,gameplay_mode)
+      VALUES($1,'Integration free fixture','cleared',true,'integration-test-only',now(),'offline')`, [gameId]);
     const publicInstall = await app.inject({ method: "POST", url: `/host/machines/${machineId}/installations`,
       headers: agentHeaders, payload: { gameId, type: "executable", enabled: true } });
     assert.equal(publicInstall.statusCode, 201, publicInstall.body);
     const publicInstallationId = publicInstall.json().installation.id as string;
-    await pool.query("INSERT INTO games(id,title,rights_status) VALUES($1,$2,'pending')", [pendingGameId, `Pending game ${suffix}`]);
+    await pool.query("INSERT INTO games(id,title,rights_status,gameplay_mode) VALUES($1,$2,'pending','offline')", [pendingGameId, `Pending game ${suffix}`]);
     const pendingInstall = await app.inject({ method: "POST", url: `/host/machines/${machineId}/installations`,
       headers: agentHeaders, payload: { gameId: pendingGameId, type: "executable", enabled: true } });
     assert.equal(pendingInstall.statusCode, 201, pendingInstall.body);
@@ -90,7 +90,7 @@ integration("PostgreSQL coin-only public quotes, free own-PC sessions, rights ga
     assert.equal(noCashOrder.rowCount, 0);
 
     const personal = await app.inject({ method: "POST", url: "/me/games", headers: { cookie: host.cookie },
-      payload: { title: `Personal free game ${suffix}` } });
+      payload: { title: `Personal free game ${suffix}`, offlinePlayable: true } });
     assert.equal(personal.statusCode, 201, personal.body);
     personalGameId = personal.json().game.id;
     const personalInstall = await app.inject({ method: "POST", url: `/host/machines/${machineId}/installations`,
