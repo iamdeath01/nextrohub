@@ -209,6 +209,9 @@ pub fn run(runtime: Handle) -> Result<()> {
         UpdateWindow(hwnd);
         let mut message: MSG = std::mem::zeroed();
         while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+            if windows_sys::Win32::UI::WindowsAndMessaging::IsDialogMessageW(hwnd, &message) != 0 {
+                continue;
+            }
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -358,7 +361,7 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
         hwnd,
         instance,
         ID_MANUAL_CONNECT,
-        "Enter pairing details…",
+        "Pairing code…",
         454,
         108,
         145,
@@ -522,12 +525,12 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
         24,
         15,
     )?;
-    listbox(hwnd, instance, ID_INSTALLED, 24, 526, 763, 78)?;
+    listbox(hwnd, instance, ID_INSTALLED, 24, 526, 763, 90)?;
     button(
         hwnd,
         instance,
         ID_TEST,
-        "Test selected game",
+        "Test game",
         24,
         615,
         140,
@@ -1096,21 +1099,21 @@ unsafe fn reposition_advanced_layout(visible: bool) {
         move_control(ID_TEST, 24, 515);
     }
     for (id, x, base_y) in [
-        (ID_OFFLINE_CONFIRM, 24, 418),
+        (ID_OFFLINE_CONFIRM, 24, 430),
         (ID_ADD_GAME, 24, 456),
         (ID_ADVANCED, 247, 456),
         (ID_USE_CUSTOM, 430, 456),
         (ID_GAMES_SAVED_LABEL, 24, 497),
         (ID_INSTALLED, 24, 526),
-        (ID_TEST, 24, 615),
-        (ID_CHECK_PC, 172, 615),
-        (ID_INSTALL_FFMPEG, 315, 615),
-        (ID_ENABLE, 463, 615),
-        (ID_STOP, 616, 615),
-        (ID_STATUS_LABEL, 24, 663),
-        (ID_STATUS, 92, 661),
-        (ID_RUN_BACKGROUND, 620, 661),
-        (ID_DESKTOP_NOTICE, 24, 738),
+        (ID_TEST, 24, 630),
+        (ID_CHECK_PC, 172, 630),
+        (ID_INSTALL_FFMPEG, 315, 630),
+        (ID_ENABLE, 463, 630),
+        (ID_STOP, 616, 630),
+        (ID_STATUS_LABEL, 24, 678),
+        (ID_STATUS, 92, 676),
+        (ID_RUN_BACKGROUND, 620, 676),
+        (ID_DESKTOP_NOTICE, 24, 753),
     ] {
         move_control(id, x, base_y + offset);
     }
@@ -1133,7 +1136,7 @@ unsafe fn reposition_advanced_layout(visible: bool) {
         0,
         0,
         width,
-        scale(if visible { 860 } else { 710 }),
+        scale(if visible { 875 } else { 725 }),
         SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
     );
 }
