@@ -123,6 +123,8 @@ body.player-open{overflow:hidden}.player-shell{position:fixed;z-index:70;inset:0
 .player-shell:fullscreen{width:100%;height:100%;inset:0}
 .player-shell:-webkit-full-screen{width:100%;height:100%;inset:0}
 .player-shell.is-expanded .player-identity,.player-shell.is-expanded .connection-pill,.player-shell.is-expanded .player-time,.player-shell.is-expanded .player-bottom-bar{display:none!important}
+.player-shell .player-topbar{pointer-events:none}
+.player-shell .player-top-actions{pointer-events:auto}
 .player-shell.is-expanded .player-topbar{justify-content:flex-end;background:none;pointer-events:none}
 .player-shell.is-expanded .player-top-actions{pointer-events:auto;opacity:.65;transition:opacity .15s}
 .player-shell.is-expanded .player-top-actions:focus-within,.player-shell.is-expanded .player-top-actions:hover{opacity:1}
