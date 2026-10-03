@@ -1,4 +1,4 @@
-﻿P2Playr Host for Windows (0.2.0)
+P2Playr Host for Windows (0.2.0)
 
 This package contains the Windows desktop host app and command-line tools. It
 does not include a game or FFmpeg. Use a dedicated standard Windows account
@@ -47,12 +47,18 @@ On another Windows account, pair again; credentials use Windows DPAPI.
 
 RE9 and PRAGMATA have backed-up, reversible windowed display profiles. Capture
 and encoding stay on the NVIDIA GPU. Fit preserves the whole game picture;
-optional Fill crops its edges. In Phone mode, open Touch settings, then Custom
-buttons to add, edit or remove labeled keyboard and mouse buttons. Move buttons
-lets you place them where you want. Each game remembers its own layout.
+optional Fill crops its edges. Phone mode uses screen swipes for relative mouse
+looking. Use the Look/Cursor toggle for aiming versus tapping game menus. Look
+speed is adjustable from 1 to 200, and the right look stick is optional.
+In Touch settings, Custom buttons adds labeled keyboard or left/right/middle
+mouse actions. A new button opens placement mode immediately: drag it and press
+Done, or use its saved position sliders. Each game remembers its own layout.
+The game still uses the active Windows desktop. Independent local work while
+someone plays needs a separate gaming computer or a supported isolated gaming
+session with its own graphics and input; hiding the Host app does not create it.
 
 The Host download does not bundle FFmpeg. The optional winget package is GPL-3.0.
-Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-2c8857af16b14655.exe. If the
+Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-8d9da455d25953ec.exe. If the
 app reports a missing filter, encoder, or NVIDIA device, use a Windows FFmpeg
 build containing all three required components and check again. Host
 logs are saved beside the per-user P2Playr Host configuration as host.log.
@@ -61,4 +67,4 @@ Protected or anti-cheat games, exclusive fullscreen, remote use, and publishers'
 licensing may prevent use. VALORANT is not supported. The process job is not a
 security sandbox; do not host untrusted games on an account with personal data.
 
-Release source: aacd9c40532ba370e75c1430789d59858a2c6d02-2c8857af16b14655
+Release source: 71c566b987c37718faab7d83913bbb662c2b4880-8d9da455d25953ec
