@@ -26,9 +26,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_PASSWORD, HMENU,
     LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
-    MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
+    MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
     SW_SHOW, SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_ENDSESSION,
-    WM_QUERYENDSESSION, WM_TIMER, WNDCLASSW, WS_CHILD, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW,
+    WM_QUERYENDSESSION, WM_TIMER, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW,
     WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
@@ -63,10 +63,15 @@ const ID_STATUS_LABEL: i32 = 134;
 const ID_DESKTOP_NOTICE: i32 = 135;
 const TIMER_ID: usize = 7;
 const ID_TITLE_LABEL: i32 = 136;
-const BG: u32 = 0x00231e13;
-const SURFACE: u32 = 0x003b3423;
-const INK: u32 = 0x00eff5f0;
-const ACCENT: u32 = 0x0099eec4;
+const ID_HERO_TITLE: i32 = 137;
+const ID_HERO_NOTE: i32 = 138;
+const BG: u32 = 0x001c1310;
+const SURFACE: u32 = 0x0030201a;
+const FIELD: u32 = 0x003c2c25;
+const MUTED: u32 = 0x00bca9a0;
+const INK: u32 = 0x00fcf4f1;
+const ACCENT: u32 = 0x00f6acb8;
+static mut CARD_BRUSH: HBRUSH = std::ptr::null_mut();
 static mut BG_BRUSH: HBRUSH = std::ptr::null_mut();
 static mut FIELD_BRUSH: HBRUSH = std::ptr::null_mut();
 static mut UI_FONTS: *mut HashMap<i32, HFONT> = std::ptr::null_mut();
@@ -157,7 +162,7 @@ pub fn run(runtime: Handle) -> Result<()> {
         let (tx, rx) = mpsc::channel();
         let mut state = Box::new(GuiState {
             hwnd: std::ptr::null_mut(),
-            dpi: GetDpiForSystem().max(96),
+            dpi: dashboard_dpi(),
             controls: HashMap::new(),
             tx,
             rx,
@@ -181,7 +186,7 @@ pub fn run(runtime: Handle) -> Result<()> {
             pairing_poll_at: Instant::now(),
             close_after_stop: false,
             status:
-                "Connect your account, then refresh games, add a game, and test before hosting."
+                "Connect your account to start sharing your games."
                     .into(),
         });
         GUI_STATE = &mut *state;
@@ -190,11 +195,11 @@ pub fn run(runtime: Handle) -> Result<()> {
             0,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW,
+            (WS_OVERLAPPEDWINDOW & !0x00040000 & !0x00010000) | 0x02000000,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            scale(820),
-            scale(800),
+            scale(1016),
+            scale(812),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             instance,
@@ -205,6 +210,10 @@ pub fn run(runtime: Handle) -> Result<()> {
             anyhow::bail!("Could not create the P2Playr Host window");
         }
         state.hwnd = hwnd;
+        let dark_title_bar: i32 = 1;
+        windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+            hwnd, 20, &dark_title_bar as *const i32 as *const _, 4,
+        );
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
         let mut message: MSG = std::mem::zeroed();
@@ -229,28 +238,41 @@ unsafe extern "system" fn window_proc(
     match message {
         0x0138 | 0x0133 | 0x0134 | 0x0135 => {
             let dc = wparam as HDC;
-            SetTextColor(dc, INK);
             let field = message == 0x0133 || message == 0x0134;
-            SetBkColor(dc, if field { SURFACE } else { BG });
-            return if field { FIELD_BRUSH as isize } else { BG_BRUSH as isize };
+            let mut r: RECT = std::mem::zeroed();
+            let mut parent: RECT = std::mem::zeroed();
+            GetWindowRect(lparam as HWND, &mut r);
+            GetWindowRect(hwnd, &mut parent);
+            let card = r.top - parent.top > scale(125) && r.top - parent.top < scale(765);
+            SetTextColor(dc, INK);
+            SetBkColor(dc, if field { FIELD } else if card { SURFACE } else { BG });
+            return if field { FIELD_BRUSH as isize } else if card { CARD_BRUSH as isize } else { BG_BRUSH as isize };
         }
-        0x0014 => {
-            let mut rect: RECT = std::mem::zeroed();
-            windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect);
-            FillRect(wparam as HDC, &rect, BG_BRUSH);
-            return 1;
+        0x0014 => { return 1; }
+        0x000f => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let dc = BeginPaint(hwnd, &mut ps);
+            paint_dashboard(hwnd, dc);
+            EndPaint(hwnd, &ps);
+            return 0;
         }
         0x002b => { draw_button(lparam); return 1; }
+        0x002c => {
+            let item = &mut *(lparam as *mut windows_sys::Win32::UI::Controls::MEASUREITEMSTRUCT);
+            item.itemHeight = scale(56) as u32;
+            return 1;
+        }
         WM_CREATE => {
             BG_BRUSH = CreateSolidBrush(BG);
-            FIELD_BRUSH = CreateSolidBrush(SURFACE);
+            FIELD_BRUSH = CreateSolidBrush(FIELD);
+            CARD_BRUSH = CreateSolidBrush(SURFACE);
             UI_FONTS = Box::into_raw(Box::new(HashMap::new()));
             if let Err(error) = create_controls(hwnd) {
                 set_status(&format!("Could not initialize host setup: {error:#}"));
             }
             SetTimer(hwnd, TIMER_ID, 150, None);
             set_status(
-                "Connect your account, then refresh games, add a game, and test before hosting.",
+                "Connect your account to start sharing your games.",
             );
             set_connection_copy(false);
             if let Ok(config) = config::load() {
@@ -260,7 +282,7 @@ unsafe extern "system" fn window_proc(
                 }
                 set_connection_copy(true);
                 set_status(
-                    "Connected. 1. Refresh games  2. Add a game  3. Test it and start hosting.",
+                    "Account connected. Your saved games are ready below.",
                 );
             }
             set_manual_connect_visible(false);
@@ -313,6 +335,7 @@ unsafe extern "system" fn window_proc(
             }
             DeleteObject(BG_BRUSH);
             DeleteObject(FIELD_BRUSH);
+            DeleteObject(CARD_BRUSH);
             PostQuitMessage(0);
             0
         }
@@ -322,320 +345,64 @@ unsafe extern "system" fn window_proc(
 
 unsafe fn create_controls(hwnd: HWND) -> Result<()> {
     let instance = GetModuleHandleW(std::ptr::null());
-    label(hwnd, instance, "P2Playr Host", 22, 14, 750, 34, 22)?;
-    let subtitle = label(
-        hwnd,
-        instance,
-        "Connect your account, then refresh games, add a game, and test before hosting.",
-        24,
-        48,
-        750,
-        22,
-        0,
-    )?;
-    let code_label = label(hwnd, instance, "Pairing code", 24, 80, 125, 22, 0)?;
-    edit(hwnd, instance, ID_PAIR_CODE, "", 150, 76, 285, 26, true)?;
-    button(
-        hwnd,
-        instance,
-        ID_PAIR,
-        "Connect this PC",
-        454,
-        76,
-        145,
-        30,
-        true,
-    )?;
-    button(
-        hwnd,
-        instance,
-        ID_DASHBOARD,
-        "Connect account",
-        607,
-        108,
-        180,
-        30,
-        false,
-    )?;
-    button(
-        hwnd,
-        instance,
-        ID_MANUAL_CONNECT,
-        "Pairing code…",
-        454,
-        108,
-        145,
-        30,
-        false,
-    )?;
+    label(hwnd, instance, "P2Playr", 32, 22, 220, 38, 30)?;
+    let subtitle = label(hwnd, instance, "HOST / YOUR COMMUNITY GAMING PC", 34, 64, 550, 22, 13)?;
+    button(hwnd, instance, ID_MANUAL_CONNECT, "Pairing code", 614, 32, 150, 40, false)?;
+    button(hwnd, instance, ID_DASHBOARD, "Connect account", 780, 32, 188, 40, false)?;
 
-    label(
-        hwnd,
-        instance,
-        "Installed games on this PC",
-        24,
-        151,
-        380,
-        24,
-        15,
-    )?;
-    button(
-        hwnd,
-        instance,
-        ID_ADD_CUSTOM,
-        "Add custom game…",
-        420,
-        148,
-        180,
-        30,
-        false,
-    )?;
-    button(
-        hwnd,
-        instance,
-        ID_SCAN,
-        "Refresh games",
-        620,
-        148,
-        167,
-        30,
-        false,
-    )?;
-    listbox(hwnd, instance, ID_DISCOVERED, 24, 180, 763, 106)?;
+    let hero = label(hwnd, instance, "Make room for more players.", 56, 128, 600, 36, 26)?;
+    let note = label(hwnd, instance, "Share your games while this PC is idle.", 56, 170, 590, 24, 16)?;
+    button(hwnd, instance, ID_ENABLE, "Start hosting", 724, 130, 220, 44, true)?;
+    button(hwnd, instance, ID_STOP, "Stop hosting", 724, 180, 105, 34, false)?;
+    button(hwnd, instance, ID_RUN_BACKGROUND, "Minimize", 839, 180, 105, 34, false)?;
+    let code_label = label(hwnd, instance, "Pairing code", 56, 200, 100, 24, 14)?;
+    edit(hwnd, instance, ID_PAIR_CODE, "", 166, 196, 294, 32, true)?;
+    button(hwnd, instance, ID_PAIR, "Connect PC", 470, 196, 174, 32, true)?;
 
-    let game_id_label = label(
-        hwnd,
-        instance,
-        "Catalog ID (blank = private)",
-        24,
-        298,
-        230,
-        22,
-        0,
-    )?;
-    edit(hwnd, instance, ID_GAME_ID, "", 262, 294, 220, 26, false)?;
-    let title_label = label(hwnd, instance, "Game name", 494, 298, 100, 22, 0)?;
-    state_mut().unwrap().controls.insert(ID_TITLE_LABEL, title_label);
-    edit(hwnd, instance, ID_TITLE, "", 600, 294, 187, 26, false)?;
-    let executable_label = label(
-        hwnd,
-        instance,
-        "Selected local executable",
-        24,
-        332,
-        180,
-        22,
-        0,
-    )?;
-    edit(hwnd, instance, ID_EXECUTABLE, "", 204, 328, 453, 26, false)?;
-    button(
-        hwnd,
-        instance,
-        ID_BROWSE,
-        "Choose .exe…",
-        669,
-        326,
-        118,
-        30,
-        false,
-    )?;
-    button(
-        hwnd,
-        instance,
-        ID_USE_CUSTOM,
-        "Use Custom EXE",
-        430,
-        456,
-        170,
-        32,
-        false,
-    )?;
-    let process_label = label(
-        hwnd,
-        instance,
-        "Launch arguments (optional, one per line)",
-        24,
-        367,
-        350,
-        22,
-        0,
-    )?;
-    multiline_edit(hwnd, instance, ID_LAUNCH_ARGS, 24, 390, 485, 56)?;
-    let window_process_label = label(
-        hwnd,
-        instance,
-        "Game process (.exe, optional)",
-        529,
-        367,
-        270,
-        22,
-        0,
-    )?;
-    edit(
-        hwnd,
-        instance,
-        ID_WINDOW_PROCESS,
-        "",
-        529,
-        390,
-        258,
-        26,
-        false,
-    )?;
-    checkbox(
-        hwnd,
-        instance,
-        ID_OFFLINE_CONFIRM,
-        "This game supports offline play",
-        24,
-        418,
-        320,
-        26,
-    )?;
-    button(
-        hwnd,
-        instance,
-        ID_ADD_GAME,
-        "Add game",
-        24,
-        456,
-        210,
-        32,
-        true,
-    )?;
-    button(
-        hwnd,
-        instance,
-        ID_ADVANCED,
-        "Advanced settings…",
-        247,
-        456,
-        170,
-        32,
-        false,
-    )?;
+    let games_saved_label = label(hwnd, instance, "Your game library", 56, 278, 370, 28, 21)?;
+    label(hwnd, instance, "Select a game to check that it is ready to stream.", 56, 312, 390, 18, 14)?;
+    listbox(hwnd, instance, ID_INSTALLED, 56, 336, 390, 224)?;
+    button(hwnd, instance, ID_TEST, "Test selected game", 56, 566, 390, 36, false)?;
 
-    let games_saved_label = label(
-        hwnd,
-        instance,
-        "Games saved on this PC",
-        24,
-        497,
-        360,
-        24,
-        15,
-    )?;
-    listbox(hwnd, instance, ID_INSTALLED, 24, 526, 763, 90)?;
-    button(
-        hwnd,
-        instance,
-        ID_TEST,
-        "Test game",
-        24,
-        615,
-        140,
-        32,
-        false,
-    )?;
-    button(
-        hwnd,
-        instance,
-        ID_CHECK_PC,
-        "Check PC setup",
-        172,
-        615,
-        135,
-        32,
-        false,
-    )?;
-    button(
-        hwnd,
-        instance,
-        ID_INSTALL_FFMPEG,
-        "Install video component",
-        315,
-        615,
-        140,
-        32,
-        false,
-    )?;
-    button(
-        hwnd,
-        instance,
-        ID_ENABLE,
-        "Start hosting",
-        463,
-        615,
-        145,
-        32,
-        true,
-    )?;
-    button(
-        hwnd,
-        instance,
-        ID_STOP,
-        "Stop hosting",
-        616,
-        615,
-        145,
-        32,
-        true,
-    )?;
-    let status_label = label(hwnd, instance, "Status", 24, 663, 65, 22, 0)?;
-    let status = label(hwnd, instance, "Ready", 92, 661, 510, 72, 0)?;
-    state_mut()
-        .context("Missing GUI state")?
-        .controls
-        .insert(ID_STATUS, status);
-    button(
-        hwnd,
-        instance,
-        ID_RUN_BACKGROUND,
-        "Minimize to background",
-        620,
-        661,
-        167,
-        32,
-        false,
-    )?;
-    if let Some(background_button) =
-        state_mut().and_then(|state| state.controls.get(&ID_RUN_BACKGROUND).copied())
-    {
-        ShowWindow(background_button, SW_HIDE);
-    }
-    let desktop_notice = label(
-        hwnd,
-        instance,
-        "Share while your PC is idle. Using another app pauses remote game controls.",
-        24,
-        738,
-        763,
-        24,
-        0,
-    )?;
+    label(hwnd, instance, "Add a game", 510, 278, 200, 28, 21)?;
+    button(hwnd, instance, ID_SCAN, "Scan libraries", 792, 276, 152, 34, false)?;
+    button(hwnd, instance, ID_ADD_CUSTOM, "Browse .exe", 654, 276, 126, 34, false)?;
+    listbox(hwnd, instance, ID_DISCOVERED, 510, 326, 434, 88)?;
+    let title_label = label(hwnd, instance, "Game name", 510, 425, 434, 22, 14)?;
+    edit(hwnd, instance, ID_TITLE, "", 510, 452, 434, 34, false)?;
+    checkbox(hwnd, instance, ID_OFFLINE_CONFIRM, "This game supports offline play", 510, 494, 434, 30)?;
+    button(hwnd, instance, ID_ADD_GAME, "Add to library", 510, 550, 208, 40, true)?;
+    button(hwnd, instance, ID_ADVANCED, "Game settings", 730, 550, 214, 40, false)?;
+
+    let game_id_label = label(hwnd, instance, "Catalog ID (optional)", 510, 320, 190, 22, 14)?;
+    edit(hwnd, instance, ID_GAME_ID, "", 710, 316, 234, 30, false)?;
+    let executable_label = label(hwnd, instance, "Game executable", 510, 352, 434, 22, 14)?;
+    edit(hwnd, instance, ID_EXECUTABLE, "", 510, 378, 300, 30, false)?;
+    button(hwnd, instance, ID_BROWSE, "Browse .exe", 822, 378, 122, 30, false)?;
+    let process_label = label(hwnd, instance, "Launch arguments (one per line)", 510, 450, 250, 22, 13)?;
+    multiline_edit(hwnd, instance, ID_LAUNCH_ARGS, 510, 478, 250, 50)?;
+    let window_process_label = label(hwnd, instance, "Game process", 772, 450, 172, 22, 13)?;
+    edit(hwnd, instance, ID_WINDOW_PROCESS, "", 772, 478, 172, 30, false)?;
+    button(hwnd, instance, ID_USE_CUSTOM, "Use direct EXE", 772, 512, 172, 30, false)?;
+    button(hwnd, instance, ID_CHECK_PC, "Check PC", 510, 550, 120, 40, false)?;
+    button(hwnd, instance, ID_INSTALL_FFMPEG, "Video setup", 640, 550, 120, 40, false)?;
+
+    let status_label = label(hwnd, instance, "ACTIVITY", 56, 642, 120, 22, 12)?;
+    let status = label(hwnd, instance, "Ready", 56, 672, 888, 48, 15)?;
+    let desktop_notice = label(hwnd, instance, "Share only while idle. Opening another app pauses remote game controls.", 32, 740, 936, 22, 13)?;
     let state = state_mut().context("Missing GUI state")?;
     state.controls.insert(ID_SUBTITLE, subtitle);
-    state
-        .controls
-        .insert(ID_GAMES_SAVED_LABEL, games_saved_label);
+    state.controls.insert(ID_HERO_TITLE, hero);
+    state.controls.insert(ID_HERO_NOTE, note);
+    state.controls.insert(ID_TITLE_LABEL, title_label);
+    state.controls.insert(ID_GAMES_SAVED_LABEL, games_saved_label);
     state.controls.insert(ID_STATUS_LABEL, status_label);
+    state.controls.insert(ID_STATUS, status);
     state.controls.insert(ID_DESKTOP_NOTICE, desktop_notice);
-    state.manual_connect_controls = vec![
-        code_label,
-        state.controls[&ID_PAIR_CODE],
-        state.controls[&ID_PAIR],
-    ];
-    state.advanced_controls = vec![
-        game_id_label,
-        state.controls[&ID_GAME_ID],
-        executable_label,
-        state.controls[&ID_EXECUTABLE],
-        state.controls[&ID_LAUNCH_ARGS],
-        process_label,
-        window_process_label,
-        state.controls[&ID_WINDOW_PROCESS],
-        state.controls[&ID_USE_CUSTOM],
-    ];
+    state.manual_connect_controls = vec![code_label, state.controls[&ID_PAIR_CODE], state.controls[&ID_PAIR]];
+    state.advanced_controls = vec![game_id_label, state.controls[&ID_GAME_ID], executable_label,
+        state.controls[&ID_EXECUTABLE], state.controls[&ID_LAUNCH_ARGS], process_label,
+        window_process_label, state.controls[&ID_WINDOW_PROCESS], state.controls[&ID_USE_CUSTOM]];
     Ok(())
 }
 
@@ -690,7 +457,7 @@ unsafe fn edit(
         style |= ES_PASSWORD as u32;
     }
     let control = CreateWindowExW(
-        WS_EX_CLIENTEDGE,
+        0,
         class.as_ptr(),
         text.as_ptr(),
         style,
@@ -706,7 +473,7 @@ unsafe fn edit(
     if control.is_null() {
         anyhow::bail!("Could not create a text field");
     }
-    set_font(control, scale(14));
+    set_font(control, scale(16));
     state_mut()
         .context("Missing GUI state")?
         .controls
@@ -744,7 +511,7 @@ unsafe fn checkbox(
         anyhow::bail!("Could not create the offline-play confirmation");
     }
     SetWindowTheme(control, wide("").as_ptr(), wide("").as_ptr());
-    set_font(control, scale(14));
+    set_font(control, scale(16));
     state_mut()
         .context("Missing GUI state")?
         .controls
@@ -779,7 +546,7 @@ unsafe fn multiline_edit(
     const ES_AUTOVSCROLL_STYLE: u32 = 0x0040;
     let class = wide("EDIT");
     let control = CreateWindowExW(
-        WS_EX_CLIENTEDGE,
+        0,
         class.as_ptr(),
         wide("").as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE_STYLE | ES_AUTOVSCROLL_STYLE,
@@ -795,7 +562,7 @@ unsafe fn multiline_edit(
     if control.is_null() {
         anyhow::bail!("Could not create the launch arguments field");
     }
-    set_font(control, scale(14));
+    set_font(control, scale(16));
     state_mut()
         .context("Missing GUI state")?
         .controls
@@ -835,7 +602,7 @@ unsafe fn button(
     if control.is_null() {
         anyhow::bail!("Could not create a button");
     }
-    set_font(control, scale(14));
+    set_font(control, scale(16));
     state_mut()
         .context("Missing GUI state")?
         .controls
@@ -858,9 +625,10 @@ unsafe fn listbox(
         | WS_TABSTOP
         | WS_VSCROLL
         | LBS_NOTIFY as u32
-        | LBS_NOINTEGRALHEIGHT as u32;
+        | LBS_NOINTEGRALHEIGHT as u32
+        | 0x0010 | 0x0040; // Owner-drawn fixed-height rows, with accessible strings.
     let control = CreateWindowExW(
-        WS_EX_CLIENTEDGE,
+        0,
         class.as_ptr(),
         wide("").as_ptr(),
         style,
@@ -876,7 +644,7 @@ unsafe fn listbox(
     if control.is_null() {
         anyhow::bail!("Could not create a game list");
     }
-    set_font(control, scale(14));
+    set_font(control, scale(16));
     state_mut()
         .context("Missing GUI state")?
         .controls
@@ -898,14 +666,14 @@ unsafe fn set_font(hwnd: HWND, height: i32) {
         0,
         0,
         0,
-        FW_NORMAL as i32,
+        if height >= scale(20) { 600 } else { FW_NORMAL as i32 },
         0,
         0,
         0,
         DEFAULT_CHARSET as u32,
         0,
         0,
-        0,
+        5, // ClearType text on the native Windows surface.
         (DEFAULT_PITCH | FF_DONTCARE) as u32,
         wide("Segoe UI").as_ptr(),
     );
@@ -915,16 +683,81 @@ unsafe fn set_font(hwnd: HWND, height: i32) {
     }
 }
 
-unsafe fn draw_button(lparam: LPARAM) {
-    let item = &*(lparam as *const DRAWITEMSTRUCT);
-    let disabled = item.itemState & ODS_DISABLED != 0;
-    let primary = matches!(item.CtlID as i32, ID_ENABLE | ID_ADD_GAME | ID_PAIR | ID_DASHBOARD);
-    let color = if disabled { SURFACE } else if item.itemState & ODS_SELECTED != 0 { 0x00629d80 } else if primary { ACCENT } else { SURFACE };
+unsafe fn paint_dashboard(hwnd: HWND, dc: HDC) {
+    let mut bounds: RECT = std::mem::zeroed();
+    windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut bounds);
+    FillRect(dc, &bounds, BG_BRUSH);
+    let saved = SaveDC(dc);
+    let pen = CreatePen(0, 1, 0x00403029);
+    SelectObject(dc, pen);
+    SelectObject(dc, CARD_BRUSH);
+    for (x,y,w,h) in [(32,108,936,134),(32,254,438,354),(486,254,482,354),(32,628,936,106)] {
+        RoundRect(dc, scale(x), scale(y), scale(x+w), scale(y+h), scale(22), scale(22));
+    }
+    let accent = CreateSolidBrush(ACCENT);
+    let accent_pen = CreatePen(0, 1, ACCENT);
+    SelectObject(dc, accent); SelectObject(dc, accent_pen);
+    RoundRect(dc, scale(32), scale(108), scale(38), scale(242), scale(5), scale(5));
+    RestoreDC(dc, saved);
+    DeleteObject(pen); DeleteObject(accent); DeleteObject(accent_pen);
+}
+
+unsafe fn draw_game_row(item: &DRAWITEMSTRUCT) {
+    if item.itemID == u32::MAX { return; }
     let dc = item.hDC;
     let saved = SaveDC(dc);
-    FillRect(dc, &item.rcItem, BG_BRUSH);
+    let length = SendMessageW(item.hwndItem, 0x018a, item.itemID as usize, 0);
+    if length < 0 { RestoreDC(dc, saved); return; }
+    let mut text = vec![0u16; length as usize + 1];
+    SendMessageW(item.hwndItem, 0x0189, item.itemID as usize, text.as_mut_ptr() as LPARAM);
+    let text = String::from_utf16_lossy(&text[..length as usize]);
+    let parts = text.split('·').map(str::trim).collect::<Vec<_>>();
+    FillRect(dc, &item.rcItem, CARD_BRUSH);
+    let selected = item.itemState & ODS_SELECTED != 0;
+    let fill = CreateSolidBrush(if selected { 0x00513c37 } else { FIELD });
+    let pen = CreatePen(0, 1, if selected { ACCENT } else { FIELD });
+    SelectObject(dc, fill); SelectObject(dc, pen);
+    let mut r = item.rcItem; r.bottom -= scale(6);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, scale(10), scale(10));
+    SelectObject(dc, SendMessageW(item.hwndItem, 0x0031, 0, 0) as _);
+    SetBkMode(dc, TRANSPARENT as i32); SetTextColor(dc, INK);
+    r.left += scale(14); r.right -= scale(14); r.top += scale(7); r.bottom = r.top + scale(22);
+    DrawTextW(dc, wide(parts.first().copied().unwrap_or("")).as_ptr(), -1, &mut r, DT_SINGLELINE | DT_END_ELLIPSIS);
+    SetTextColor(dc, MUTED); r.top += scale(23); r.bottom += scale(23);
+    DrawTextW(dc, wide(parts.get(1).copied().unwrap_or("Installed on this PC")).as_ptr(), -1, &mut r, DT_SINGLELINE | DT_END_ELLIPSIS);
+    if item.itemState & ODS_FOCUS != 0 { DrawFocusRect(dc, &item.rcItem); }
+    RestoreDC(dc, saved); DeleteObject(fill); DeleteObject(pen);
+}
+
+unsafe fn update_hosting_visuals() {
+    let Some(state) = state_mut() else { return; };
+    let running = state.host_child.is_some();
+    let stopping = state.stop_started.is_some();
+    let connected = state.paired_machine_id.is_some();
+    let title = if stopping { "Finishing your hosting session…" } else if running { "Your PC is open to players." } else if connected { "Your next player starts here." } else { "Make room for more players." };
+    let note = if running { "Hosting is on. Keep this PC idle and the app running." } else if connected { "Test a saved game, then go online when your PC is idle." } else { "Connect your account, add a game, and share when you are ready." };
+    for (id, text) in [(ID_HERO_TITLE,title),(ID_HERO_NOTE,note)] {
+        if let Some(control) = state.controls.get(&id) { SetWindowTextW(*control, wide(text).as_ptr()); }
+    }
+    for (id, enabled) in [(ID_ENABLE, connected && !running && !stopping), (ID_STOP,running && !stopping), (ID_RUN_BACKGROUND,running)] {
+        if let Some(control) = state.controls.get(&id) {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(*control, enabled as i32);
+            InvalidateRect(*control, std::ptr::null(), 0);
+        }
+    }
+}
+
+unsafe fn draw_button(lparam: LPARAM) {
+    let item = &*(lparam as *const DRAWITEMSTRUCT);
+    if matches!(item.CtlID as i32, ID_INSTALLED | ID_DISCOVERED) { draw_game_row(item); return; }
+    let disabled = item.itemState & ODS_DISABLED != 0;
+    let primary = matches!(item.CtlID as i32, ID_ENABLE | ID_ADD_GAME | ID_PAIR);
+    let color = if disabled { SURFACE } else if item.itemState & ODS_SELECTED != 0 { 0x00ce8b96 } else if primary { ACCENT } else { SURFACE };
+    let dc = item.hDC;
+    let saved = SaveDC(dc);
+    FillRect(dc, &item.rcItem, CARD_BRUSH);
     let brush = CreateSolidBrush(color);
-    let pen = CreatePen(0, 1, color);
+    let pen = CreatePen(0, 1, if primary { color } else { 0x00504039 });
     SelectObject(dc, brush);
     SelectObject(dc, pen);
     let r = item.rcItem;
@@ -1014,9 +847,9 @@ unsafe fn set_manual_connect_visible(visible: bool) {
             SetWindowTextW(
                 *toggle,
                 wide(if visible {
-                    "Hide pairing details"
+                    "Hide code"
                 } else {
-                    "Enter pairing details…"
+                    "Pairing code"
                 })
                 .as_ptr(),
             );
@@ -1043,9 +876,9 @@ unsafe fn set_connection_copy(connected: bool) {
         SetWindowTextW(
             *subtitle,
             wide(if connected {
-                "1. Refresh games   2. Add a game on this PC   3. Test it, then start hosting."
+                "HOST / ACCOUNT CONNECTED"
             } else {
-                "Connect your account, then refresh games, add a game, and test before hosting."
+                "Connect your account to start sharing your games."
             })
             .as_ptr(),
         );
@@ -1072,9 +905,9 @@ unsafe fn set_advanced_visible(visible: bool) {
             SetWindowTextW(
                 *toggle,
                 wide(if visible {
-                    "Hide advanced settings"
+                    "Done"
                 } else {
-                    "Advanced settings…"
+                    "Game settings"
                 })
                 .as_ptr(),
             );
@@ -1085,60 +918,24 @@ unsafe fn set_advanced_visible(visible: bool) {
 }
 
 unsafe fn reposition_advanced_layout(visible: bool) {
-    let offset = if visible { 32 } else { -100 };
-    move_control(ID_TITLE_LABEL, if visible { 494 } else { 24 }, 298);
-    if let Some(title) = state_mut().and_then(|s| s.controls.get(&ID_TITLE).copied()) {
-        SetWindowPos(title, std::ptr::null_mut(), scale(if visible { 600 } else { 150 }), scale(294), scale(if visible { 187 } else { 450 }), scale(26), SWP_NOACTIVATE | SWP_NOZORDER);
+    for id in [ID_DISCOVERED, ID_SCAN, ID_ADD_CUSTOM, ID_OFFLINE_CONFIRM, ID_ADD_GAME] {
+        if let Some(control) = state_mut().and_then(|s| s.controls.get(&id).copied()) {
+            ShowWindow(control, if visible { SW_HIDE } else { SW_SHOW });
+        }
     }
     for id in [ID_BROWSE, ID_CHECK_PC, ID_INSTALL_FFMPEG] {
         if let Some(control) = state_mut().and_then(|s| s.controls.get(&id).copied()) {
             ShowWindow(control, if visible { SW_SHOW } else { SW_HIDE });
         }
     }
-    if !visible {
-        move_control(ID_TEST, 24, 515);
+    move_control(ID_TITLE_LABEL, 510, if visible { 410 } else { 425 });
+    if let Some(title) = state_mut().and_then(|s| s.controls.get(&ID_TITLE).copied()) {
+        SetWindowPos(title, std::ptr::null_mut(), scale(if visible { 710 } else { 510 }),
+            scale(if visible { 412 } else { 452 }), scale(if visible { 234 } else { 434 }), scale(30), SWP_NOACTIVATE | SWP_NOZORDER);
     }
-    for (id, x, base_y) in [
-        (ID_OFFLINE_CONFIRM, 24, 430),
-        (ID_ADD_GAME, 24, 456),
-        (ID_ADVANCED, 247, 456),
-        (ID_USE_CUSTOM, 430, 456),
-        (ID_GAMES_SAVED_LABEL, 24, 497),
-        (ID_INSTALLED, 24, 526),
-        (ID_TEST, 24, 630),
-        (ID_CHECK_PC, 172, 630),
-        (ID_INSTALL_FFMPEG, 315, 630),
-        (ID_ENABLE, 463, 630),
-        (ID_STOP, 616, 630),
-        (ID_STATUS_LABEL, 24, 678),
-        (ID_STATUS, 92, 676),
-        (ID_RUN_BACKGROUND, 620, 676),
-        (ID_DESKTOP_NOTICE, 24, 753),
-    ] {
-        move_control(id, x, base_y + offset);
+    if let Some(hwnd) = state_mut().map(|s| s.hwnd) {
+        InvalidateRect(hwnd, std::ptr::null(), 0);
     }
-
-    let Some(hwnd) = state_mut().map(|state| state.hwnd) else {
-        return;
-    };
-    if hwnd.is_null() {
-        return;
-    }
-    let mut rect: RECT = std::mem::zeroed();
-    let width = if GetWindowRect(hwnd, &mut rect) != 0 {
-        rect.right - rect.left
-    } else {
-        scale(820)
-    };
-    SetWindowPos(
-        hwnd,
-        std::ptr::null_mut(),
-        0,
-        0,
-        width,
-        scale(if visible { 875 } else { 725 }),
-        SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
-    );
 }
 
 unsafe fn move_control(id: i32, x: i32, y: i32) {
@@ -1193,7 +990,7 @@ unsafe fn poll_pairing_state() {
         clear_field(ID_PAIR_CODE);
         set_manual_connect_visible(false);
         refresh_installed();
-        set_status("Connected. 1. Refresh games  2. Add a game  3. Test it and start hosting.");
+        set_status("Account connected. Your saved games are ready below.");
     }
 }
 
@@ -1779,14 +1576,14 @@ unsafe fn pump_completions() {
                     if count == 0 {
                         set_status("No installed Steam or Epic games were found. Choose a local .exe to add a private entry.");
                     } else {
-                        set_status(&format!("Found {count} installed game(s). Select one, choose its exact game EXE, then add and test it. Games stay private until you publish them on the website."));
+                        set_status(&format!("Found {count} game(s). Select one to add, or browse for another executable. Publish shared games from your dashboard."));
                     }
                 }
                 clear_offline_confirmation();
                 update_custom_launch_button();
             }
-            Completion::Added(Ok(id)) => {
-                set_status(&format!("Game saved on this PC (installation {id}). Run Test selected game before enabling hosting."));
+            Completion::Added(Ok(_id)) => {
+                set_status(&format!("Game added to your library. Select it and run a quick test before hosting."));
                 refresh_installed();
             }
             Completion::Added(Err(error)) => {
@@ -2053,15 +1850,16 @@ unsafe fn refresh_installed() {
                 config::LaunchMethod::EpicApp { launch_uri, .. } if launch_uri.is_some() => "Epic",
                 config::LaunchMethod::EpicApp { .. } => "Epic · manual setup",
             };
-            let exe_name = game.exe.file_name().unwrap_or_default().to_string_lossy();
+
             let _install_root = &game.install_root;
-            format!("{}  ·  {launcher}  ·  {exe_name}", game.title)
+            format!("{}  ·  {launcher}", game.title)
         })
         .collect::<Vec<_>>();
     if let Some(state) = state_mut() {
         state.installed = games;
     }
     fill_list(ID_INSTALLED, items);
+    set_field(ID_GAMES_SAVED_LABEL, &format!("Your game library   /   {}", state_mut().map_or(0, |s| s.installed.len())));
     let _ = hwnd;
 }
 
@@ -2073,8 +1871,21 @@ fn is_legacy_starter_fixture(title: &str, executable: &std::path::Path) -> bool 
 }
 
 unsafe fn scale(value: i32) -> i32 {
-    let dpi = state_mut().map_or(96, |state| state.dpi.max(96));
+    let dpi = state_mut().map_or(96, |state| state.dpi.max(72));
     ((value as i64 * dpi as i64 + 48) / 96) as i32
+}
+
+// Keep the complete setup visible on small laptops and at high display scaling.
+unsafe fn dashboard_dpi() -> u32 {
+    let mut work: RECT = std::mem::zeroed();
+    let measured = windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
+        0x0030, 0, &mut work as *mut RECT as *mut _, 0,
+    );
+    let system = GetDpiForSystem().max(96);
+    if measured == 0 { return system; }
+    let fit = ((work.right - work.left).max(1) as u32 * 96 / 1032)
+        .min((work.bottom - work.top).max(1) as u32 * 96 / 828);
+    system.min(fit).max(72)
 }
 
 unsafe fn selected_installed() -> Option<LocalGame> {
@@ -2204,6 +2015,7 @@ unsafe fn set_status(message: &str) {
         if let Some(control) = state.controls.get(&ID_STATUS) {
             SetWindowTextW(*control, wide(message).as_ptr());
         }
+        update_hosting_visuals();
     }
 }
 
