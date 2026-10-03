@@ -27,7 +27,11 @@ use windows_sys::Win32::Foundation::HWND;
 
 const RELAY_PACKET_MAGIC: [u8; 4] = *b"P2RM";
 const MAX_MP4_BOX_BYTES: usize = 16 * 1024 * 1024;
-const MAX_RELAY_UNIT_BYTES: usize = 240 * 1024;
+// Keep the complete host WebSocket message within the API's existing 256 KiB
+// maxPayload, including the six-byte P2RM envelope.
+const RELAY_PACKET_HEADER_BYTES: usize = 6;
+const MAX_RELAY_WS_MESSAGE_BYTES: usize = 256 * 1024;
+const MAX_RELAY_UNIT_BYTES: usize = MAX_RELAY_WS_MESSAGE_BYTES - RELAY_PACKET_HEADER_BYTES;
 const RELAY_UPLOAD_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 const GEOMETRY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const GEOMETRY_STABLE_DEBOUNCE: Duration = Duration::from_secs(1);
@@ -266,7 +270,7 @@ impl FragmentedMp4Packetizer {
 }
 
 pub(crate) fn wire_unit(unit: Mp4Unit) -> Vec<u8> {
-    let mut packet = Vec::with_capacity(6 + unit.bytes.len());
+    let mut packet = Vec::with_capacity(RELAY_PACKET_HEADER_BYTES + unit.bytes.len());
     packet.extend_from_slice(&RELAY_PACKET_MAGIC);
     packet.extend_from_slice(&[1, unit.kind]);
     packet.extend_from_slice(&unit.bytes);
@@ -841,7 +845,7 @@ mod tests {
     use super::{
         geometry_for_client_size, relay_keyframe_expression, FragmentedMp4Packetizer,
         GeometryChangeDetector, Mp4Unit, PendingRelayUnits, RelayUploadQueue, MAX_RELAY_UNIT_BYTES,
-        RELAY_KEYFRAME_INTERVAL_MILLIS,
+        MAX_RELAY_WS_MESSAGE_BYTES, RELAY_KEYFRAME_INTERVAL_MILLIS, RELAY_PACKET_HEADER_BYTES,
     };
     use crate::media::StreamProfile;
     use std::time::{Duration, Instant};
@@ -922,6 +926,30 @@ mod tests {
 
         let moof_without_init = [0, 0, 0, 9, b'm', b'o', b'o', b'f', 0];
         assert!(packetizer.push(&moof_without_init).is_err());
+    }
+
+    #[test]
+    fn observed_246619_byte_fragment_is_accepted_as_complete_media() {
+        const OBSERVED_FRAGMENT_BYTES: usize = 246_619;
+
+        let mut packetizer = FragmentedMp4Packetizer::default();
+        let moof = box_bytes(b"moof", &[3]);
+        let mut init = box_bytes(b"ftyp", &[0; 4]);
+        init.extend(box_bytes(b"moov", &[1, 2]));
+        init.extend_from_slice(&moof);
+        assert_eq!(packetizer.push(&init).unwrap().len(), 1);
+
+        let mdat_body_len = OBSERVED_FRAGMENT_BYTES - moof.len() - 8;
+        let media = packetizer
+            .push(&box_bytes(b"mdat", &vec![0; mdat_body_len]))
+            .unwrap();
+        assert_eq!(media.len(), 1);
+        assert_eq!(media[0].kind, 1);
+        assert_eq!(media[0].bytes.len(), OBSERVED_FRAGMENT_BYTES);
+        assert_eq!(
+            super::wire_unit(media.into_iter().next().unwrap()).len(),
+            OBSERVED_FRAGMENT_BYTES + RELAY_PACKET_HEADER_BYTES
+        );
     }
 
     #[test]
@@ -1012,21 +1040,42 @@ mod tests {
     }
 
     #[test]
-    fn oversized_complete_fragment_is_rejected_without_emitting_partial_media() {
+    fn maximum_size_complete_fragment_fits_the_api_message_budget() {
         let mut packetizer = FragmentedMp4Packetizer::default();
         let mut init = box_bytes(b"ftyp", &[0; 4]);
         init.extend(box_bytes(b"moov", &[1, 2]));
-        init.extend(box_bytes(b"moof", &[3]));
+        let moof = box_bytes(b"moof", &[3]);
+        let mdat_body_len = MAX_RELAY_UNIT_BYTES - moof.len() - 8;
+        init.extend_from_slice(&moof);
         let units = packetizer.push(&init).unwrap();
         assert_eq!(units.len(), 1);
         assert_eq!(units[0].kind, 0);
-        let body = vec![0; MAX_RELAY_UNIT_BYTES];
-        let oversized = box_bytes(b"mdat", &body);
+
+        let exact_limit = box_bytes(b"mdat", &vec![0; mdat_body_len]);
         // A split read may contain part of a box, but must never turn that
         // partial encoded data into a recoverable/keyframe media unit.
-        assert!(packetizer.push(&oversized[..100]).unwrap().is_empty());
-        let error = packetizer.push(&oversized[100..]).unwrap_err();
-        assert!(error.to_string().contains("245777 bytes (limit 245760)"));
+        assert!(packetizer.push(&exact_limit[..100]).unwrap().is_empty());
+        let media = packetizer.push(&exact_limit[100..]).unwrap();
+        assert_eq!(media.len(), 1);
+        assert_eq!(media[0].kind, 1);
+        assert_eq!(media[0].bytes.len(), MAX_RELAY_UNIT_BYTES);
+        assert_eq!(
+            super::wire_unit(media.into_iter().next().unwrap()).len(),
+            MAX_RELAY_WS_MESSAGE_BYTES
+        );
+
+        let mut packetizer = FragmentedMp4Packetizer::default();
+        let mut next_fragment = box_bytes(b"ftyp", &[0; 4]);
+        next_fragment.extend(box_bytes(b"moov", &[1, 2]));
+        next_fragment.extend_from_slice(&moof);
+        packetizer.push(&next_fragment).unwrap();
+        let over_limit = box_bytes(b"mdat", &vec![0; mdat_body_len + 1]);
+        let error = packetizer.push(&over_limit).unwrap_err();
+        assert!(error.to_string().contains(&format!(
+            "{} bytes (limit {})",
+            MAX_RELAY_UNIT_BYTES + 1,
+            MAX_RELAY_UNIT_BYTES
+        )));
     }
 
     #[test]

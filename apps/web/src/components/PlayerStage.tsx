@@ -13,7 +13,7 @@ import { RelativeMotionQueue, screenGestureMovement, shouldTapScreen, startScree
 import { elapsedSessionSeconds } from "@/lib/sessionTimer";
 import { sessionEndMessage } from "@/lib/sessionEndMessage";
 import { togglePlayerFullscreen } from "@/lib/playerFullscreen";
-import { relayPlaybackPlan, receiverBufferTarget } from "@/lib/livePlayback";
+import { recoverRelayPlayback, receiverBufferTarget } from "@/lib/livePlayback";
 import { streamQualityFeedback, readStreamQualityPreference, streamQualityLabel, type StreamQualityPreference } from "@/lib/streamQuality";
 
 type Signal = { type: string; sessionId: string; id?: number; payload?: Record<string, unknown> };
@@ -618,9 +618,11 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         }));
       };
       const detachVideoSource = () => {
+        video.onloadedmetadata = null;
         video.onloadeddata = null;
         video.onplaying = null;
         video.ontimeupdate = null;
+        video.onseeked = null;
         video.pause();
         video.srcObject = null;
         video.removeAttribute("src");
@@ -645,11 +647,10 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         }
       };
       const confirmPlayback = (state: RelayMediaSourceState) => {
-        if (!isActiveSource(state) || video.readyState < 2) return;
-        const ranges = Array.from({ length: video.buffered.length }, (_, index) => ({ start: video.buffered.start(index), end: video.buffered.end(index) }));
-        const plan = relayPlaybackPlan(video.currentTime, ranges, video.paused, video.seeking);
-        if (plan.seek !== undefined) video.currentTime = plan.seek;
-        if (video.playbackRate !== plan.rate) video.playbackRate = plan.rate;
+        if (!isActiveSource(state)) return;
+        const hasDecodedFrame = recoverRelayPlayback(video);
+        updateRelayMetrics(state);
+        if (!hasDecodedFrame) return;
         if (!state.playbackConfirmed) {
           state.playbackConfirmed = true;
           recordRouteEvent("Relay video source has a decoded frame; playback is ready");
@@ -670,10 +671,12 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
       const flush = (state: RelayMediaSourceState) => {
         const buffer = state.buffer;
         if (!isActiveSource(state) || !buffer || buffer.updating) return;
+        // updateend also runs with an empty queue. Catch up after append or
+        // pruning even when the old playback timestamp has no decoded frame.
+        confirmPlayback(state);
         const queuedState = mediaQueue.snapshot(state.generation, performance.now());
         if (!queuedState.queueBytes) return;
         try {
-          if (!video.paused && video.currentTime > 0) confirmPlayback(state);
           if (video.buffered.length) {
             const end = video.buffered.end(video.buffered.length - 1);
             if (end > 4 && video.buffered.start(0) < end - 3) {
@@ -730,9 +733,11 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         };
         state.sourceOpenHandler = onSourceOpen;
         source.addEventListener("sourceopen", onSourceOpen, { once: true });
+        video.onloadedmetadata = () => confirmPlayback(state);
         video.onloadeddata = () => confirmPlayback(state);
         video.onplaying = () => confirmPlayback(state);
         video.ontimeupdate = () => confirmPlayback(state);
+        video.onseeked = () => confirmPlayback(state);
         video.src = state.objectUrl;
         cleanupRelayMedia = () => {
           const current = activeSource;
