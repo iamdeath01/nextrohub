@@ -1743,8 +1743,23 @@ export async function buildServer(config: Config) {
       extensions: ["html"],
       index: ["index.html"],
       redirect: false,
-      cacheControl: true
+      cacheControl: true,
+      setHeaders(response, path) {
+        if (path.endsWith(".html") || path.endsWith(".txt") || path.endsWith("P2PlayrHost-release.json")) {
+          response.header("Cache-Control", "no-store");
+        }
+      }
     });
+    // A nested export (host/signin.html) creates a host directory next to
+    // host.html. Serve page files explicitly so the directory cannot shadow
+    // the dashboard, including URLs with query strings or a trailing slash.
+    for (const [page, file] of [["/", "index.html"], ["/host", "host.html"],
+      ["/host/signin", "host/signin.html"], ["/diagnostics/player", "diagnostics/player.html"]]) {
+      for (const path of page === "/" ? [page] : [page, `${page}/`]) {
+        app.get(path, async (_request, reply) => reply.header("Cache-Control", "no-store")
+          .sendFile(file, { cacheControl: false }));
+      }
+    }
   }
 
   let watchdogRunning = false;

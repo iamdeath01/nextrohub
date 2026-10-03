@@ -108,6 +108,13 @@ test("static site serving stays inside its configured root", async () => {
   try {
     const home = await app.inject({ method: "GET", url: "/" });
     assert.equal(home.statusCode, 200);
+    for (const url of ["/host", "/host/", "/host?from=app", "/host/signin", "/host/signin/", "/host/signin?request=test"]) {
+      const page = await app.inject({ method: "GET", url });
+      assert.equal(page.statusCode, 200, `exported page is hidden by its nested directory: ${url}`);
+      assert.match(page.headers["content-type"] ?? "", /text\/html/);
+      assert.equal(page.headers["cache-control"], "no-store");
+      assert.ok(page.body.includes("P2Playr"));
+    }
     for (const url of [
       "/..%2f..%2fapi%2fpackage.json",
       "/%2e%2e/%2e%2e/api/package.json",
