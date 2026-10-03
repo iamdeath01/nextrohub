@@ -27,6 +27,8 @@ export type Game = {
   isDemoFree: boolean;
   personalOnly?: boolean;
   sharedFree?: boolean;
+  communityPublished: boolean;
+  rightsStatus?: "pending" | "cleared" | "revoked" | "blocked";
 };
 
 export type Host = {
@@ -51,6 +53,7 @@ export type Host = {
   reliability?: number;
   latencyMs?: number | null;
   connectionQuality?: string;
+  personalFree: boolean;
 };
 
 export type Session = {

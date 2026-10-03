@@ -1,4 +1,4 @@
-P2Playr Host for Windows (0.2.0)
+﻿P2Playr Host for Windows (0.2.0)
 
 This package contains the Windows desktop host app and command-line tools. It
 does not include a game or FFmpeg. Use a dedicated standard Windows account
@@ -35,16 +35,19 @@ controller is separate; keyboard/mouse touch mappings work without it.
 The stream fits the actual game frame automatically. Unrecognized games keep
 their native display mode and window size. If a game's fullscreen mode cannot
 be captured, select Windowed or Borderless in that game and test it again.
-Steam/Epic integration is for private play on your own account. Public lending
-requires streaming permission and a tested isolated host environment. The
-current process management is not a Windows security sandbox.
+Games stay private until the owner publishes them for community play on the
+website. Other accounts then book with coins; playing your own PC is free.
+Publishing approves use of your signed-in Windows/game profile while you are
+idle. The current process management is not a Windows security sandbox.
+Use a dedicated gaming account without personal files for community hosting.
+Check the game's streaming permission before publishing it.
 On another Windows account, pair again; credentials use Windows DPAPI.
 
 RE9 has a backed-up, reversible display profile. Fit preserves the whole
 game picture; optional Fill crops its edges. Touch bindings are editable.
 
 The Host download does not bundle FFmpeg. The optional winget package is GPL-3.0.
-Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-a99caf1cc6de549d.exe. If the
+Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-e0f26ed362961f7e.exe. If the
 app reports a missing filter, encoder, or NVIDIA device, use a Windows FFmpeg
 build containing all three required components and check again. Host
 logs are saved beside the per-user P2Playr Host configuration as host.log.
@@ -53,4 +56,4 @@ Protected or anti-cheat games, exclusive fullscreen, remote use, and publishers'
 licensing may prevent use. VALORANT is not supported. The process job is not a
 security sandbox; do not host untrusted games on an account with personal data.
 
-Release source: d464174da18572fb98877db7791ae360b4b1df04-a99caf1cc6de549d
+Release source: 9b3020152aa85b4d156ed5b788338394301eca64-e0f26ed362961f7e
