@@ -125,7 +125,6 @@ struct CaptureSurfaceSignature {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CaptureSurfaceChange {
-    SameWindowGeometry,
     WindowReplacement,
     Missing,
 }
@@ -156,30 +155,24 @@ fn capture_surface_change(
     observed_hwnd_id: Option<usize>,
     observed: Option<CaptureSurfaceSignature>,
 ) -> Option<CaptureSurfaceChange> {
-    let observed_hwnd_id = observed_hwnd_id.or_else(|| observed.map(|surface| surface.hwnd_id));
-    if let Some(hwnd_id) = observed_hwnd_id {
-        if hwnd_id != initial.hwnd_id {
-            return Some(CaptureSurfaceChange::WindowReplacement);
-        }
+    if observed_hwnd_id.is_some_and(|hwnd_id| hwnd_id != initial.hwnd_id)
+        || observed.is_some_and(|surface| surface.hwnd_id != initial.hwnd_id)
+    {
+        return Some(CaptureSurfaceChange::WindowReplacement);
     }
     match observed {
-        Some(observed) if observed == initial => None,
-        Some(_) => Some(CaptureSurfaceChange::SameWindowGeometry),
+        // FFmpeg's gfxcapture source holds the configured output canvas fixed.
+        // Its scale_aspect mode fits a resized client surface into that canvas
+        // while preserving the full image, so a same-HWND geometry change is
+        // not a capture failure and must not force a transport switch.
+        Some(_) => None,
         None => Some(CaptureSurfaceChange::Missing),
     }
 }
 
-fn capture_surface_recovery_grace(
-    change: CaptureSurfaceChange,
-    capture_elapsed: Duration,
-) -> Duration {
+fn capture_surface_recovery_grace(change: CaptureSurfaceChange) -> Duration {
     match change {
-        CaptureSurfaceChange::SameWindowGeometry if capture_elapsed < Duration::from_secs(30) => {
-            Duration::from_secs(12)
-        }
-        CaptureSurfaceChange::SameWindowGeometry | CaptureSurfaceChange::Missing => {
-            Duration::from_secs(5)
-        }
+        CaptureSurfaceChange::Missing => Duration::from_secs(5),
         CaptureSurfaceChange::WindowReplacement => Duration::from_secs(1),
     }
 }
@@ -300,13 +293,16 @@ mod capture_surface_tests {
     }
 
     #[test]
-    fn pragmata_aspect_change_alters_the_phone_capture_canvas() {
+    fn same_window_aspect_change_does_not_request_capture_recovery() {
         let initial = capture_surface_signature(200, (1920, 1080), StreamProfile::Phone).unwrap();
-        let ultrawide = capture_surface_signature(200, (2560, 1080), StreamProfile::Phone);
+        let resized = capture_surface_signature(200, (2880, 1800), StreamProfile::Phone);
 
         assert_eq!(initial.output_canvas, (1280, 720));
-        assert_eq!(ultrawide.unwrap().output_canvas, (1280, 540));
-        assert!(capture_surface_change(initial, Some(200), ultrawide).is_some());
+        // This recomputed fit differs from the active encoder canvas. The
+        // capture filter itself keeps the original 1280x720 output and fits
+        // the 16:10 client image inside it without stretching or cropping.
+        assert_eq!(resized.unwrap().output_canvas, (1152, 720));
+        assert!(capture_surface_change(initial, Some(200), resized).is_none());
     }
 
     #[test]
@@ -321,37 +317,6 @@ mod capture_surface_tests {
         let replacement = capture_surface_signature(301, (1920, 1080), StreamProfile::Pc);
         assert_eq!(replacement.unwrap().output_canvas, initial.output_canvas);
         assert!(capture_surface_change(initial, Some(301), replacement).is_some());
-    }
-
-    #[test]
-    fn startup_same_window_geometry_change_gets_bounded_grace() {
-        let initial = capture_surface_signature(400, (1920, 1080), StreamProfile::Phone).unwrap();
-        let startup = capture_surface_signature(400, (2880, 1800), StreamProfile::Phone).unwrap();
-
-        assert_eq!(initial.output_canvas, (1280, 720));
-        assert_eq!(startup.output_canvas, (1152, 720));
-        assert_eq!(
-            capture_surface_change(initial, Some(400), Some(startup)),
-            Some(CaptureSurfaceChange::SameWindowGeometry)
-        );
-        assert_eq!(
-            capture_surface_recovery_grace(
-                CaptureSurfaceChange::SameWindowGeometry,
-                Duration::from_secs(29),
-            ),
-            Duration::from_secs(12)
-        );
-    }
-
-    #[test]
-    fn mature_same_window_geometry_change_gets_five_second_grace() {
-        assert_eq!(
-            capture_surface_recovery_grace(
-                CaptureSurfaceChange::SameWindowGeometry,
-                Duration::from_secs(30),
-            ),
-            Duration::from_secs(5)
-        );
     }
 
     #[test]
@@ -370,10 +335,7 @@ mod capture_surface_tests {
             Some(CaptureSurfaceChange::WindowReplacement)
         );
         assert_eq!(
-            capture_surface_recovery_grace(
-                CaptureSurfaceChange::WindowReplacement,
-                Duration::from_secs(1),
-            ),
+            capture_surface_recovery_grace(CaptureSurfaceChange::WindowReplacement),
             Duration::from_secs(1)
         );
         assert_eq!(
@@ -381,7 +343,7 @@ mod capture_surface_tests {
             Some(CaptureSurfaceChange::Missing)
         );
         assert_eq!(
-            capture_surface_recovery_grace(CaptureSurfaceChange::Missing, Duration::from_secs(1),),
+            capture_surface_recovery_grace(CaptureSurfaceChange::Missing),
             Duration::from_secs(5)
         );
     }
@@ -709,9 +671,9 @@ impl RtcSession {
                 if quality_status.changed().await.is_err() { break; }
             }
         });
-        // Watch the canvas actually configured in the encoder. A size read
-        // before SDP negotiation (or even a separate read just before capture)
-        // can become stale while the game completes its startup resize.
+        // Track whether the captured HWND remains available. FFmpeg's
+        // gfxcapture output stays at this configured canvas and its
+        // scale_aspect mode fits client resizes without changing aspect ratio.
         let (initial_client_size, initial_canvas) = media.capture_geometry();
         let initial_surface = CaptureSurfaceSignature {
             hwnd_id: hwnd as usize,
@@ -721,11 +683,10 @@ impl RtcSession {
         eprintln!("WebRTC {session_id}: window video and process audio started");
         let watch_id = session_id.to_owned();
         let initial_hwnd_id = hwnd as usize;
-        let capture_started_at = Instant::now();
         let capture_watch = tokio::spawn(async move {
             let mut poll = tokio::time::interval(Duration::from_millis(500));
             let mut changed_since: Option<(CaptureSurfaceChange, Instant, Duration)> = None;
-            let mut mismatch_logged = false;
+            let mut surface_problem_logged = false;
             loop {
                 poll.tick().await;
                 let (observed_hwnd, observed_client_size, surface) = match target.refresh() {
@@ -742,12 +703,12 @@ impl RtcSession {
                 let Some(change) = capture_surface_change(initial_surface, observed_hwnd, surface)
                 else {
                     changed_since = None;
-                    mismatch_logged = false;
+                    surface_problem_logged = false;
                     continue;
                 };
-                if !mismatch_logged {
+                if !surface_problem_logged {
                     eprintln!(
-                        "WebRTC {watch_id}: capture surface mismatch; initial [{}], observed [{}]",
+                        "WebRTC {watch_id}: capture target unavailable or replaced; initial [{}], observed [{}]",
                         capture_surface_description(
                             Some(initial_hwnd_id),
                             Some(initial_client_size),
@@ -755,7 +716,7 @@ impl RtcSession {
                         ),
                         capture_surface_description(observed_hwnd, observed_client_size, surface,)
                     );
-                    mismatch_logged = true;
+                    surface_problem_logged = true;
                 }
                 let (since, grace) = match changed_since {
                     Some((previous_change, since, grace)) if previous_change == change => {
@@ -763,15 +724,15 @@ impl RtcSession {
                     }
                     _ => {
                         let since = Instant::now();
-                        let grace =
-                            capture_surface_recovery_grace(change, capture_started_at.elapsed());
+                        let grace = capture_surface_recovery_grace(change);
                         changed_since = Some((change, since, grace));
                         (since, grace)
                     }
                 };
-                // FFmpeg's RTP sequence starts again when an encoder restarts.
-                // Recover through the existing relay keyframe/init path instead
-                // of restarting an encoder under the negotiated RTP stream.
+                // The running GfxCapture source remains bound to the original
+                // HWND. A missing or replaced target cannot be rebound inside
+                // this peer's capture graph, so recover through the established
+                // relay path after the bounded grace period.
                 if since.elapsed() >= grace {
                     eprintln!(
                         "WebRTC {watch_id}: capture surface recovery after {} ms; initial [{}], observed [{}]",
