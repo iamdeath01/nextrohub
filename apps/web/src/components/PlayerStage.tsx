@@ -1445,7 +1445,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
               touchHoldTimer.current = null;
               }, 450);
             }
-          } else if (playMode === "pc") {
+          } else if (playMode === "pc" && event.pointerType !== "touch") {
             if (document.pointerLockElement === videoRef.current) {
               sendInput({type: "mouse", dx: 0, dy: 0, buttons: event.buttons}, "pc-pointer");
               return;
