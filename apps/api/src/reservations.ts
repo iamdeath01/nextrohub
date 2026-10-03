@@ -11,15 +11,21 @@ export interface ReservationCandidate {
   machinePersonalOnly?: boolean;
   gameplayMode?: string;
   libraryHidden?: boolean;
+  communityPublished?: boolean;
 }
 
 export function reservationBlock(candidate: ReservationCandidate, playerId: string, now = Date.now()): string | null {
   if (candidate.gameplayMode !== "offline") return "This title is not confirmed for offline play";
   if (candidate.libraryHidden) return "This title is hidden from its owner's library";
   if (candidate.personalOnly) {
-    if (candidate.gameOwnerId !== candidate.ownerId || (!candidate.sharedFree && candidate.ownerId !== playerId))
+    if (candidate.gameOwnerId !== candidate.ownerId)
       return "Personal game access denied";
-    if (candidate.sharedFree && candidate.ownerId !== playerId && candidate.rightsStatus !== "cleared")
+    if (candidate.ownerId !== playerId && candidate.communityPublished &&
+        (candidate.rightsStatus === "revoked" || candidate.rightsStatus === "blocked" || !candidate.machinePersonalOnly))
+      return "This community title is not available";
+    if (candidate.ownerId !== playerId && !candidate.communityPublished && !candidate.sharedFree)
+      return "Personal game access denied";
+    if (candidate.sharedFree && !candidate.communityPublished && candidate.ownerId !== playerId && candidate.rightsStatus !== "cleared")
       return "This title is not cleared for public play";
   } else {
     if (candidate.ownerId === playerId) return "You cannot rent your own machine";

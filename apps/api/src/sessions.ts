@@ -19,7 +19,7 @@ export class AppError extends Error {
 export interface PublicSession {
   id: string; playerId: string; machineId: string; installationId: string; gameId: string;
   gameTitle: string; machineName: string; status: SessionStatus; reservedMinutes: number; isDemoFree: boolean;
-  personalOnly: boolean; gameplayMode: "unknown" | "offline" | "online";
+  personalOnly: boolean; communityPublished: boolean; gameplayMode: "unknown" | "offline" | "online";
   paymentMode: string | null;
   currency: "COIN" | "INR" | null;
   playbackReadyAt: string | null;
@@ -46,7 +46,10 @@ export function publicSession(row: Record<string, any>): PublicSession {
     id: row.id, playerId: row.player_id, machineId: row.machine_id,
     installationId: row.installation_id, gameId: row.game_id,
     gameTitle: row.game_title, machineName: row.machine_name, isDemoFree: row.is_demo_free,
-    personalOnly: Boolean(row.personal_only),
+    // This flag selects the owner's private launch profile. A community player
+    // may use a personal title, but that does not make them the machine owner.
+    personalOnly: Boolean(row.personal_only) && row.player_id === row.machine_owner_id,
+    communityPublished: Boolean(row.community_published),
     gameplayMode: row.gameplay_mode ?? "unknown",
     paymentMode: row.payment_provider ?? null,
     currency,
@@ -81,7 +84,8 @@ export function publicSession(row: Record<string, any>): PublicSession {
   };
 }
 
-export const SESSION_SELECT = `SELECT s.*, g.title AS game_title, g.is_demo_free, g.personal_only, g.gameplay_mode, m.name AS machine_name
+export const SESSION_SELECT = `SELECT s.*, g.title AS game_title, g.is_demo_free, g.personal_only, g.community_published,
+    g.gameplay_mode, m.name AS machine_name,m.owner_id AS machine_owner_id
     ,(SELECT provider FROM payment_orders po WHERE po.session_id=s.id) AS payment_provider
   FROM sessions s JOIN games g ON g.id=s.game_id JOIN machines m ON m.id=s.machine_id`;
 
@@ -113,7 +117,7 @@ export class SessionService {
       if (playerLive.rowCount) throw new AppError(409, "You already have an active reservation or game session");
       const found = await client.query(`SELECT i.id, i.machine_id, i.game_id, i.enabled,
         m.base_rate_coin_units_per_hour, m.hosting_enabled, m.last_seen, m.owner_id,
-        g.rights_status,g.is_demo_free,g.personal_only,g.shared_free,g.gameplay_mode,g.library_hidden,
+        g.rights_status,g.is_demo_free,g.personal_only,g.shared_free,g.community_published,g.gameplay_mode,g.library_hidden,
         g.created_by AS game_owner_id,
         g.reference_price_coin_units,
         m.personal_only AS machine_personal_only FROM installations i JOIN machines m ON m.id=i.machine_id
@@ -126,6 +130,7 @@ export class SessionService {
       const blocked = reservationBlock({ ownerId: installation.owner_id, rightsStatus: installation.rights_status,
         gameOwnerId: installation.game_owner_id, personalOnly: installation.personal_only,
         sharedFree: installation.shared_free,
+        communityPublished: installation.community_published,
         machinePersonalOnly: installation.machine_personal_only,
         gameplayMode: installation.gameplay_mode, libraryHidden: installation.library_hidden,
         installationEnabled: installation.enabled, hostingEnabled: installation.hosting_enabled,
@@ -135,13 +140,26 @@ export class SessionService {
       const demand = await client.query(`SELECT count(*)::integer AS n FROM sessions s
         JOIN payment_orders o ON o.session_id=s.id WHERE s.game_id=$1 AND s.created_at > now() - interval '15 minutes'
         AND o.provider='coins' AND ${PAID_COIN_DEMAND_PREDICATE}`, [installation.game_id]);
+      const suppliers = await client.query(`SELECT count(DISTINCT m.id)::integer AS n
+        FROM installations i JOIN machines m ON m.id=i.machine_id JOIN games g ON g.id=i.game_id
+        WHERE i.game_id=$1 AND i.enabled AND m.hosting_enabled AND m.last_seen>now()-interval '30 seconds'
+          AND g.gameplay_mode='offline' AND NOT g.library_hidden
+          AND NOT EXISTS(SELECT 1 FROM sessions busy WHERE busy.machine_id=m.id
+            AND busy.status=ANY($3::text[]))
+          AND ((g.personal_only AND g.created_by=$2 AND m.owner_id=$2)
+            OR (g.personal_only AND g.shared_free AND g.rights_status='cleared' AND m.owner_id=g.created_by)
+            OR (g.personal_only AND g.community_published AND g.rights_status NOT IN ('revoked','blocked')
+              AND m.personal_only AND m.owner_id=g.created_by)
+            OR (NOT g.personal_only AND g.rights_status='cleared' AND NOT m.personal_only AND m.owner_id<>$2))`,
+        [installation.game_id, playerId, ["reserved", "payment_confirmed", "host_connected", "game_launched", "player_connected", "active"]]);
       const ownComputer = installation.owner_id === playerId;
       const referencePrice = installation.reference_price_coin_units === null ? null : Number(installation.reference_price_coin_units);
-      const measuredDemand = ownComputer ? 0 : Number(demand.rows[0].n);
+      const measuredDemand = Number(demand.rows[0].n);
+      const availableSuppliers = Number(suppliers.rows[0].n);
       const components = ownComputer ? {
         rateCoinUnitsPerHour: 0, baseRateCoinUnitsPerHour: 0, gameValueMultiplierBps: 10000,
-        demandMultiplierBps: 10000, demandReservations15m: 0
-      } : coinPricePerHour(Number(installation.base_rate_coin_units_per_hour), referencePrice, measuredDemand);
+        demandMultiplierBps: 10000, demandReservations15m: measuredDemand
+      } : coinPricePerHour(Number(installation.base_rate_coin_units_per_hour), referencePrice, measuredDemand, availableSuppliers);
       const prepay = prepaidCoinUnits(components.rateCoinUnitsPerHour, minutes);
       await client.query(`INSERT INTO sessions(id,player_id,machine_id,installation_id,game_id,status,reserved_minutes,
         rate_per_hour_paise,prepay_amount_paise,currency_code,rate_coin_units_per_hour,base_rate_coin_units_per_hour,
@@ -201,6 +219,22 @@ export class SessionService {
       if (row.status !== "reserved" || new Date(row.reservation_expires_at).getTime() < Date.now()) {
         throw new AppError(409, "Reservation has expired");
       }
+      const currentAccess = await client.query(`SELECT i.enabled,m.owner_id,m.personal_only AS machine_personal_only,
+          m.hosting_enabled,m.last_seen,g.rights_status,g.personal_only,g.shared_free,g.community_published,
+          g.gameplay_mode,g.library_hidden,g.created_by AS game_owner_id
+        FROM sessions s JOIN installations i ON i.id=s.installation_id AND i.game_id=s.game_id
+        JOIN machines m ON m.id=s.machine_id JOIN games g ON g.id=s.game_id
+        WHERE s.id=$1 FOR UPDATE OF i,m,g`, [sessionId]);
+      const access = currentAccess.rows[0];
+      const accessBlock = !access ? "This title is no longer available for this reservation" : reservationBlock({
+        ownerId: access.owner_id, rightsStatus: access.rights_status, gameOwnerId: access.game_owner_id,
+        personalOnly: access.personal_only, sharedFree: access.shared_free,
+        communityPublished: access.community_published, machinePersonalOnly: access.machine_personal_only,
+        gameplayMode: access.gameplay_mode, libraryHidden: access.library_hidden,
+        installationEnabled: access.enabled, hostingEnabled: access.hosting_enabled,
+        lastSeen: access.last_seen ? new Date(access.last_seen) : null, occupied: false
+      }, playerId);
+      if (accessBlock) throw new AppError(409, `Game is no longer available: ${accessBlock}`);
       const heldUnits = Number(row.prepay_coin_units ?? 0);
       if (heldUnits === 0) throw new AppError(409, "Free personal sessions do not require coins");
       if (!validCoinUnits(heldUnits)) throw new AppError(409, "Reservation quote is not payable with coins");

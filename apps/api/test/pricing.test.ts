@@ -28,19 +28,26 @@ test("provider minimums favor player for very short play or tiny remainder", () 
   assert.deepEqual(settleUsagePaise(2500, 2000, 2500, true), { charge: 0, refund: 2500 });
 });
 
-test("coin quotes preserve the hardware floor and use only bounded reviewed game value and measured demand", () => {
-  assert.deepEqual(coinPricePerHour(2500, 0, 0), {
+test("coin demand surcharge compares recent paid bookings with ready supplier capacity", () => {
+  assert.deepEqual(coinPricePerHour(2500, 0, 0, 1), {
     rateCoinUnitsPerHour: 2500, baseRateCoinUnitsPerHour: 2500,
     gameValueMultiplierBps: 10000, demandMultiplierBps: 10000, demandReservations15m: 0
   });
-  assert.equal(coinPricePerHour(2500, 0, 1).rateCoinUnitsPerHour, 2625);
-  assert.equal(coinPricePerHour(2500, 0, 99).rateCoinUnitsPerHour, 3000);
-  const combined = coinPricePerHour(2000, 25_000, 2);
+  assert.equal(coinPricePerHour(2500, 0, 1, 1).demandMultiplierBps, 10000,
+    "demand equal to supplier capacity adds no surcharge");
+  assert.equal(coinPricePerHour(2500, 0, 2, 1).rateCoinUnitsPerHour, 2625);
+  assert.equal(coinPricePerHour(2500, 0, 3, 2).demandMultiplierBps, 10500,
+    "demand at 1.5 times capacity enters the first surcharge step");
+  assert.equal(coinPricePerHour(2500, 0, 5, 2).rateCoinUnitsPerHour, 2750);
+  assert.equal(coinPricePerHour(2500, 0, 99, 1).rateCoinUnitsPerHour, 3000);
+  const combined = coinPricePerHour(2000, 25_000, 2, 1);
   assert.equal(combined.gameValueMultiplierBps, 11_000);
-  assert.equal(combined.demandMultiplierBps, 11_000);
-  assert.equal(combined.rateCoinUnitsPerHour, 2420);
-  assert.equal(coinPricePerHour(2500, null, 0).rateCoinUnitsPerHour, 2500);
-  assert.throws(() => coinPricePerHour(999, null, 0));
+  assert.equal(combined.demandMultiplierBps, 10_500);
+  assert.equal(combined.demandReservations15m, 2, "the response retains the raw historical demand count");
+  assert.equal(combined.rateCoinUnitsPerHour, 2310);
+  assert.equal(coinPricePerHour(2500, null, 0, 1).rateCoinUnitsPerHour, 2500);
+  assert.throws(() => coinPricePerHour(2500, null, 0, -1));
+  assert.throws(() => coinPricePerHour(999, null, 0, 1));
 });
 
 test("coin settlement uses exact integer centicoins and returns rounding remainder to treasury", () => {

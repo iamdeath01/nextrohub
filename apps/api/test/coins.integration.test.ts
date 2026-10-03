@@ -301,14 +301,15 @@ integration("coin grants, transfers, reservation spending and usage settlement a
     const publicDemand = await app.inject({ method: "GET", url: "/games" });
     const publicDemandGame = publicDemand.json().games.find((game: any) => game.id === gameId);
     assert.equal(publicDemandGame.demandReservations15m, 1);
-    assert.equal(publicDemandGame.demandMultiplierBps, 10_500);
+    assert.equal(publicDemandGame.demandMultiplierBps, 10_000,
+      "one paid booking matched by one ready PC does not create a scarcity surcharge");
     const hostDemand = await app.inject({ method: "GET", url: `/games/${gameId}/hosts` });
     const hostDemandRow = hostDemand.json().hosts.find((host: any) => host.machineId === machineId);
     assert.equal(hostDemandRow.demandReservations15m, 1);
-    assert.equal(hostDemandRow.demandMultiplierBps, 10_500);
+    assert.equal(hostDemandRow.demandMultiplierBps, 10_000);
     const hostMachines = await app.inject({ method: "GET", url: "/host/machines", headers: hostCookie });
     const demandMachine = hostMachines.json().machines.find((item: any) => item.id === machineId);
-    assert.equal(demandMachine.potentialHostEarningsCoinUnitsPerHour, Math.floor(2_625 * 0.9));
+    assert.equal(demandMachine.potentialHostEarningsCoinUnitsPerHour, Math.floor(2_500 * 0.9));
 
     // A failed row must be excluded even if it carries a positive historical
     // charge; this is a guarded fixture mutation of the successful row above.
@@ -336,7 +337,7 @@ integration("coin grants, transfers, reservation spending and usage settlement a
       payload: { installationId: installation.json().installation.id, minutes: 15 } });
     assert.equal(demandProbe.statusCode, 201, demandProbe.body);
     assert.equal(demandProbe.json().quote.demandReservations15m, 1);
-    assert.equal(demandProbe.json().quote.demandMultiplierBps, 10_500);
+    assert.equal(demandProbe.json().quote.demandMultiplierBps, 10_000);
     assert.equal((await app.inject({ method: "POST", url: `/sessions/${demandProbe.json().session.id}/end`, headers: playerCookie, payload: {} })).statusCode, 200);
 
     const emptyPoolGrant = await app.inject({ method: "POST", url: "/admin/coins/grant", headers: { "x-admin-token": adminToken },

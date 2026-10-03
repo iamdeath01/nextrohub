@@ -90,6 +90,7 @@ function gamePublic(row: Record<string, any>) {
     demandReservations15m: Number(row.demand_reservations_15m ?? 0),
     isDemoFree: Boolean(row.is_demo_free),
     personalOnly: Boolean(row.personal_only), sharedFree: Boolean(row.shared_free),
+    communityPublished: Boolean(row.community_published),
     gameplayMode: row.gameplay_mode ?? "unknown", libraryHidden: Boolean(row.library_hidden),
     ...(row.rights_status === undefined ? {} : { rightsStatus: row.rights_status }) };
 }
@@ -211,6 +212,7 @@ export async function buildServer(config: Config) {
     void iceServers(config, session.machineId).then((servers) => {
       send(hostSockets.get(session.machineId), { type: "session_start", sessionId: session.id,
         payload: { installationId: session.installationId, iceServers: servers, personalOnly: session.personalOnly,
+          hostApprovedProfile: session.communityPublished,
           ...runtimeVersion(session.machineId) } });
     }).catch(async (error) => {
       app.log.error(safeErrorMetadata(error), "Could not prepare WebRTC relay credentials");
@@ -425,10 +427,10 @@ export async function buildServer(config: Config) {
 
   app.get("/games", async () => {
     const result = await pool.query(`SELECT g.id,g.title,g.image_url,g.is_demo_free,g.personal_only,
-      g.reference_price_coin_units,g.gameplay_mode,g.library_hidden,
+      g.reference_price_coin_units,g.gameplay_mode,g.library_hidden,g.community_published,
       CASE WHEN g.rights_status='cleared' THEN g.shared_free ELSE false END AS shared_free,g.rights_status,
       g.reference_price_status,
-      count(i.id) FILTER (WHERE i.enabled AND m.hosting_enabled AND m.last_seen>now()-interval '30 seconds'
+      count(DISTINCT m.id) FILTER (WHERE i.enabled AND m.hosting_enabled AND m.last_seen>now()-interval '30 seconds'
         AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.machine_id=m.id
           AND s.status=ANY($1::text[])))::integer AS available_hosts,
       min(m.base_rate_coin_units_per_hour) FILTER (WHERE i.enabled AND m.hosting_enabled
@@ -439,10 +441,12 @@ export async function buildServer(config: Config) {
       10000 AS demand_multiplier_bps,0 AS demand_reservations_15m
       FROM games g LEFT JOIN installations i ON i.game_id=g.id
       LEFT JOIN machines m ON m.id=i.machine_id AND
-        ((NOT g.personal_only AND NOT m.personal_only) OR (g.shared_free AND m.owner_id=g.created_by))
+        ((NOT g.personal_only AND NOT m.personal_only) OR (g.shared_free AND m.owner_id=g.created_by)
+          OR (g.personal_only AND g.community_published AND m.personal_only AND m.owner_id=g.created_by))
       WHERE g.gameplay_mode='offline' AND NOT g.library_hidden
         AND ((g.rights_status='cleared' AND NOT g.personal_only)
-          OR (g.rights_status='cleared' AND g.personal_only AND g.shared_free))
+          OR (g.rights_status='cleared' AND g.personal_only AND g.shared_free)
+          OR (g.personal_only AND g.community_published AND g.rights_status NOT IN ('revoked','blocked')))
       GROUP BY g.id HAVING g.id<>$2 ORDER BY available_hosts DESC,g.title`,
       [LIVE_STATUSES, "00000000-0000-4000-8000-000000000001"]);
     const demand = await pool.query(`SELECT s.game_id,count(*)::integer AS n FROM sessions s
@@ -452,7 +456,8 @@ export async function buildServer(config: Config) {
     return { games: result.rows.map((row) => {
       const base = row.base_rate_coin_units_per_hour === null ? null : Number(row.base_rate_coin_units_per_hour);
       const demandCount = demandByGame.get(row.id) ?? 0;
-      const components = base === null ? null : coinPricePerHour(base, row.reference_price_coin_units === null ? null : Number(row.reference_price_coin_units), demandCount);
+      const components = base === null ? null : coinPricePerHour(base,
+        row.reference_price_coin_units === null ? null : Number(row.reference_price_coin_units), demandCount, Number(row.available_hosts));
       return gamePublic({ ...row, from_price_coin_units: components?.rateCoinUnitsPerHour ?? null,
         surge_coin_units: components ? components.rateCoinUnitsPerHour - base! : 0,
         base_rate_coin_units_per_hour: base, game_value_multiplier_bps: components?.gameValueMultiplierBps ?? 10000,
@@ -465,7 +470,7 @@ export async function buildServer(config: Config) {
     const includePending = query.includePending === "1" || query.includePending === true;
     const includeHidden = query.includeHidden === "1" || query.includeHidden === true;
     const result = await pool.query(`SELECT g.id,g.title,g.image_url,g.is_demo_free,g.personal_only,
-      g.gameplay_mode,g.library_hidden,
+      g.gameplay_mode,g.library_hidden,g.community_published,
       CASE WHEN g.rights_status='cleared' THEN g.shared_free ELSE false END AS shared_free,g.rights_status,
       g.reference_price_status,
       count(i.id) FILTER (WHERE g.gameplay_mode='offline' AND i.enabled AND m.hosting_enabled AND m.last_seen>now()-interval '30 seconds'
@@ -494,10 +499,11 @@ export async function buildServer(config: Config) {
     if (body.offlinePlayable === true && gameplayMode === "online") throw new AppError(409, onlineOnlyError());
     try {
       const result = await pool.query(`INSERT INTO games(id,title,created_by,personal_only,is_demo_free,gameplay_mode)
-        VALUES($1,$2,$3,true,true,$4) RETURNING id,title,gameplay_mode`, [randomUUID(), title, user.id, gameplayMode]);
+        VALUES($1,$2,$3,true,true,$4) RETURNING id,title,gameplay_mode,community_published`, [randomUUID(), title, user.id, gameplayMode]);
       reply.code(201);
       return { game: gamePublic({ id: result.rows[0].id, title, image_url: null, personal_only: true,
         is_demo_free: true, gameplay_mode: result.rows[0].gameplay_mode, library_hidden: false,
+        community_published: result.rows[0].community_published,
         from_price_coin_units: 0, base_rate_coin_units_per_hour: 0, available_hosts: 0, active_players: 0, surge_coin_units: 0 }) };
     } catch (error: any) {
       if (error.code === "23505") throw new AppError(409, "This game is already in your private library");
@@ -508,38 +514,60 @@ export async function buildServer(config: Config) {
     const user = await requireUser(request);
     const gameId = uuid(request.params.gameId, "game ID");
     const body = bodyObject(request);
-    for (const key of ["sharedFree", "offlinePlayable", "libraryHidden"]) {
+    for (const key of ["sharedFree", "offlinePlayable", "libraryHidden", "communityPublished"]) {
       if (body[key] !== undefined && typeof body[key] !== "boolean") throw new AppError(400, `${key} must be boolean`);
     }
-    if (!["sharedFree", "offlinePlayable", "libraryHidden"].some((key) => body[key] !== undefined)) {
-      throw new AppError(400, "Provide sharedFree, offlinePlayable, or libraryHidden");
+    if (!["sharedFree", "offlinePlayable", "libraryHidden", "communityPublished"].some((key) => body[key] !== undefined)) {
+      throw new AppError(400, "Provide sharedFree, offlinePlayable, libraryHidden, or communityPublished");
     }
-    const candidate = await pool.query(`SELECT title,rights_status,gameplay_mode,library_hidden FROM games
-      WHERE id=$1 AND created_by=$2 AND personal_only AND is_demo_free`, [gameId, user.id]);
-    if (!candidate.rowCount) throw new AppError(404, "Game not found");
-    const current = candidate.rows[0];
-    const gameplayMode = body.offlinePlayable === undefined ? current.gameplay_mode :
-      classifyGameplayMode(current.title, body.offlinePlayable === true);
-    if (body.offlinePlayable === true && gameplayMode === "online") throw new AppError(409, onlineOnlyError());
-    if (body.sharedFree === true) {
-      if (!isOfflineGame(gameplayMode)) throw new AppError(409, "Confirm offline play before sharing this title");
-      if (current.rights_status !== "cleared") throw new AppError(409, "A title must be rights-cleared before it can be shared");
-    }
-    const updated = await pool.query(`UPDATE games SET shared_free=COALESCE($3,shared_free),gameplay_mode=$4,
-      library_hidden=COALESCE($5,library_hidden)
-      WHERE id=$1 AND created_by=$2 AND personal_only AND is_demo_free
-      RETURNING id,title,image_url,0 AS from_price_coin_units,0 AS base_rate_coin_units_per_hour,
-        0 AS available_hosts,0 AS active_players,0 AS surge_coin_units,
-        10000 AS game_value_multiplier_bps,10000 AS demand_multiplier_bps,0 AS demand_reservations_15m,
-        is_demo_free,personal_only,shared_free,gameplay_mode,library_hidden`,
-      [gameId, user.id, body.sharedFree ?? null, gameplayMode, body.libraryHidden ?? null]);
-    if (!updated.rowCount) throw new AppError(404, "Game not found");
-    return { game: gamePublic(updated.rows[0]) };
+    const updated = await transaction(async (client) => {
+      const candidate = await client.query(`SELECT title,rights_status,gameplay_mode,library_hidden,
+          shared_free,community_published
+        FROM games WHERE id=$1 AND created_by=$2 AND personal_only AND is_demo_free FOR UPDATE`, [gameId, user.id]);
+      if (!candidate.rowCount) throw new AppError(404, "Game not found");
+      const current = candidate.rows[0];
+      const gameplayMode = body.offlinePlayable === undefined ? current.gameplay_mode :
+        classifyGameplayMode(current.title, body.offlinePlayable === true);
+      if (body.offlinePlayable === true && gameplayMode === "online") throw new AppError(409, onlineOnlyError());
+      const libraryHidden = body.libraryHidden === undefined ? Boolean(current.library_hidden) : body.libraryHidden;
+      const communityPublished = body.communityPublished === undefined ? Boolean(current.community_published) : body.communityPublished;
+      if (communityPublished && !isOfflineGame(gameplayMode)) {
+        throw new AppError(409, "Confirm offline play before publishing this title to the community");
+      }
+      if (body.communityPublished === true && libraryHidden) {
+        throw new AppError(409, "Restore this title to your library before publishing it");
+      }
+      if (body.communityPublished === true && ["revoked", "blocked"].includes(current.rights_status)) {
+        throw new AppError(409, "This title is blocked from community play");
+      }
+      if (body.sharedFree === true) {
+        if (!isOfflineGame(gameplayMode)) throw new AppError(409, "Confirm offline play before sharing this title");
+        if (current.rights_status !== "cleared") throw new AppError(409, "A title must be rights-cleared before it can be shared");
+      }
+      if (body.communityPublished === true) {
+        const validated = await client.query(`SELECT 1 FROM installations i JOIN machines m ON m.id=i.machine_id
+          WHERE i.game_id=$1 AND i.enabled AND m.owner_id=$2 AND m.personal_only LIMIT 1`, [gameId, user.id]);
+        if (!validated.rowCount) {
+          throw new AppError(409, "Enable a validated installation on your personal PC before publishing this title");
+        }
+      }
+      const result = await client.query(`UPDATE games SET shared_free=COALESCE($3,shared_free),gameplay_mode=$4,
+        library_hidden=$5,community_published=$6
+        WHERE id=$1 AND created_by=$2 AND personal_only AND is_demo_free
+        RETURNING id,title,image_url,0 AS from_price_coin_units,0 AS base_rate_coin_units_per_hour,
+          0 AS available_hosts,0 AS active_players,0 AS surge_coin_units,
+          10000 AS game_value_multiplier_bps,10000 AS demand_multiplier_bps,0 AS demand_reservations_15m,
+          is_demo_free,personal_only,shared_free,gameplay_mode,library_hidden,community_published,rights_status`,
+        [gameId, user.id, body.sharedFree ?? null, gameplayMode, libraryHidden, communityPublished]);
+      if (!result.rowCount) throw new AppError(404, "Game not found");
+      return result.rows[0];
+    });
+    return { game: gamePublic(updated) };
   });
   app.get<{ Params: { gameId: string } }>("/games/:gameId/hosts", async (request) => {
     const gameId = uuid(request.params.gameId, "game ID");
     const game = await pool.query(`SELECT id,title,image_url,is_demo_free,personal_only,shared_free,created_by,rights_status,
-      gameplay_mode,library_hidden,
+      gameplay_mode,library_hidden,community_published,
       reference_price_coin_units,reference_price_status FROM games
       WHERE id=$1 AND id<>$2`,
       [gameId, "00000000-0000-4000-8000-000000000001"]);
@@ -547,30 +575,38 @@ export async function buildServer(config: Config) {
     if (!isOfflineGame(game.rows[0].gameplay_mode) || game.rows[0].library_hidden) throw new AppError(404, "Game not found");
     const personal = game.rows[0].personal_only;
     const shared = Boolean(game.rows[0].shared_free);
-    const ownerOnly = personal && (!shared || game.rows[0].rights_status !== "cleared");
+    const communityAllowed = personal && Boolean(game.rows[0].community_published) &&
+      !["revoked", "blocked"].includes(game.rows[0].rights_status);
+    const sharedAllowed = shared && game.rows[0].rights_status === "cleared";
+    const ownerOnly = personal && !(communityAllowed || sharedAllowed);
     if (!personal && game.rows[0].rights_status !== "cleared") throw new AppError(404, "Game not found");
-    const user = personal ? await currentUser(request) : null;
+    const user = await currentUser(request);
     if (ownerOnly && user?.id !== game.rows[0].created_by) throw new AppError(404, "Game not found");
     const demand = await pool.query(`SELECT count(*)::integer AS n FROM sessions s
       JOIN payment_orders o ON o.session_id=s.id WHERE s.game_id=$1
       AND s.created_at>now()-interval '15 minutes' AND o.provider='coins' AND ${PAID_COIN_DEMAND_PREDICATE}`, [gameId]);
     const found = await pool.query(`SELECT m.*,i.id AS installation_id FROM installations i
       JOIN machines m ON m.id=i.machine_id WHERE i.game_id=$1 AND i.enabled AND m.hosting_enabled
-      AND ($3::uuid IS NULL AND NOT m.personal_only OR m.owner_id=$3)
+      AND (($3::uuid IS NULL AND NOT m.personal_only) OR
+        (m.owner_id=$3 AND (NOT $4::boolean OR m.personal_only)))
+      AND ($5::uuid IS NULL OR m.owner_id<>$5 OR ($3::uuid IS NOT NULL AND $3=$5))
       AND m.last_seen>now()-interval '30 seconds'
-      AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.machine_id=m.id AND s.status=ANY($2::text[]))`, [gameId, LIVE_STATUSES, personal ? game.rows[0].created_by : null]);
+      AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.machine_id=m.id AND s.status=ANY($2::text[]))`,
+      [gameId, LIVE_STATUSES, personal ? game.rows[0].created_by : null, communityAllowed, user?.id ?? null]);
     const hosts = found.rows.map((row) => {
       const latencyMs = row.latency_ms === null ? null : Number(row.latency_ms);
       const loss = row.packet_loss_pct === null ? null : Number(row.packet_loss_pct);
       const quality = latencyMs === null ? "Unknown" : latencyMs < 35 && (loss ?? 0) < 1 ? "Excellent" :
         latencyMs < 80 && (loss ?? 0) < 3 ? "Good" : "Fair";
       const base = Number(row.base_rate_coin_units_per_hour);
-      const ownComputer = personal && user?.id === game.rows[0].created_by;
+      const personalFree = Boolean(personal && user?.id === game.rows[0].created_by && row.owner_id === game.rows[0].created_by);
+      const ownComputer = personalFree;
       const reference = game.rows[0].reference_price_coin_units === null ? null : Number(game.rows[0].reference_price_coin_units);
-      const components = coinPricePerHour(base, reference, demand.rows[0].n);
+      const components = coinPricePerHour(base, reference, demand.rows[0].n, found.rows.length);
       const price = ownComputer ? 0 : components.rateCoinUnitsPerHour;
       const hostEarnings = splitCoinCharge(price, HOST_SHARE_BASIS_POINTS).hostCoinUnits;
-      return { machineId: row.id, installationId: row.installation_id, name: publicHostLabel(row.name),
+      return { machineId: row.id, installationId: row.installation_id, personalFree,
+        name: publicHostLabel(row.name),
         hostDisplayName: publicHostLabel(row.public_host_name), gpu: row.gpu,
         ramGb: row.ram_gb, bandwidthMbps: row.bandwidth_mbps,
         currency: "COIN", coinScale: COIN_DISPLAY_SCALE,
@@ -626,19 +662,33 @@ export async function buildServer(config: Config) {
     if (ids.length) {
       const market = await pool.query(`SELECT i.machine_id,g.id AS game_id,g.is_demo_free,
         g.reference_price_coin_units,
+        (SELECT count(DISTINCT ready_machine.id)::integer FROM installations ready_installation
+          JOIN machines ready_machine ON ready_machine.id=ready_installation.machine_id
+          WHERE ready_installation.game_id=g.id AND ready_installation.enabled AND ready_machine.hosting_enabled
+            AND ready_machine.last_seen>now()-interval '30 seconds'
+            AND NOT EXISTS(SELECT 1 FROM sessions busy WHERE busy.machine_id=ready_machine.id AND busy.status=ANY($3::text[]))
+            AND ((NOT g.personal_only AND NOT ready_machine.personal_only AND g.rights_status='cleared')
+              OR (g.personal_only AND g.shared_free AND ready_machine.owner_id=g.created_by AND g.rights_status='cleared')
+              OR (g.personal_only AND g.community_published AND ready_machine.personal_only
+                AND ready_machine.owner_id=g.created_by AND g.rights_status NOT IN ('revoked','blocked')))
+        ) AS available_suppliers,
         (SELECT count(*)::integer FROM sessions sx WHERE sx.game_id=g.id AND sx.status='active') AS active_players,
         (SELECT count(*)::integer FROM sessions s JOIN payment_orders o ON o.session_id=s.id
           WHERE s.game_id=g.id AND s.created_at>now()-interval '15 minutes'
           AND o.provider='coins' AND ${PAID_COIN_DEMAND_PREDICATE}) AS recent_demand
-        FROM installations i JOIN games g ON g.id=i.game_id
+        FROM installations i JOIN games g ON g.id=i.game_id JOIN machines m ON m.id=i.machine_id
         WHERE i.machine_id=ANY($1::uuid[]) AND i.enabled AND g.gameplay_mode='offline'
-          AND NOT g.library_hidden AND g.rights_status='cleared' AND NOT g.personal_only`, [ids]);
+          AND NOT g.library_hidden AND ((g.rights_status='cleared' AND NOT g.personal_only)
+            OR (g.personal_only AND m.personal_only AND g.community_published AND g.created_by=$2
+              AND g.rights_status NOT IN ('revoked','blocked')))
+        `, [ids, user.id, LIVE_STATUSES]);
       const byId = new Map<string, Record<string, any>>(rows.rows.map((row) => [row.id, row]));
       for (const row of market.rows) {
         const machine = byId.get(row.machine_id)!;
         machine.market_active_players = Number(machine.market_active_players ?? 0) + row.active_players;
         const quote = coinPricePerHour(Number(machine.base_rate_coin_units_per_hour),
-          row.reference_price_coin_units === null ? null : Number(row.reference_price_coin_units), Number(row.recent_demand));
+          row.reference_price_coin_units === null ? null : Number(row.reference_price_coin_units),
+          Number(row.recent_demand), Number(row.available_suppliers));
         const hostShare = splitCoinCharge(quote.rateCoinUnitsPerHour, HOST_SHARE_BASIS_POINTS).hostCoinUnits;
         machine.potential_host_earnings_coin_units_per_hour = Math.max(Number(machine.potential_host_earnings_coin_units_per_hour ?? 0), hostShare);
       }
@@ -977,7 +1027,7 @@ export async function buildServer(config: Config) {
     const id = uuid(request.params.id, "installation ID");
     const found = await pool.query(`SELECT i.id,i.machine_id,i.game_id,i.type,i.enabled,
       i.controller_supported,i.keyboard_supported,i.mouse_supported,
-      g.title,g.personal_only,g.shared_free,g.is_demo_free,g.rights_status,g.gameplay_mode,g.library_hidden
+      g.title,g.personal_only,g.shared_free,g.is_demo_free,g.rights_status,g.gameplay_mode,g.library_hidden,g.community_published
       FROM installations i JOIN games g ON g.id=i.game_id WHERE i.id=$1`, [id]);
     if (!found.rowCount) throw new AppError(404, "Installation not found");
     const row = found.rows[0];
@@ -987,6 +1037,7 @@ export async function buildServer(config: Config) {
       keyboardSupported: row.keyboard_supported, mouseSupported: row.mouse_supported,
       game: { title: row.title, personalOnly: row.personal_only, sharedFree: row.shared_free,
         isDemoFree: row.is_demo_free, rightsStatus: row.rights_status,
+        communityPublished: row.community_published,
         gameplayMode: row.gameplay_mode, libraryHidden: row.library_hidden } } };
   });
   app.get("/host/earnings", async (request) => {

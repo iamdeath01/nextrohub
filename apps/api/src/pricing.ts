@@ -34,11 +34,16 @@ export function gameValueMultiplierBasisPoints(referencePriceCoinUnits: number |
   return Math.min(MAX_GAME_VALUE_MULTIPLIER_BPS, 10_000 + Math.floor(referencePriceCoinUnits / 2_500) * 100);
 }
 
-/** Each measured paid reservation in the preceding 15 minutes adds 5%, capped at 20%. */
-export function demandMultiplierBasisPoints(recentPaidReservations: number): number {
+/** Price only when recent paid reservations outnumber ready suppliers. Each additional whole
+ * demand-to-supply step adds 5%, capped at 20%; the persisted demand count remains raw. */
+export function demandMultiplierBasisPoints(recentPaidReservations: number, availableSuppliers = 1): number {
   if (!Number.isFinite(recentPaidReservations)) throw new Error("Recent demand must be finite");
+  if (!Number.isFinite(availableSuppliers) || availableSuppliers < 0) throw new Error("Available suppliers must be a non-negative finite count");
   const demand = Math.max(0, Math.floor(recentPaidReservations));
-  return Math.min(MAX_DEMAND_MULTIPLIER_BPS, 10_000 + demand * 500);
+  const suppliers = Math.max(0, Math.floor(availableSuppliers));
+  const pressure = demand / Math.max(1, suppliers);
+  const surchargeSteps = pressure > 1 ? Math.ceil(pressure) - 1 : 0;
+  return Math.min(MAX_DEMAND_MULTIPLIER_BPS, 10_000 + surchargeSteps * 500);
 }
 
 /**
@@ -48,7 +53,8 @@ export function demandMultiplierBasisPoints(recentPaidReservations: number): num
 export function coinPricePerHour(
   baseRateCoinUnitsPerHour: number,
   referencePriceCoinUnits: number | null,
-  recentPaidReservations: number
+  recentPaidReservations: number,
+  availableSuppliers = 1
 ): CoinPriceComponents {
   if (!Number.isSafeInteger(baseRateCoinUnitsPerHour) ||
       baseRateCoinUnitsPerHour < MIN_HOST_RATE_COIN_UNITS_PER_HOUR ||
@@ -56,7 +62,7 @@ export function coinPricePerHour(
     throw new Error("Base hourly host rate must be 10–50 coins");
   }
   const gameValueMultiplierBps = gameValueMultiplierBasisPoints(referencePriceCoinUnits);
-  const demandMultiplierBps = demandMultiplierBasisPoints(recentPaidReservations);
+  const demandMultiplierBps = demandMultiplierBasisPoints(recentPaidReservations, availableSuppliers);
   const multiplierScale = 100_000_000n;
   const numerator = BigInt(baseRateCoinUnitsPerHour) * BigInt(gameValueMultiplierBps) * BigInt(demandMultiplierBps);
   const rateCoinUnitsPerHour = Number((numerator + multiplierScale / 2n) / multiplierScale);

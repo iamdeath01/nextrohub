@@ -37,6 +37,18 @@ test("owner-shared free game can run for another account only on its owner's PC"
   assert.match(reservationBlock({ ...shared, rightsStatus: "cleared", occupied: true }, "other", now)!, /already in use/);
 });
 
+test("a published offline personal title allows a nonowner only on its creator's personal PC", () => {
+  const published = candidate({ ownerId: "owner", gameOwnerId: "owner", personalOnly: true,
+    communityPublished: true, machinePersonalOnly: true, rightsStatus: "pending" });
+  assert.equal(reservationBlock(published, "player", now), null);
+  assert.equal(reservationBlock({ ...published, ownerId: "owner" }, "owner", now), null);
+  assert.match(reservationBlock({ ...published, ownerId: "other-host" }, "player", now)!, /access denied/);
+  assert.match(reservationBlock({ ...published, machinePersonalOnly: false }, "player", now)!, /not available/);
+  assert.match(reservationBlock({ ...published, rightsStatus: "revoked" }, "player", now)!, /not available/);
+  assert.match(reservationBlock({ ...published, rightsStatus: "blocked" }, "player", now)!, /not available/);
+  assert.match(reservationBlock({ ...published, gameplayMode: "online" }, "player", now)!, /offline play/);
+});
+
 test("unknown, online, and hidden titles cannot be reserved", () => {
   assert.match(reservationBlock(candidate({ gameplayMode: "unknown" }), "player", now)!, /offline play/);
   assert.match(reservationBlock(candidate({ gameplayMode: "online" }), "player", now)!, /offline play/);
