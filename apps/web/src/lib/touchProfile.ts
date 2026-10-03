@@ -21,9 +21,12 @@ export type TouchControlGroupId = "leftStick" | "rightStick" | "dpad" | "face" |
 export type TouchPosition = { x: number; y: number };
 export type TouchLayout = Record<TouchControlGroupId, TouchPosition>;
 export type CustomTouchButton = { id: string; label: string; action: Binding; position: TouchPosition };
+export const colorControlIds = [...Object.keys(buttonIndex), "leftStick", "rightStick", "mouseLeft", "mouseRight"] as const;
+export const buttonColorPresets = [["", "Default"], ["#64b5ff", "Blue"], ["#69dd9a", "Green"], ["#b497ff", "Purple"], ["#ff96ce", "Pink"], ["#ff7777", "Red"], ["#ffb264", "Orange"], ["#ffe075", "Yellow"], ["#ffffff", "White"]] as const;
+export const maxLookSensitivity = 2000;
 export type TouchSettings = { size: number; opacity: number; layout: TouchLayout; mode: TouchMode;
   screenMode: ScreenMode; showLookJoystick: boolean; rightStickMode: RightStickMode; sensitivity: number; bindings: TouchBindings; showExtra: boolean;
-  quickButtons: QuickButton[]; customButtons: CustomTouchButton[] };
+  quickButtons: QuickButton[]; customButtons: CustomTouchButton[]; buttonColors: Record<string, string> };
 export type ScreenTouchSettings = Pick<TouchSettings, "screenMode" | "sensitivity">;
 
 export const maxCustomTouchButtons = 6;
@@ -112,6 +115,7 @@ export function defaultTouchSettings(gameTitle: string): TouchSettings {
     showExtra: false,
     quickButtons: defaultQuickButtons(gameTitle),
     customButtons: [],
+    buttonColors: {},
   };
 }
 
@@ -141,17 +145,31 @@ export function normalizeTouchSettings(gameTitle: string, saved: unknown): Touch
     screenMode: saved.screenMode === "cursor" ? "cursor" : "look",
     showLookJoystick: saved.showLookJoystick === true,
     rightStickMode: saved.rightStickMode === "keys" ? "keys" : "mouse",
-    sensitivity: normalizedNumber(saved.sensitivity, 1, 200, base.sensitivity),
+    sensitivity: normalizedNumber(saved.sensitivity, 1, maxLookSensitivity, base.sensitivity),
     bindings: normalizedBindings(gameTitle, saved.bindings),
     showExtra: saved.showExtra === true,
     quickButtons: savedQuickButtons
       ? quickButtonIds.filter(id => savedQuickButtons.includes(id)) : base.quickButtons,
     customButtons: normalizeCustomButtons(saved.customButtons),
+    buttonColors: normalizeButtonColors(saved.buttonColors, normalizeCustomButtons(saved.customButtons)),
   };
 }
 
+export function normalizeButtonColors(saved: unknown, customButtons: readonly CustomTouchButton[]): Record<string, string> {
+  if (!isRecord(saved)) return {};
+  const allowed = new Set([...colorControlIds, ...customButtons.map(button => button.id)]);
+  return Object.fromEntries(Object.entries(saved).filter(([id, value]) => allowed.has(id) && typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value))
+    .map(([id, value]) => [id, (value as string).toLowerCase()]));
+}
+
+/** Menu cursor positions must never silently become gameplay camera input.
+ * Layout, bindings, colours and speed persist; each session starts in Camera. */
+export function touchSettingsForSession(gameTitle: string, saved: unknown): TouchSettings {
+  return { ...normalizeTouchSettings(gameTitle, saved), screenMode: "look" };
+}
+
 export function screenLookGain(sensitivity: number): number {
-  const normalized = Number.isFinite(sensitivity) ? Math.max(1, Math.min(200, sensitivity)) : 18;
+  const normalized = Number.isFinite(sensitivity) ? Math.max(1, Math.min(maxLookSensitivity, sensitivity)) : 18;
   return normalized / 10;
 }
 

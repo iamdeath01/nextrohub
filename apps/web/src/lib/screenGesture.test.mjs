@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { boundedRelativePointer, screenGestureMovement, shouldTapScreen, startScreenGesture } from "./screenGesture.ts";
+import { boundedRelativePointer, RelativeMotionQueue, screenGestureMovement, shouldTapScreen, startScreenGesture } from "./screenGesture.ts";
 
 test("swipe look produces relative movement without a cursor position or click", () => {
   const gesture = startScreenGesture(7, 100, 80, "look", 0);
@@ -34,10 +34,46 @@ test("a stationary long look touch never becomes an accidental shot", () => {
   assert.equal(screenGestureMovement(gesture, 101, 101, 1.8, 700).pointer, null);
 });
 
-test("maximum sensitivity and coalesced movement remain accepted by the Host", () => {
-  const fast = screenGestureMovement(startScreenGesture(1, 0, 0, "look", 0), 500, -500, 20, 400);
-  assert.deepEqual(fast.pointer, { type: "pointer", dx: 1000, dy: -1000 });
+test("maximum sensitivity preserves displacement across valid Host packets", () => {
+  const fast = screenGestureMovement(startScreenGesture(1, 0, 0, "look", 0), 20, -20, 200, 640);
+  assert.deepEqual(fast.pointer, { type: "pointer", dx: 8000, dy: -8000 });
+  const queue = new RelativeMotionQueue();
+  queue.add(fast.pointer.dx, fast.pointer.dy, 0);
+  const packets = queue.take(16);
+  assert.equal(packets.length, 8);
+  assert.ok(packets.every(delta => Math.abs(delta.dx) <= 1000 && Math.abs(delta.dy) <= 1000));
+  assert.equal(packets.reduce((sum, delta) => sum + delta.dx, 0), 8000);
+  assert.equal(packets.reduce((sum, delta) => sum + delta.dy, 0), -8000);
+  assert.equal(queue.hasPending, false);
   assert.deepEqual(boundedRelativePointer(1400, -2000), { dx: 1000, dy: -1000 });
   assert.deepEqual(boundedRelativePointer(NaN, Infinity), { dx: 0, dy: 0 });
   assert.equal(screenGestureMovement(fast.gesture, 510, 510, 2, 0), null);
+});
+
+test("swipe, lift, reposition and swipe again never reverse the camera or send coordinates", () => {
+  const first = screenGestureMovement(startScreenGesture(1, 100, 80, "look", 0), 400, 80, 2, 1280);
+  const second = screenGestureMovement(startScreenGesture(2, 100, 80, "look", 300), 400, 80, 2, 1280);
+  assert.equal(first.pointer.dx, 600);
+  assert.equal(second.pointer.dx, 600);
+  assert.equal("x" in second.pointer, false);
+  assert.equal("y" in second.pointer, false);
+  const queue = new RelativeMotionQueue();
+  queue.add(first.pointer.dx, first.pointer.dy, 1);
+  queue.add(second.pointer.dx, second.pointer.dy, 5);
+  assert.deepEqual(queue.take(16), [{ dx: 1000, dy: 0 }, { dx: 200, dy: 0 }]);
+});
+
+test("relative movement carries subpixel counts and bounds delayed input", () => {
+  const queue = new RelativeMotionQueue();
+  queue.add(0.2, -0.2, 0); queue.add(0.2, -0.2, 1);
+  assert.deepEqual(queue.take(16), []);
+  queue.add(0.2, -0.2, 20);
+  assert.deepEqual(queue.take(32), [{ dx: 1, dy: -1 }]);
+  queue.add(6000, 3000, 33);
+  assert.deepEqual(queue.take(50, 2), [{ dx: 1000, dy: 500 }, { dx: 1000, dy: 500 }]);
+  assert.deepEqual(queue.take(160), [], "old motion cannot rotate the camera after congestion clears");
+  queue.add(2000, 0, 170); queue.clear();
+  assert.deepEqual(queue.take(175), [], "blur/disconnect/mode change clears pending movement");
+  queue.add(NaN, Infinity, 180);
+  assert.equal(queue.hasPending, false);
 });

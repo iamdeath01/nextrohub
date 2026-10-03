@@ -152,6 +152,7 @@ body.player-open{overflow:hidden}.player-shell{position:fixed;z-index:70;inset:0
 .pad-screen-settings{margin:9px 0 12px;padding:9px;border:1px solid #536c57;border-radius:8px;background:#101a14}
 .pad-screen-settings>label{margin-top:7px!important}
 .pad-screen-settings>label:first-child{margin-top:0!important}
+.pad-colors{margin:12px 0;padding:10px;border:1px solid #536c57;border-radius:8px;background:#101a14}.pad-colors summary{cursor:pointer;font-size:12px;font-weight:800;color:#def0dd}.pad-colors input[type=color]{height:40px;min-width:64px;border:1px solid #6b8c6d;border-radius:7px;padding:4px;background:#0c1711}.pad-screen-settings input[type=number]{min-height:36px;border:1px solid #6b8c6d;border-radius:7px;padding:7px;background:#0c1711;color:#ecf8e9}
 .pad-screen-settings input[type=range],.pad-custom-position input[type=range]{accent-color:var(--accent);touch-action:pan-x}
 .pad-custom-row{grid-template-columns:minmax(0,1fr) auto auto auto}
 .pad-custom-row>details{grid-column:1/-1}

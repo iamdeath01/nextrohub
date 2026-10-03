@@ -19,6 +19,7 @@ import {
 import { iceServers } from "./rtc.js";
 import { isCapturedPayment } from "./payments.js";
 import { isInitMediaSegment, isKeyframeMediaSegment } from "./relay-media.js";
+import { RelayInputBudget } from "./relayInputBudget.js";
 import { COIN_DISPLAY_SCALE, STARTER_COIN_UNITS, validCoinUnits } from "./coins.js";
 import { issueCoinAllocation } from "./coin-issuance.js";
 import { PAID_COIN_DEMAND_PREDICATE } from "./demand.js";
@@ -1671,10 +1672,11 @@ export async function buildServer(config: Config) {
       send(hostSockets.get(session.machineId), { type: "relay_start", sessionId,
         payload: { streamProfile } });
     }
-    let windowStart = Date.now(), inputCount = 0, stateCount = 0, controlCount = 0;
+    const inputBudget = new RelayInputBudget();
+    let windowStart = Date.now(), controlCount = 0;
     socket.on("message", (data, isBinary) => {
       if (isBinary || (Array.isArray(data) ? data.reduce((sum, part) => sum + part.byteLength, 0) : data.byteLength) > 2048) return;
-      if (Date.now() - windowStart > 1000) { windowStart = Date.now(); inputCount = 0; stateCount = 0; controlCount = 0; }
+      if (Date.now() - windowStart > 1000) { windowStart = Date.now(); controlCount = 0; }
       try {
         const message = JSON.parse(data.toString()) as Record<string, unknown>;
         if (message.type === "playback_ready" && message.sessionId === sessionId) {
@@ -1689,9 +1691,9 @@ export async function buildServer(config: Config) {
         }
         if (message.type !== "input" || message.sessionId !== sessionId || !message.payload || typeof message.payload !== "object") return;
         const payload = message.payload as Record<string, unknown>;
-        if (payload.type === "pointer" || payload.type === "gamepad") {
-          if (++stateCount > 90) return;
-        } else if (++inputCount > 120) { socket.close(1008, "Input rate exceeded"); return; }
+        const inputDecision = inputBudget.accept(payload, Date.now());
+        if (inputDecision === "drop") return;
+        if (inputDecision === "close") { socket.close(1008, "Input rate exceeded"); return; }
         const host = relayHostSockets.get(sessionId);
         if (!host || host.readyState !== 1 || host.bufferedAmount > 128 * 1024) {
           if (host?.readyState === 1) host.close(1013, "Input channel congested");

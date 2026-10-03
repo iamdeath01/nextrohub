@@ -9,7 +9,7 @@ import { pointToVideo, videoGeometry, type VideoFit, type VideoGeometry } from "
 import { Fmp4Parser, RelayMediaQueue, type Fmp4Unit } from "@/lib/fmp4";
 import { VirtualGamepad } from "@/components/VirtualGamepad";
 import { bindingOptions, screenLookGain, type TouchSettings } from "@/lib/touchProfile";
-import { boundedRelativePointer, screenGestureMovement, shouldTapScreen, startScreenGesture, type ScreenGesture } from "@/lib/screenGesture";
+import { RelativeMotionQueue, screenGestureMovement, shouldTapScreen, startScreenGesture, type ScreenGesture } from "@/lib/screenGesture";
 import { elapsedSessionSeconds } from "@/lib/sessionTimer";
 import { sessionEndMessage } from "@/lib/sessionEndMessage";
 import { togglePlayerFullscreen } from "@/lib/playerFullscreen";
@@ -136,6 +136,8 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   const flushReliableRef = useRef<() => void>(() => {});
   const stateSequence = useRef(0);
   const pendingPointer = useRef<Extract<InputMessage, { type: "pointer" }> | null>(null);
+  const relativeMotion = useRef(new RelativeMotionQueue());
+  const lastMotionFlush = useRef(0);
   const pointerFrame = useRef<number | null>(null);
   const videoGeometryRef = useRef<VideoGeometry | null>(null);
   const mediaRef = useRef<MediaStream>(new MediaStream());
@@ -361,34 +363,44 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
       flushReliableRef.current();
     };
     const writeReplaceable = (next: Extract<InputMessage, { type: "pointer" | "gamepad" }>) => {
-      // A fast, high-sensitivity swipe can accumulate past the Host limit in
-      // one animation frame. Saturate the latest movement rather than sending
-      // an invalid packet that would make the camera appear unresponsive.
-      const bounded = next.type === "pointer" && next.x === undefined && next.y === undefined
-        ? { ...next, ...boundedRelativePointer(next.dx, next.dy) } : next;
-      const sequenced = { ...bounded, sequence: (stateSequence.current = (stateSequence.current + 1) >>> 0) };
+      // Only absolute cursor positions and controller snapshots are replaceable.
+      const sequenced = { ...next, sequence: (stateSequence.current = (stateSequence.current + 1) >>> 0) };
       if (stateChannel?.readyState === "open" && stateChannel.bufferedAmount < 16_000) {
         stateChannel.send(JSON.stringify(sequenced));
       } else if (stateChannel?.readyState !== "open" && relay?.readyState === WebSocket.OPEN && relay.bufferedAmount < 16_000) {
         relay.send(JSON.stringify({ type: "input", sessionId: initialSession.id, payload: sequenced }));
       }
-      // Replaceable state is intentionally dropped when its path is congested.
-      // The next movement/gamepad snapshot supersedes it; reliable button/key
-      // transitions never use this route.
+      // Relative camera displacement uses the ordered path below: replacing
+      // one delta with the next loses distance, unlike absolute cursor state.
     };
     for (const nextMessage of outgoing) {
       if (nextMessage.type === "pointer") {
-        const prior = pendingPointer.current;
         pendingPointer.current = nextMessage.x !== undefined && nextMessage.y !== undefined
           ? nextMessage
-          : { type: "pointer", dx: (prior?.x === undefined ? prior?.dx ?? 0 : 0) + nextMessage.dx,
-              dy: (prior?.y === undefined ? prior?.dy ?? 0 : 0) + nextMessage.dy };
-        if (pointerFrame.current === null) pointerFrame.current = window.requestAnimationFrame(() => {
+          : null;
+        if (pendingPointer.current) relativeMotion.current.clear();
+        if (nextMessage.x === undefined && nextMessage.y === undefined) {
+          relativeMotion.current.add(nextMessage.dx, nextMessage.dy, performance.now());
+          pendingPointer.current = null;
+        }
+        const flushPointer = (at: number) => {
           pointerFrame.current = null;
           const next = pendingPointer.current;
           pendingPointer.current = null;
           if (next) writeReplaceable(next);
-        });
+          const reliableOpen = channel?.readyState === "open" || relay?.readyState === WebSocket.OPEN;
+          const buffered = channel?.readyState === "open" ? channel.bufferedAmount : relay?.bufferedAmount ?? Infinity;
+          if (reliableOpen && buffered < 16_000 && pendingReliableInput.current.length === 0 && at - lastMotionFlush.current >= 16) {
+            lastMotionFlush.current = at;
+            for (const delta of relativeMotion.current.take(at)) {
+              // Re-read held buttons at send time, so swiping never releases
+              // Fire/Aim or replays an old button state after finger-up.
+              for (const mouse of inputArbiterRef.current.apply("camera-motion", { type: "mouse", ...delta })) writeReliable(mouse);
+            }
+          } else relativeMotion.current.take(at, 0); // Enforce age limit during backpressure.
+          if (relativeMotion.current.hasPending) pointerFrame.current = window.requestAnimationFrame(flushPointer);
+        };
+        if (pointerFrame.current === null) pointerFrame.current = window.requestAnimationFrame(flushPointer);
         continue;
       }
       if (nextMessage.type !== "gamepad") { writeReliable(nextMessage); continue; }
@@ -423,6 +435,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
     if (pointerFrame.current !== null) window.cancelAnimationFrame(pointerFrame.current);
     pointerFrame.current = null;
     pendingPointer.current = null;
+    relativeMotion.current.clear();
     if (gamepadTimer.current !== null) window.clearTimeout(gamepadTimer.current);
     gamepadTimer.current = null;
     pendingGamepad.current = null;
@@ -967,6 +980,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
       if (pointerFrame.current !== null) window.cancelAnimationFrame(pointerFrame.current);
       pointerFrame.current = null;
       pendingPointer.current = null;
+      relativeMotion.current.clear();
       if (touchReleaseTimer.current !== null) window.clearTimeout(touchReleaseTimer.current);
       touchReleaseTimer.current = null;
       if (touchHoldTimer.current !== null) window.clearTimeout(touchHoldTimer.current);
@@ -1483,8 +1497,13 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
             if (touchHoldTimer.current !== null) window.clearTimeout(touchHoldTimer.current);
             touchHoldTimer.current = null;
             touchGesture.current = null;
+            // The browser may deliver the final sample only in pointer-up.
+            // Never map that finger position to a PC cursor in Camera mode.
+            const finalMovement = screenGestureMovement(gesture, event.clientX, event.clientY, screenLookGain(screenSettingsRef.current.sensitivity), videoGeometryRef.current?.controls.width ?? 0);
+            if (finalMovement?.pointer) sendInput(finalMovement.pointer, "touch-action");
+            const completedGesture = finalMovement?.gesture ?? gesture;
             if (gesture.holding) releaseTapAction();
-            else if (shouldTapScreen(gesture, performance.now())) {
+            else if (shouldTapScreen(completedGesture, performance.now())) {
               const point = pointAt(event.clientX, event.clientY);
               if (point) {
                 pressTapAction(gesture.mode === "cursor" ? point : undefined);

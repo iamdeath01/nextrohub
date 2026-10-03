@@ -3,12 +3,12 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { Grip, MousePointer2, RotateCcw, Settings2, Trash2, X } from "lucide-react";
 import { gamepadMessage, type InputMessage } from "@/lib/input";
-import { bindingOptions, buttonIndex, controlIds, customButtonInput, defaultCustomButtonPosition, defaultTouchSettings, mappedInput, mergeTouchInput,
-  maxCustomTouchButtonLabelLength, maxCustomTouchButtons, normalizeTouchSettings, quickButtonIds, touchProfileStorageKey, type CustomTouchButton, type RightStickMode, type ScreenMode, type ScreenTouchSettings, type TouchControlGroupId, type TouchPosition, type TouchSettings, type TouchMode } from "@/lib/touchProfile";
+import { bindingOptions, buttonColorPresets, buttonIndex, colorControlIds, controlIds, customButtonInput, defaultCustomButtonPosition, defaultTouchSettings, mappedInput, mergeTouchInput,
+  maxCustomTouchButtonLabelLength, maxCustomTouchButtons, maxLookSensitivity, touchSettingsForSession, quickButtonIds, touchProfileStorageKey, type CustomTouchButton, type RightStickMode, type ScreenMode, type ScreenTouchSettings, type TouchControlGroupId, type TouchPosition, type TouchSettings, type TouchMode } from "@/lib/touchProfile";
 import type { VideoFit } from "@/lib/videoGeometry";
 
 function readSettings(storageKey: string, gameTitle: string): TouchSettings {
-  try { return normalizeTouchSettings(gameTitle, JSON.parse(localStorage.getItem(storageKey) || "null")); }
+  try { return touchSettingsForSession(gameTitle, JSON.parse(localStorage.getItem(storageKey) || "null")); }
   catch { return defaultTouchSettings(gameTitle); }
 }
 
@@ -35,6 +35,7 @@ export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onT
   const [positioningButtonId, setPositioningButtonId] = useState<string | null>(null);
   const [newButtonLabel, setNewButtonLabel] = useState("");
   const [newButtonAction, setNewButtonAction] = useState("KeyF");
+  const [colorControl, setColorControl] = useState("RT");
   const [editingCustomButton, setEditingCustomButton] = useState<string | null>(null);
   const [customButtonDraft, setCustomButtonDraft] = useState<{ label: string; action: string } | null>(null);
   const [sticks, setSticks] = useState({ leftStick: { x: 0, y: 0 }, rightStick: { x: 0, y: 0 } });
@@ -295,16 +296,16 @@ export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onT
       setAxis(firstAxis, 0);
       setAxis(firstAxis + 1, 0);
     };
-    return group(id, <div className="joystick" aria-label={id === "leftStick" ? "Left stick" : "Right stick"}
+    return group(id, <div className="joystick" style={controlColorStyle(id)} aria-label={id === "leftStick" ? "Left stick" : "Right stick"}
       onPointerDown={event => { if (edit) return; event.preventDefault(); event.currentTarget.setPointerCapture(event.pointerId); update(event); }}
       onPointerMove={event => { if (event.currentTarget.hasPointerCapture(event.pointerId)) update(event); }}
       onPointerUp={() => { if (!edit) release(); }} onPointerCancel={() => { if (!edit) release(); }} onLostPointerCapture={() => { if (!edit) release(); }}>
-      <div className="joystick-knob" style={{ transform: `translate(${value.x * 26}px, ${value.y * 26}px)` }} />
+      <div className="joystick-knob" style={{ ...controlColorStyle(id), transform: `translate(${value.x * 26}px, ${value.y * 26}px)` }} />
     </div>, "stick-group");
   }
 
   function padButton(label: keyof typeof buttonIndex, className = "", display: string = label) {
-    return <button type="button" key={label} className={`pad-button ${className}`} aria-label={label}
+    return <button type="button" key={label} className={`pad-button ${className}`} style={controlColorStyle(label)} aria-label={label}
       title={settings.mode === "keyboard" ? `${label}: ${settings.bindings[label]}` : `${label}: Xbox button`}
       onPointerDown={event => {
         if (edit) return;
@@ -331,6 +332,20 @@ export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onT
     if (binding.startsWith("Key")) return binding.slice(3);
     return binding === "None" ? "—" : binding;
   };
+
+  function controlColorStyle(id: string): CSSProperties | undefined {
+    const color = settings.buttonColors[id];
+    return color ? { background: `${color}70`, borderColor: color, color: "#ffffff" } : undefined;
+  }
+
+  function setControlColor(color: string) {
+    setSettings(current => {
+      const buttonColors = { ...current.buttonColors };
+      if (color) buttonColors[colorControl] = color;
+      else delete buttonColors[colorControl];
+      return { ...current, buttonColors };
+    });
+  }
 
   function addCustomButton(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -388,7 +403,12 @@ export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onT
     customButtonDownAt.current.delete(id);
     customButtonsDown.current.delete(id);
     emit();
-    setSettings(current => ({ ...current, customButtons: current.customButtons.filter(button => button.id !== id) }));
+    setSettings(current => {
+      const buttonColors = { ...current.buttonColors };
+      delete buttonColors[id];
+      return { ...current, buttonColors, customButtons: current.customButtons.filter(button => button.id !== id) };
+    });
+    if (colorControl === id) setColorControl("RT");
     if (positioningButtonId === id) setPositioningButtonId(null);
     if (editingCustomButton === id) { setEditingCustomButton(null); setCustomButtonDraft(null); }
   }
@@ -403,8 +423,8 @@ export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onT
     onPointerCancel={event => { if (edit) event.stopPropagation(); }}>
     <div className="pad-settings-bar" onPointerDown={event => event.stopPropagation()}>
       <button type="button" className="pad-screen-toggle" onClick={() => { resetOutputs(); setSettings(current => ({ ...current, screenMode: current.screenMode === "look" ? "cursor" : "look" })); }}
-        aria-label={settings.screenMode === "look" ? "Switch to touch cursor" : "Switch to swipe look"} title={settings.screenMode === "look" ? "Swipe look" : "Touch cursor"}>
-        {settings.screenMode === "look" ? "Look" : "Cursor"}
+        aria-label={settings.screenMode === "look" ? "Switch to menu cursor" : "Switch to swipe camera"} title={settings.screenMode === "look" ? "Swipe anywhere to turn the camera; lift to reposition" : "Direct cursor for menus; switch to Camera to look around"}>
+        {settings.screenMode === "look" ? "Camera" : "Menus"}
       </button>
       <button type="button" onClick={() => { resetOutputs(); setPanel(!panel); setEdit(false); setPositioningButtonId(null); }} aria-label="Touch control settings"><Settings2 size={17}/></button>
       <button type="button" onClick={() => { resetOutputs(); onToggle(); }} aria-label="Hide touch controls"><X size={17}/></button>
@@ -413,11 +433,24 @@ export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onT
       <strong>Touch controls · {gameTitle}</strong>
       <div className="pad-screen-settings">
         <label>Screen gestures <select aria-label="Screen gestures" value={settings.screenMode} onChange={event => setSettings(current => ({ ...current, screenMode: event.target.value as ScreenMode }))}>
-          <option value="look">Swipe to look</option><option value="cursor">Swipe to move cursor</option>
+          <option value="look">Camera · swipe to look</option><option value="cursor">Menus · point and click</option>
         </select></label>
-        <label>{settings.screenMode === "look" ? "Look speed" : "Swipe speed"}<span>{settings.sensitivity}</span><input aria-label={settings.screenMode === "look" ? "Look speed" : "Swipe speed"} type="range" min="1" max="200" value={settings.sensitivity} onChange={event => setSettings(current => ({ ...current, sensitivity: Number(event.target.value) }))}/></label>
+        <label>{settings.screenMode === "look" ? "Look speed" : "Swipe speed"}<span>{settings.sensitivity}</span><input aria-label={settings.screenMode === "look" ? "Look speed" : "Swipe speed"} type="range" min="1" max={maxLookSensitivity} value={settings.sensitivity} onChange={event => setSettings(current => ({ ...current, sensitivity: Number(event.target.value) }))}/></label>
+        <label>Exact speed<input aria-label="Exact look speed" type="number" min="1" max={maxLookSensitivity} value={settings.sensitivity} onChange={event => { const value = Number(event.target.value); if (Number.isFinite(value)) setSettings(current => ({ ...current, sensitivity: Math.max(1, Math.min(maxLookSensitivity, value)) })); }}/></label>
+        <p className="pad-settings-help">Swipe to turn. Lift your finger, return it to a comfortable position, then swipe again. Lifting never changes the camera. Use Menus only for direct clicks.</p>
         {settings.mode === "keyboard" && <label className="pad-extra-toggle">{settings.rightStickMode === "mouse" && settings.screenMode === "look" ? "Show look joystick" : "Show right joystick"}<input type="checkbox" checked={settings.showLookJoystick} onChange={event => { resetOutputs(); setSettings(current => ({ ...current, showLookJoystick: event.target.checked })); }}/></label>}
       </div>
+      <details className="pad-colors"><summary>Button colours</summary>
+        <label>Choose a control<select aria-label="Control to colour" value={colorControl} onChange={event => setColorControl(event.target.value)}>
+          {colorControlIds.map(id => <option key={id} value={id}>{id === "leftStick" ? "Movement joystick" : id === "rightStick" ? "Optional look joystick" : id === "mouseLeft" ? "Trackpad left click" : id === "mouseRight" ? "Trackpad right click" : `${id} · ${compactLabel(id as keyof typeof buttonIndex)}`}</option>)}
+          {settings.customButtons.map(button => <option key={button.id} value={button.id}>{button.label} · custom button</option>)}
+        </select></label>
+        <label>Colour<select aria-label="Button colour preset" value={buttonColorPresets.some(([color]) => color === (settings.buttonColors[colorControl] || "")) ? settings.buttonColors[colorControl] || "" : "custom"} onChange={event => { if (event.target.value !== "custom") setControlColor(event.target.value); }}>
+          {buttonColorPresets.map(([color, name]) => <option key={name} value={color}>{name}</option>)}<option value="custom">Custom</option>
+        </select></label>
+        <label>Custom colour<input aria-label="Custom button colour" type="color" value={settings.buttonColors[colorControl] || "#69dd9a"} onChange={event => setControlColor(event.target.value)}/></label>
+        <p className="pad-settings-help">Each control keeps its own colour. Your layout and colours are saved for this game.</p>
+      </details>
       <details className="pad-custom-controls"><summary>Custom buttons · {settings.customButtons.length}/{maxCustomTouchButtons}</summary>
         <form className="pad-custom-form" onSubmit={addCustomButton}>
           <label>Label<input aria-label="New custom button label" value={newButtonLabel} maxLength={maxCustomTouchButtonLabelLength} onChange={event => setNewButtonLabel(event.target.value)} placeholder="e.g. Dodge"/></label>
@@ -480,7 +513,7 @@ export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onT
       data-custom-button={button.id} onPointerDown={event => beginCustomButtonMove(button.id, event)}
       onPointerMove={event => moveCustomButton(button.id, event)} onPointerUp={endPointerMove} onPointerCancel={endPointerMove}>
       {edit && <span className="pad-drag-label"><Grip size={12}/> Drag</span>}
-      <button type="button" className="pad-button custom-pad-button" aria-label={`${button.label}, ${button.action}`} title={`${button.label}: ${button.action}`}
+      <button type="button" className="pad-button custom-pad-button" style={controlColorStyle(button.id)} aria-label={`${button.label}, ${button.action}`} title={`${button.label}: ${button.action}`}
         onPointerDown={event => { if (edit) return; event.preventDefault(); event.currentTarget.setPointerCapture(event.pointerId); pressCustomButton(button.id); }}
         onPointerUp={() => { if (!edit) releaseCustomButton(button.id); }} onPointerCancel={() => releaseCustomButton(button.id, true)}
         onLostPointerCapture={() => releaseCustomButton(button.id, true)}>{button.label}</button>
@@ -493,7 +526,7 @@ export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onT
     {group("rightShoulder", <div className="shoulder-stack">{padButton("RT", "trigger", compactLabel("RT"))}{settings.showExtra && padButton("RB", "bumper")}</div>)}
     {settings.showExtra && group("system", <div className="system-buttons">{padButton("Select")}{padButton("Start")}</div>)}
     {settings.showExtra && group("touchpad", <div className="mouse-touch-controls">
-      <button type="button" className="mouse-click-button" aria-label="Hold left mouse button"
+      <button type="button" className="mouse-click-button" style={controlColorStyle("mouseLeft")} aria-label="Hold left mouse button"
         onPointerDown={event => { if (edit) return; event.preventDefault(); event.currentTarget.setPointerCapture(event.pointerId); mouseButton(1, true); }}
         onPointerUp={() => { if (!edit) mouseButton(1, false); }} onPointerCancel={() => { if (!edit) mouseButton(1, false); }}>L</button>
       <div className="mouse-touchpad" aria-label="Mouse touchpad"
@@ -501,7 +534,7 @@ export function VirtualGamepad({ send, show, onToggle, gameTitle, tapAction, onT
         onPointerMove={event => { const last = mouseRef.current; if (!last || !event.currentTarget.hasPointerCapture(event.pointerId)) return; const dx = event.clientX - last.x; const dy = event.clientY - last.y; if (Math.abs(dx) + Math.abs(dy) > 2) last.moved = true; mouseRef.current = { ...last, x: event.clientX, y: event.clientY }; send({ type: "pointer", dx, dy }); }}
         onPointerUp={() => { if (mouseRef.current && !mouseRef.current.moved && mouseButtonsRef.current === 0) { mouseButton(1, true); mouseTapTimer.current = window.setTimeout(() => { mouseButton(1, false); mouseTapTimer.current = null; }, 120); } mouseRef.current = null; }}
         onPointerCancel={() => { mouseRef.current = null; }}><MousePointer2 size={16}/><span>Trackpad</span></div>
-      <button type="button" className="mouse-click-button" aria-label="Hold right mouse button"
+      <button type="button" className="mouse-click-button" style={controlColorStyle("mouseRight")} aria-label="Hold right mouse button"
         onPointerDown={event => { if (edit) return; event.preventDefault(); event.currentTarget.setPointerCapture(event.pointerId); mouseButton(2, true); }}
         onPointerUp={() => { if (!edit) mouseButton(2, false); }} onPointerCancel={() => { if (!edit) mouseButton(2, false); }}>R</button>
     </div>, "touchpad-group")}

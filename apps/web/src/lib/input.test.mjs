@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { connectionLabel, formatDuration, gamepadMessage, InputArbiter } from "./input.ts";
-import { buttonIndex, customButtonInput, defaultBindings, defaultQuickButtons, defaultCustomButtonPosition, defaultTouchSettings, mappedInput, mergeTouchInput, normalizeCustomButtons, normalizeTouchSettings, normalizedBindings, screenLookGain, touchProfileStorageKey } from "./touchProfile.ts";
+import { buttonIndex, customButtonInput, defaultBindings, defaultQuickButtons, defaultCustomButtonPosition, defaultTouchSettings, mappedInput, mergeTouchInput, normalizeCustomButtons, normalizeTouchSettings, normalizedBindings, screenLookGain, touchProfileStorageKey, touchSettingsForSession } from "./touchProfile.ts";
 
 test("browser gamepad input stays inside the host protocol limits", () => {
   const message = gamepadMessage([0.03, 2, -2, 0.5, 0.7], [1.2, -1, 0.5]);
@@ -82,9 +82,9 @@ test("screen gesture settings normalize and retain per-game values", () => {
   assert.deepEqual(saved.layout.leftStick, { x: 17, y: 72 });
   assert.equal(saved.bindings.A, "KeyG");
 
-  const invalid = normalizeTouchSettings("A game", { screenMode: "warp", sensitivity: 900, showLookJoystick: "yes" });
+  const invalid = normalizeTouchSettings("A game", { screenMode: "warp", sensitivity: 9000, showLookJoystick: "yes" });
   assert.equal(invalid.screenMode, "look");
-  assert.equal(invalid.sensitivity, 200);
+  assert.equal(invalid.sensitivity, 2000);
   assert.equal(invalid.showLookJoystick, false);
   assert.equal(normalizeTouchSettings("A game", { sensitivity: 0 }).sensitivity, 1);
   assert.equal(normalizeTouchSettings("A game", { sensitivity: "bad" }).sensitivity, 18);
@@ -94,8 +94,41 @@ test("screen look gain scales sensitivity by one tenth within safe limits", () =
   assert.equal(screenLookGain(18), 1.8);
   assert.equal(screenLookGain(1), 0.1);
   assert.equal(screenLookGain(200), 20);
-  assert.equal(screenLookGain(500), 20);
+  assert.equal(screenLookGain(2000), 200);
+  assert.equal(screenLookGain(5000), 200);
   assert.equal(screenLookGain(Number.NaN), 1.8);
+});
+
+test("new sessions start in Camera without losing saved controls or sensitivity", () => {
+  const saved = touchSettingsForSession("A game", { screenMode: "cursor", sensitivity: 1000,
+    bindings: { A: "KeyG" }, layout: { face: { x: 80, y: 65 } }, buttonColors: { RT: "#FF7777" } });
+  assert.equal(saved.screenMode, "look");
+  assert.equal(saved.sensitivity, 1000);
+  assert.equal(saved.bindings.A, "KeyG");
+  assert.deepEqual(saved.layout.face, { x: 80, y: 65 });
+  assert.deepEqual(saved.buttonColors, { RT: "#ff7777" });
+});
+
+test("per-button colours survive reload without allowing invalid styles or changing actions", () => {
+  const custom = { id: "custom-use", label: "Use", action: "KeyF", position: { x: 50, y: 30 } };
+  const saved = normalizeTouchSettings("RE9", { customButtons: [custom], buttonColors: {
+    RT: "#ff7777", LT: "#64B5FF", leftStick: "#69dd9a", "custom-use": "#b497ff", A: "url(evil)", B: "red", "unknown": "#ffffff" } });
+  const reloaded = normalizeTouchSettings("RE9", JSON.parse(JSON.stringify(saved)));
+  assert.deepEqual(reloaded.buttonColors, { RT: "#ff7777", LT: "#64b5ff", leftStick: "#69dd9a", "custom-use": "#b497ff" });
+  assert.deepEqual(reloaded.customButtons, [custom]);
+  assert.equal(reloaded.bindings.RT, "MouseLeft");
+  assert.deepEqual(normalizeTouchSettings("RE9", {}).buttonColors, {});
+});
+
+test("ordered relative camera packets preserve held Fire and Aim until their owners release", () => {
+  const arbiter = new InputArbiter();
+  arbiter.apply("fire", { type: "mouse", dx: 0, dy: 0, buttons: 1 });
+  arbiter.apply("aim", { type: "mouse", dx: 0, dy: 0, buttons: 2 });
+  assert.deepEqual(arbiter.apply("camera-motion", { type: "mouse", dx: 1000, dy: 0 }), [{ type: "mouse", dx: 1000, dy: 0, buttons: 3 }]);
+  arbiter.apply("fire", { type: "mouse", dx: 0, dy: 0, buttons: 0 });
+  assert.equal(arbiter.apply("camera-motion", { type: "mouse", dx: 1000, dy: 0 })[0].buttons, 2);
+  arbiter.releaseAll();
+  assert.deepEqual(arbiter.apply("camera-motion", { type: "mouse", dx: 5, dy: 0 }), [{ type: "mouse", dx: 5, dy: 0 }]);
 });
 
 test("custom touch buttons normalize, validate, and cap stored values", () => {
