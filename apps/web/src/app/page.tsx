@@ -13,6 +13,7 @@ import { RecoveryCodeModal } from "@/components/RecoveryCodeModal";
 import { loadPlayMode, savePlayMode, type PlayMode } from "@/lib/playModePreference";
 import { checkoutOptions, type PlatformPaymentConfig } from "@/lib/checkoutOptions";
 import { checkoutWalletAction } from "@/lib/checkoutWalletAction";
+import { mergeLibraryGames } from "@/lib/library";
 
 function savedPlayMode(): PlayMode {
   if (typeof window === "undefined") return "pc";
@@ -205,6 +206,7 @@ export default function HomePage() {
   const [games, setGames] = useState<Game[]>([]);
   const [personalGames, setPersonalGames] = useState<Game[]>([]);
   const [personalLoadError, setPersonalLoadError] = useState("");
+  const [personalLoadedFor, setPersonalLoadedFor] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
@@ -253,23 +255,27 @@ export default function HomePage() {
     }
   }, [user?.id]);
   useEffect(() => {
-    if (!user) { setPersonalGames([]); setPersonalLoadError(""); return; }
+    if (!user) { setPersonalGames([]); setPersonalLoadError(""); setPersonalLoadedFor(null); return; }
     let current = true;
     const load = () => void api<{ games: Game[] }>("/me/games")
       .then(result => { if (current) { setPersonalGames(result.games.filter(game => game.gameplayMode === "offline")); setPersonalLoadError(""); } })
-      .catch(cause => { if (current) setPersonalLoadError(cause instanceof Error ? cause.message : "Could not load your games."); });
-    setPersonalGames([]); setPersonalLoadError("");
+      .catch(cause => { if (current) setPersonalLoadError(cause instanceof Error ? cause.message : "Could not load your games."); })
+      .finally(() => { if (current) setPersonalLoadedFor(user.id); });
+    setPersonalGames([]); setPersonalLoadError(""); setPersonalLoadedFor(null);
     load(); const refresh = window.setInterval(load, 20000);
     return () => { current = false; window.clearInterval(refresh); };
   }, [user?.id]);
   useEffect(() => { if (!notice) return; const timer = window.setTimeout(() => setNotice(""), 5000); return () => window.clearTimeout(timer); }, [notice]);
 
-  const visiblePersonalGames = personalGames.filter(game => game.gameplayMode === "offline" && !game.sharedFree);
-  const filtered = useMemo(() => (query.trim() ? [...visiblePersonalGames, ...games] : games)
+  const visiblePersonalGames = useMemo(() => user && personalLoadedFor === user.id
+    ? personalGames.filter(game => game.gameplayMode === "offline" && !game.sharedFree) : [], [user?.id, personalLoadedFor, personalGames]);
+  const libraryGames = useMemo(() => mergeLibraryGames(games, visiblePersonalGames, Boolean(user)), [games, visiblePersonalGames, user?.id]);
+  const libraryLoading = loading || authLoading || Boolean(user && personalLoadedFor !== user.id);
+  const filtered = useMemo(() => libraryGames
     .filter(game => game.title.toLowerCase().includes(query.trim().toLowerCase()))
-    .sort((a, b) => b.availableHosts - a.availableHosts), [games, visiblePersonalGames, query]);
-  const liveCount = [...visiblePersonalGames, ...games].reduce((sum, game) => sum + game.availableHosts, 0);
-  const quickGames = (visiblePersonalGames.length ? visiblePersonalGames : games).slice(0, 3);
+    .sort((a, b) => b.availableHosts - a.availableHosts), [libraryGames, query]);
+  const liveCount = libraryGames.reduce((sum, game) => sum + game.availableHosts, 0);
+  const quickGames = libraryGames.slice(0, 3);
 
   function chooseHost(host: Host) {
     if (!user) { setPendingHost(host); setAuthOpen(true); return; }
@@ -284,15 +290,12 @@ export default function HomePage() {
     <div className="site-wrap">
       <header className="site-header"><Link href="/" className="brand" aria-label="P2Playr home"><span className="brand-mark"><Gamepad2 size={21}/></span><span>P2Playr</span></Link><nav><Link href="/" className="nav-active">Offline games</Link><Link href="/host">Host offline games</Link></nav><div className="header-right"><span className="header-live"><span className="live-dot"/>{liveCount > 0 ? `${liveCount} live game ${liveCount === 1 ? "slot" : "slots"}` : "Hosts coming online"}</span>{authLoading ? <span className="account-skeleton"/> : user ? <div className="account-wrap"><button className="account-button" onClick={() => setMenuOpen(current => !current)}><UserRound size={16}/><span>{user.name.split(" ")[0]}</span><ChevronDown size={14}/></button>{menuOpen && <div className="account-menu surface"><span>{user.email}</span><button onClick={() => { setWalletOpen(true); setMenuOpen(false); }}><Coins size={15}/> Coins & transfers</button><button onClick={() => { setHistoryOpen(true); setMenuOpen(false); }}><Clock3 size={15}/> Play history</button><button onClick={() => { setRecoveryOpen(true); setMenuOpen(false); }}><LockKeyhole size={15}/> Account recovery code</button><Link href="/host" onClick={() => setMenuOpen(false)}>Host dashboard</Link><button onClick={() => { void logout(); setMenuOpen(false); }}>Sign out</button></div>}</div> : <button className="button button-outline sign-in" onClick={() => setAuthOpen(true)}>Sign in <ArrowRight size={16}/></button>}</div></header>
 
-      <main>
-        {user && (visiblePersonalGames.length > 0 || personalLoadError) && <section className="private-library" id="my-pc"><div className="private-library-head"><div><span className="eyebrow">YOUR HOST PC</span><h2>Offline games on my PC</h2><p>Choose a listed game. Each game starts only when you select it.</p></div><Link href="/host#personal-games" className="button button-outline">Manage games <ArrowRight size={16}/></Link></div>
-          {personalLoadError ? <div className="catalog-empty"><Wifi size={24}/><h3>Couldn’t load your games</h3><p>{personalLoadError}</p></div>
-            : <div className="game-grid">{visiblePersonalGames.map((game, index) => <GameCard key={game.id} game={game} index={index} onClick={() => setSelectedGame(game)}/>)}</div>}
-        </section>}
+      <main className="home-main">
+        {user && visiblePersonalGames.length > 0 && <section className="private-library" id="my-pc"><div className="private-library-head"><div><span className="eyebrow">YOUR HOST PC</span><h2>Your games are connected</h2><p>Choose a game from the library below. Each game starts only when you select it.</p></div><Link href="/host#personal-games" className="button button-outline">Manage games <ArrowRight size={16}/></Link></div></section>}
         <section className="hero"><div className="hero-copy"><span className="eyebrow hero-eyebrow"><span className="eyebrow-line"/> OFFLINE PC GAMES</span><h1>Play offline PC<br/><em>games anywhere.</em></h1><p>Stream games that run without mandatory online servers from community Windows PCs to your browser. Steam or EA may need an initial sign-in; games that require online servers aren’t supported. Availability varies.</p><div className="hero-search"><Search size={22}/><input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search offline games…" aria-label="Search games"/>{query && <button onClick={() => setQuery("")} aria-label="Clear search"><X size={18}/></button>}<span className="search-shortcut">EXPLORE</span></div><div className="hero-quick"><span className="eyebrow">{liveCount ? "READY NOW" : "IN THE LIBRARY"}</span>{quickGames.map(game => <button key={game.id} onClick={() => setSelectedGame(game)}>{game.title}<span>{game.availableHosts ? `${game.availableHosts} PC ready` : "View game"}</span><ArrowRight size={14}/></button>)}</div></div><div className="hero-visual" aria-hidden="true"><div className="visual-orbit orbit-one"/><div className="visual-orbit orbit-two"/><div className="visual-monitor"><div className="visual-screen"><div className="visual-horizon"/><div className="visual-sun"/><div className="visual-mountain mountain-back"/><div className="visual-mountain mountain-front"/><span className="screen-chip"><span className="live-dot"/> STREAMING</span></div><div className="visual-monitor-stand"/></div><div className="floating-controller"><Gamepad2 size={54} strokeWidth={1.5}/></div><div className="visual-stat"><Signal size={15}/><span>LIVE GAME STREAM</span></div></div></section>
 
-        <section className="catalog" id="games"><div className="section-heading"><div><span className="eyebrow">COMMUNITY LIBRARY</span><h2>{query ? "Search results" : "Offline PC games"}</h2><p>{query ? `Games matching “${query}”` : "Choose an offline PC game and an available host PC."}</p></div><div className="catalog-count"><SlidersHorizontal size={15}/>{filtered.length} {filtered.length === 1 ? "game" : "games"}</div></div>
-          {loading ? <div className="game-grid"><div className="game-card-skeleton"/><div className="game-card-skeleton"/><div className="game-card-skeleton"/></div> : loadError ? <div className="catalog-empty"><Wifi size={30}/><h3>Couldn’t load games</h3><p>{loadError}</p><button className="button button-secondary" onClick={() => void loadGames()}>Try again</button></div> : filtered.length ? <div className="game-grid">{filtered.map((game, index) => <GameCard key={game.id} game={game} index={index} onClick={() => setSelectedGame(game)}/>)}</div> : <div className="catalog-empty"><Search size={30}/><h3>{query ? "No matching games" : "The library is getting ready"}</h3><p>{query ? "Try another search or browse all games." : "A host needs to make a game available before it appears here."}</p>{query && <button className="button button-secondary" onClick={() => setQuery("")}>Show all games</button>}</div>}
+        <section className="catalog" id="games"><div className="section-heading"><div><span className="eyebrow">YOUR GAME LIBRARY</span><h2>{query ? "Search results" : "Offline PC games"}</h2><p>{query ? `Games matching “${query}”` : user ? `Signed in as ${user.email}. Choose a game to play.` : "Sign in to see the games connected to your PC."}</p></div><div className="catalog-count"><SlidersHorizontal size={15}/>{libraryLoading ? "Loading games…" : `${filtered.length} ${filtered.length === 1 ? "game" : "games"}`}</div></div>
+          {libraryLoading ? <div className="game-grid" aria-label="Loading your game library"><div className="game-card-skeleton"/><div className="game-card-skeleton"/><div className="game-card-skeleton"/></div> : filtered.length ? <div className="game-grid">{filtered.map((game, index) => <GameCard key={game.id} game={game} index={index} onClick={() => setSelectedGame(game)}/>)}</div> : loadError || personalLoadError ? <div className="catalog-empty"><Wifi size={30}/><h3>Couldn’t load your games</h3><p>{personalLoadError || loadError}</p><button className="button button-secondary" onClick={() => { void loadGames(); window.location.reload(); }}>Try again</button></div> : query ? <div className="catalog-empty"><Search size={30}/><h3>No matching games</h3><p>Try another search or browse all games.</p><button className="button button-secondary" onClick={() => setQuery("")}>Show all games</button></div> : !user ? <div className="catalog-empty"><LockKeyhole size={30}/><h3>Sign in to see your PC games</h3><p>Use the same account you connected in P2Playr Host. Signing in on your laptop does not sign in your phone.</p><button className="button button-primary" onClick={() => setAuthOpen(true)}>Sign in to play <ArrowRight size={16}/></button></div> : <div className="catalog-empty"><MonitorPlay size={30}/><h3>No games connected to this account</h3><p>Signed in as {user.email}. If your PC already has games connected, sign in with the account used in P2Playr Host.</p><button className="button button-secondary" onClick={() => { void logout().catch(cause => setPersonalLoadError(cause instanceof Error ? cause.message : "Could not sign out. Please try again.")); }}>Sign out to switch account</button><Link href="/host#personal-games" className="button button-outline">Connect my PC</Link></div>}
         </section>
 
         <section className="how-panel"><div><span className="eyebrow">HOW IT WORKS</span><h2>From search to play,<br/><em>just like that.</em></h2></div><div className="steps"><div><span>01</span><Search size={22}/><strong>Find your game</strong><p>Browse compatible offline PC games.</p></div><div><span>02</span><Signal size={22}/><strong>Choose a host</strong><p>Pick the connection and coin price you like.</p></div><div><span>03</span><Gamepad2 size={22}/><strong>Play in your browser</strong><p>Stream the host PC’s game to your device.</p></div></div></section>
