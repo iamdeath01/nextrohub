@@ -36,18 +36,23 @@ The stream fits the actual game frame automatically. Unrecognized games keep
 their native display mode and window size. If a game's fullscreen mode cannot
 be captured, select Windowed or Borderless in that game and test it again.
 Games stay private until the owner publishes them for community play on the
-website. During the free launch, signed-in players pay nothing and no coin wallet is needed.
+website. Shared play costs 5 coins per session; the host receives the full 5
+coins once playback is confirmed and the session settles. New accounts start
+with 100 coins. Playing from your own PC is free.
 Publishing approves use of your signed-in Windows/game profile while you are
 idle. The current process management is not a Windows security sandbox.
 Use a dedicated gaming account without personal files for community hosting.
 Check the game's streaming permission before publishing it.
 On another Windows account, pair again; credentials use Windows DPAPI.
 
-RE9 has a backed-up, reversible display profile. Fit preserves the whole
-game picture; optional Fill crops its edges. Touch bindings are editable.
+RE9 and PRAGMATA have backed-up, reversible windowed display profiles. Capture
+and encoding stay on the NVIDIA GPU. Fit preserves the whole game picture;
+optional Fill crops its edges. In Phone mode, open Touch settings, then Custom
+buttons to add, edit or remove labeled keyboard and mouse buttons. Move buttons
+lets you place them where you want. Each game remembers its own layout.
 
 The Host download does not bundle FFmpeg. The optional winget package is GPL-3.0.
-Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-11341d9e644d9228.exe. If the
+Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-f7a68505fa822742.exe. If the
 app reports a missing filter, encoder, or NVIDIA device, use a Windows FFmpeg
 build containing all three required components and check again. Host
 logs are saved beside the per-user P2Playr Host configuration as host.log.
@@ -56,4 +61,4 @@ Protected or anti-cheat games, exclusive fullscreen, remote use, and publishers'
 licensing may prevent use. VALORANT is not supported. The process job is not a
 security sandbox; do not host untrusted games on an account with personal data.
 
-Release source: d21fd3ec33cfdcbd1d8425e30f4ec19ba402d3a8-11341d9e644d9228
+Release source: 0c8a711a4a1291c076467098e4e0edebdeb3de29-f7a68505fa822742
