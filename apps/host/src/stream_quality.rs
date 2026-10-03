@@ -1,11 +1,20 @@
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 const AUTO_HEALTHY_SAMPLES_TO_RAISE: u32 = 8;
 const CLEAR_HEALTHY_SAMPLES_TO_RAISE: u32 = 4;
 const MIN_CHANGE_INTERVAL: Duration = Duration::from_secs(10);
 const POST_CONGESTION_COOLDOWN: Duration = Duration::from_secs(30);
+const BUFFER_WINDOW: usize = 8;
+
+struct QualityProbe {
+    previous_mbps: u32,
+    buffer_baseline_ms: f64,
+    started_at: Instant,
+    high_buffer_samples: u32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -108,6 +117,8 @@ pub struct QualityController {
     congestion_until: Option<Instant>,
     minimum_rtt_ms: Option<f64>,
     previous_buffer_excess_ms: Option<f64>,
+    buffer_window: VecDeque<f64>,
+    pending_probe: Option<QualityProbe>,
     disabled: bool,
 }
 
@@ -127,6 +138,8 @@ impl QualityController {
             congestion_until: None,
             minimum_rtt_ms: None,
             previous_buffer_excess_ms: None,
+            buffer_window: VecDeque::with_capacity(BUFFER_WINDOW),
+            pending_probe: None,
             disabled: false,
         }
     }
@@ -173,6 +186,14 @@ impl QualityController {
         let Some(feedback) = feedback else {
             self.healthy_samples = 0;
             self.previous_buffer_excess_ms = None;
+            self.buffer_window.clear();
+            if self.pending_probe.as_ref().is_some_and(|probe| {
+                now.saturating_duration_since(probe.started_at) >= MIN_CHANGE_INTERVAL
+            }) {
+                if let Some(action) = self.rollback_probe(now, "waitingForMeasurements") {
+                    return action;
+                }
+            }
             return self.action("waitingForMeasurements", false, None);
         };
 
@@ -227,6 +248,7 @@ impl QualityController {
 
         if let Some(reason) = pressure_reason {
             self.healthy_samples = 0;
+            self.buffer_window.clear();
             self.congestion_until = Some(now + POST_CONGESTION_COOLDOWN);
             let severe_network_pressure = feedback.packet_loss_pct.is_some_and(|loss| loss >= 5.0)
                 || feedback.jitter_ms.is_some_and(|jitter| jitter >= 60.0)
@@ -247,8 +269,11 @@ impl QualityController {
                 .saturating_sub(decrement)
                 .max(self.minimum_mbps)
                 .min(cap);
-            if next < self.bitrate_mbps && self.change_is_allowed(now) {
+            if next < self.bitrate_mbps
+                && (self.change_is_allowed(now) || self.pending_probe.is_some())
+            {
                 self.bitrate_mbps = next;
+                self.pending_probe = None;
                 self.last_rate_change = Some(now);
                 return self.action(&format!("congestion_{reason}"), adaptive, Some(next));
             }
@@ -261,27 +286,64 @@ impl QualityController {
             self.bitrate_mbps = cap;
             self.last_rate_change = Some(now);
             self.healthy_samples = 0;
+            self.pending_probe = None;
+            self.buffer_window.clear();
             return self.action("standardBaseline", adaptive, Some(cap));
         }
 
         let healthy = self.is_healthy(feedback, rtt_worsened, buffer_excess);
+        if healthy {
+            if self.buffer_window.len() == BUFFER_WINDOW {
+                self.buffer_window.pop_front();
+            }
+            self.buffer_window
+                .push_back(buffer_excess.expect("complete healthy buffer sample"));
+        } else {
+            self.buffer_window.clear();
+        }
+        // A trial is evaluated against its own pre-change baseline. A stable
+        // AV-sync offset is not spare bandwidth evidence, but it also isn't
+        // proof of congestion. Never let an unverified trial become permanent.
+        if let Some(probe) = self.pending_probe.as_mut() {
+            probe.high_buffer_samples =
+                if buffer_excess.is_some_and(|excess| excess >= probe.buffer_baseline_ms + 40.0) {
+                    probe.high_buffer_samples.saturating_add(1)
+                } else {
+                    0
+                };
+            let elapsed = now.saturating_duration_since(probe.started_at);
+            let rollback =
+                probe.high_buffer_samples >= 2 || (elapsed >= MIN_CHANGE_INTERVAL && !healthy);
+            if rollback {
+                if let Some(action) = self.rollback_probe(now, "congestion_jitterBufferGrowth") {
+                    return action;
+                }
+            } else if elapsed < MIN_CHANGE_INTERVAL {
+                self.healthy_samples = 0;
+                return self.action("rateChangeCooldown", adaptive, None);
+            } else {
+                self.pending_probe = None;
+            }
+        }
         if !healthy {
             self.healthy_samples = 0;
+            self.buffer_window.clear();
             return self.action("waitingForHealthySamples", adaptive, None);
         }
+
+        let buffer_baseline = self.stable_buffer_baseline();
 
         if self.congestion_until.is_some_and(|until| now < until) {
             self.healthy_samples = 0;
             return self.action("congestionCooldown", adaptive, None);
         }
 
-        let (samples_to_raise, bitrate_step) = match feedback.preference {
-            QualityPreference::Auto => (AUTO_HEALTHY_SAMPLES_TO_RAISE, 1),
-            QualityPreference::Standard => (AUTO_HEALTHY_SAMPLES_TO_RAISE, 1),
-            QualityPreference::Clear => (CLEAR_HEALTHY_SAMPLES_TO_RAISE, 2),
+        let samples_to_raise = match feedback.preference {
+            QualityPreference::Auto | QualityPreference::Standard => AUTO_HEALTHY_SAMPLES_TO_RAISE,
+            QualityPreference::Clear => CLEAR_HEALTHY_SAMPLES_TO_RAISE,
         };
         self.healthy_samples = self.healthy_samples.saturating_add(1);
-        if self.healthy_samples < samples_to_raise {
+        if self.healthy_samples < samples_to_raise || buffer_baseline.is_none() {
             return self.action("buildingHealthySamples", adaptive, None);
         }
         if self.bitrate_mbps >= cap {
@@ -291,7 +353,13 @@ impl QualityController {
             return self.action("rateChangeCooldown", adaptive, None);
         }
 
-        let next = (self.bitrate_mbps + bitrate_step).min(cap);
+        let next = (self.bitrate_mbps + 1).min(cap);
+        self.pending_probe = Some(QualityProbe {
+            previous_mbps: self.bitrate_mbps,
+            buffer_baseline_ms: buffer_baseline.expect("stable baseline checked above"),
+            started_at: now,
+            high_buffer_samples: 0,
+        });
         self.bitrate_mbps = next;
         self.last_rate_change = Some(now);
         self.healthy_samples = 0;
@@ -304,37 +372,89 @@ impl QualityController {
         })
     }
 
+    fn rollback_probe(&mut self, now: Instant, reason: &str) -> Option<QualityAction> {
+        let probe = self.pending_probe.take()?;
+        self.healthy_samples = 0;
+        self.buffer_window.clear();
+        self.congestion_until = Some(now + POST_CONGESTION_COOLDOWN);
+        // Another congestion decision may already have reduced the rate.
+        // Safety recovery is allowed to lower a rate, never to raise it.
+        if self.bitrate_mbps <= probe.previous_mbps {
+            return None;
+        }
+        self.bitrate_mbps = probe.previous_mbps;
+        self.last_rate_change = Some(now);
+        Some(self.action(
+            reason,
+            self.preference.is_some_and(|p| p.adaptive()),
+            Some(self.bitrate_mbps),
+        ))
+    }
+
+    fn stable_buffer_baseline(&self) -> Option<f64> {
+        if self.buffer_window.len() != BUFFER_WINDOW {
+            return None;
+        }
+        let samples: Vec<f64> = self.buffer_window.iter().copied().collect();
+        let median = |values: &[f64]| {
+            let mut ordered = values.to_vec();
+            ordered.sort_by(f64::total_cmp);
+            (ordered[ordered.len() / 2 - 1] + ordered[ordered.len() / 2]) / 2.0
+        };
+        let baseline = median(&samples);
+        let mut ordered = samples.clone();
+        ordered.sort_by(f64::total_cmp);
+        // Reject gradual growth as well as noisy windows; tolerate an isolated
+        // presentation outlier without treating it as persistent congestion.
+        ((median(&samples[..4]) - median(&samples[4..])).abs() <= 10.0
+            && ordered[5] - ordered[2] <= 40.0
+            && (samples[7] - baseline).abs() <= 20.0)
+            .then_some(baseline)
+    }
+
     fn is_healthy(
         &self,
         feedback: &StreamFeedback,
         rtt_worsened: bool,
         buffer_excess: Option<f64>,
     ) -> bool {
-        // Require the browser's sample window and at least one actual network
-        // health measurement. receivedMbps alone reports delivery, not spare
-        // capacity, and therefore cannot authorize an increase.
-        if !feedback.sample_ms.is_some_and(|sample| sample <= 5_000) {
+        // An increase requires every measurement. Unsupported browser stats
+        // keep the baseline rate; omitted values must never become zero.
+        if !feedback
+            .sample_ms
+            .is_some_and(|sample| (500..=5_000).contains(&sample))
+        {
             return false;
         }
         // Require actual, recent delivery before treating a healthy RTT or
         // jitter sample as evidence that the stream can sustain more bitrate.
         // A stalled receiver can still report stable transport measurements.
-        if !feedback.received_mbps.is_some_and(|rate| rate >= 0.2) {
-            return false;
-        }
-        if feedback.decode_ms.is_some_and(|decode| decode > 12.0)
-            || feedback.dropped_frames.is_some_and(|dropped| dropped > 0)
-            || feedback.packet_loss_pct.is_some_and(|loss| loss > 1.0)
-            || feedback.jitter_ms.is_some_and(|jitter| jitter > 20.0)
-            || rtt_worsened
-            || buffer_excess.is_some_and(|excess| excess > 40.0)
+        if !feedback
+            .received_mbps
+            .is_some_and(|rate| rate.is_finite() && (0.2..=100.0).contains(&rate))
         {
             return false;
         }
-        feedback.packet_loss_pct.is_some()
-            || feedback.jitter_ms.is_some()
-            || feedback.rtt_ms.is_some()
-            || buffer_excess.is_some()
+        if !feedback
+            .decode_ms
+            .is_some_and(|decode| decode.is_finite() && (0.0..=12.0).contains(&decode))
+            || feedback.dropped_frames != Some(0)
+            || !feedback
+                .packet_loss_pct
+                .is_some_and(|loss| loss.is_finite() && (0.0..=1.0).contains(&loss))
+            || !feedback
+                .jitter_ms
+                .is_some_and(|jitter| jitter.is_finite() && (0.0..=20.0).contains(&jitter))
+            || !feedback
+                .rtt_ms
+                .is_some_and(|rtt| rtt.is_finite() && (0.0..=60_000.0).contains(&rtt))
+            || rtt_worsened
+            || !buffer_excess
+                .is_some_and(|excess| excess.is_finite() && (0.0..=500.0).contains(&excess))
+        {
+            return false;
+        }
+        true
     }
 
     fn action(&self, reason: &str, adaptive: bool, bitrate_change: Option<u32>) -> QualityAction {
@@ -527,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_rises_faster_than_auto_only_after_four_healthy_samples() {
+    fn clear_uses_one_mbps_trials_after_a_stable_baseline_and_four_recovery_samples() {
         let start = Instant::now();
         let mut controller = QualityController::new(5, 2, 9);
         let clear = feedback(
@@ -537,13 +657,21 @@ mod tests {
             Some(45.0),
             Some(2000),
         );
-        for index in 0..4 {
+        for index in 0..8 {
             let action = controller.observe(Some(&clear), start + Duration::from_secs(index * 2));
-            if index < 3 {
+            if index < 7 {
                 assert_eq!(action.bitrate_change, None);
             }
         }
-        assert_eq!(controller.bitrate_mbps(), 7);
+        assert_eq!(controller.bitrate_mbps(), 6);
+        for index in 0..4 {
+            let action =
+                controller.observe(Some(&clear), start + Duration::from_secs(24 + index * 2));
+            assert_eq!(
+                action.bitrate_change,
+                if index == 3 { Some(7) } else { None }
+            );
+        }
     }
 
     #[test]
@@ -567,5 +695,190 @@ mod tests {
         assert_eq!(lowered.status.bitrate_mbps, 3);
         assert_eq!(lowered.status.reason, "congestion_jitterBufferGrowth");
         assert_eq!(lowered.bitrate_change, Some(3));
+    }
+
+    fn stable_offset_trial() -> (QualityController, StreamFeedback, Instant) {
+        let start = Instant::now();
+        let mut controller = QualityController::new(5, 2, 9);
+        let mut good = feedback(
+            QualityPreference::Clear,
+            Some(0.0),
+            Some(3.0),
+            Some(1.0),
+            Some(2000),
+        );
+        good.buffer_ms = Some(220.0);
+        good.min_buffer_ms = Some(20.0);
+        for index in 0..8 {
+            let action = controller.observe(Some(&good), start + Duration::from_secs(index * 2));
+            assert_eq!(
+                action.bitrate_change,
+                if index == 7 { Some(6) } else { None }
+            );
+        }
+        (controller, good, start + Duration::from_secs(14))
+    }
+
+    #[test]
+    fn stable_elevated_browser_buffer_allows_only_one_mbps_trials() {
+        let (mut controller, good, trial_at) = stable_offset_trial();
+        assert_eq!(controller.bitrate_mbps(), 6);
+        for index in 1..5 {
+            assert_eq!(
+                controller
+                    .observe(Some(&good), trial_at + Duration::from_secs(index * 2))
+                    .bitrate_change,
+                None
+            );
+        }
+        assert_eq!(controller.buffer_window.len(), 8);
+    }
+
+    #[test]
+    fn sustained_buffer_growth_rolls_back_without_waiting_for_increase_cooldown() {
+        let (mut controller, mut growing, trial_at) = stable_offset_trial();
+        growing.buffer_ms = Some(265.0); // +45ms, below the immediate +80ms cut.
+        let first = controller.observe(Some(&growing), trial_at + Duration::from_secs(2));
+        assert_eq!(first.bitrate_change, None);
+        let second = controller.observe(Some(&growing), trial_at + Duration::from_secs(4));
+        assert_eq!(second.bitrate_change, Some(5));
+        assert_eq!(second.status.reason, "congestion_jitterBufferGrowth");
+        assert!(controller.pending_probe.is_none());
+        assert_eq!(
+            controller
+                .observe(Some(&growing), trial_at + Duration::from_secs(6))
+                .bitrate_change,
+            None
+        );
+    }
+
+    #[test]
+    fn transient_buffer_outlier_does_not_trigger_rollback() {
+        let (mut controller, good, trial_at) = stable_offset_trial();
+        let mut outlier = good.clone();
+        outlier.buffer_ms = Some(265.0);
+        assert_eq!(
+            controller
+                .observe(Some(&outlier), trial_at + Duration::from_secs(2))
+                .bitrate_change,
+            None
+        );
+        assert_eq!(
+            controller
+                .observe(Some(&good), trial_at + Duration::from_secs(4))
+                .bitrate_change,
+            None
+        );
+        assert_eq!(
+            controller
+                .observe(Some(&outlier), trial_at + Duration::from_secs(6))
+                .bitrate_change,
+            None
+        );
+        assert_eq!(controller.bitrate_mbps(), 6);
+    }
+
+    #[test]
+    fn separate_congestion_cut_cannot_be_undone_by_trial_rollback() {
+        let (mut controller, good, trial_at) = stable_offset_trial();
+        let mut loss = good.clone();
+        loss.packet_loss_pct = Some(6.0);
+        assert_eq!(
+            controller
+                .observe(Some(&loss), trial_at + Duration::from_secs(2))
+                .bitrate_change,
+            Some(4)
+        );
+        assert!(controller.pending_probe.is_none());
+        for index in 2..8 {
+            assert_eq!(
+                controller
+                    .observe(Some(&good), trial_at + Duration::from_secs(index * 2))
+                    .bitrate_change,
+                None
+            );
+        }
+        assert_eq!(controller.bitrate_mbps(), 4);
+    }
+
+    #[test]
+    fn missing_trial_measurements_revert_to_last_verified_rate() {
+        let (mut controller, _, trial_at) = stable_offset_trial();
+        assert_eq!(
+            controller
+                .observe(None, trial_at + Duration::from_secs(2))
+                .bitrate_change,
+            None
+        );
+        assert_eq!(
+            controller
+                .observe(None, trial_at + Duration::from_secs(10))
+                .bitrate_change,
+            Some(5)
+        );
+        assert_eq!(
+            controller
+                .observe(None, trial_at + Duration::from_secs(12))
+                .bitrate_change,
+            None
+        );
+    }
+
+    #[test]
+    fn every_health_metric_is_required_before_a_quality_trial() {
+        let good = feedback(
+            QualityPreference::Clear,
+            Some(0.0),
+            Some(3.0),
+            Some(1.0),
+            Some(2000),
+        );
+        let start = Instant::now();
+        for missing in 0..8 {
+            let mut incomplete = good.clone();
+            match missing {
+                0 => incomplete.packet_loss_pct = None,
+                1 => incomplete.jitter_ms = None,
+                2 => incomplete.rtt_ms = None,
+                3 => incomplete.decode_ms = None,
+                4 => incomplete.dropped_frames = None,
+                5 => incomplete.buffer_ms = None,
+                6 => incomplete.min_buffer_ms = None,
+                _ => incomplete.sample_ms = None,
+            }
+            let mut controller = QualityController::new(5, 2, 9);
+            for index in 0..16 {
+                assert_eq!(
+                    controller
+                        .observe(Some(&incomplete), start + Duration::from_secs(index * 2))
+                        .bitrate_change,
+                    None
+                );
+            }
+            assert_eq!(controller.bitrate_mbps(), 5);
+        }
+    }
+
+    #[test]
+    fn gradual_buffer_growth_is_not_a_stable_baseline() {
+        let start = Instant::now();
+        let mut controller = QualityController::new(5, 2, 9);
+        let mut good = feedback(
+            QualityPreference::Clear,
+            Some(0.0),
+            Some(3.0),
+            Some(1.0),
+            Some(2000),
+        );
+        for index in 0..16 {
+            good.buffer_ms = Some(100.0 + index as f64 * 5.0);
+            assert_eq!(
+                controller
+                    .observe(Some(&good), start + Duration::from_secs(index * 2))
+                    .bitrate_change,
+                None
+            );
+        }
+        assert_eq!(controller.bitrate_mbps(), 5);
     }
 }
