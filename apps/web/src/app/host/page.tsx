@@ -28,6 +28,7 @@ const HOST_AGENT_SETUP_URL = "/downloads/P2PlayrHostSetup.exe";
 
 function dateLabel(value?: string) { return value ? new Date(value).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" }) : "—"; }
 function coinAmount(units: number, scale: number) { return `${(units / (scale || 100)).toLocaleString(undefined, { maximumFractionDigits: 2 })} coins`; }
+function displayMachineName(name: string) { return name.replace(/^NextroHub(?=$|[\s:·#-])/i, "P2Playr"); }
 
 export default function HostPage() {
   const { user, loading: authLoading, logout } = useAuth();
@@ -271,7 +272,7 @@ export default function HostPage() {
                 return <div key={game.id} className="personal-game-row">
                   <strong>{game.title}</strong>
                   <small className="field-hint" style={{ display: "block", marginTop: 8 }}>{needsOfflineConfirmation ? "Needs offline play confirmation" : game.communityPublished ? "Shared with the community" : "Private to your account"}{game.availableHosts ? " · Ready to play" : " · PC not hosting"}</small>
-                  <small className="field-hint" style={{ display: "block", marginTop: 6 }}>{game.installedMachines?.length ? `On ${game.installedMachines.map(pc => pc.name).join(", ")}` : "Open Host on your PC to add this game."}</small>
+                  <small className="field-hint" style={{ display: "block", marginTop: 6 }}>{game.installedMachines?.length ? `On ${game.installedMachines.map(pc => displayMachineName(pc.name)).join(", ")}` : "Open Host on your PC to add this game."}</small>
                   {needsOfflineConfirmation ? <>
                     <label className="offline-confirmation"><input type="checkbox" checked={confirmedForListing} onChange={event => setOfflineConfirmations(current => ({ ...current, [game.id]: event.target.checked }))}/><span>I confirm this game can be played without mandatory online game servers.</span></label>
                     <button className="button button-secondary" type="button" disabled={busyGameId === game.id || !confirmedForListing} onClick={() => void confirmOfflineGame(game)}>{busyGameId === game.id ? "Saving…" : "Confirm offline play"}</button>
