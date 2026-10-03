@@ -159,9 +159,12 @@ controller is separate; keyboard/mouse touch mappings work without it.
 The stream fits the actual game frame automatically. Unrecognized games keep
 their native display mode and window size. If a game's fullscreen mode cannot
 be captured, select Windowed or Borderless in that game and test it again.
-Steam/Epic integration is for private play on your own account. Public lending
-requires streaming permission and a tested isolated host environment. The
-current process management is not a Windows security sandbox.
+Games stay private until the owner publishes them for community play on the
+website. Other accounts then book with coins; playing your own PC is free.
+Publishing approves use of your signed-in Windows/game profile while you are
+idle. The current process management is not a Windows security sandbox.
+Use a dedicated gaming account without personal files for community hosting.
+Check the game's streaming permission before publishing it.
 On another Windows account, pair again; credentials use Windows DPAPI.
 
 RE9 has a backed-up, reversible display profile. Fit preserves the whole

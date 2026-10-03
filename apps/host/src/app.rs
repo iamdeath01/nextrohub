@@ -685,8 +685,31 @@ fn validate_window_process(process: Option<String>) -> Result<Option<String>> {
     Ok(Some(leaf))
 }
 
+// Only the authenticated signalling server can approve use of the host profile.
+// Community publication is explicit host consent, separate from owner-only play.
+fn host_profile_approved(payload: &Value) -> bool {
+    payload.get("personalOnly").and_then(Value::as_bool) == Some(true)
+        || payload.get("hostApprovedProfile").and_then(Value::as_bool) == Some(true)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn host_profile_requires_explicit_owner_or_community_approval() {
+        assert!(!super::host_profile_approved(&serde_json::json!({})));
+        assert!(!super::host_profile_approved(
+            &serde_json::json!({"personalOnly": false, "hostApprovedProfile": false})
+        ));
+        assert!(!super::host_profile_approved(
+            &serde_json::json!({"hostApprovedProfile": "true"})
+        ));
+        assert!(super::host_profile_approved(
+            &serde_json::json!({"personalOnly": true})
+        ));
+        assert!(super::host_profile_approved(
+            &serde_json::json!({"personalOnly": false, "hostApprovedProfile": true})
+        ));
+    }
     use super::{
         doctor_requires_ffmpeg_install, launch_completion_disposition, launch_slot_occupied,
         parse_pairing_uri, protocol_mismatch_message, spawn_supervisor_stdin_listener,
@@ -1573,11 +1596,7 @@ async fn handle_message(
                 .get("iceServers")
                 .and_then(|value| serde_json::from_value::<Vec<IceServer>>(value.clone()).ok())
                 .unwrap_or_default();
-            let trusted_profile = message
-                .payload
-                .get("personalOnly")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let trusted_profile = host_profile_approved(&message.payload);
             let pending = PendingLaunch::new(id.clone());
             let cancel = pending.cancel.clone();
             *launching = Some(pending);

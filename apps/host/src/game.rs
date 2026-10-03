@@ -106,7 +106,7 @@ impl GameProcess {
     ) -> Result<Self> {
         launch_strategy.validate()?;
         if !store_launch_allowed_for_profile(&launch_strategy.method, trusted_profile) {
-            bail!("Steam and Epic store launches use the signed-in Windows profile and are available only for private, owner-only play on this PC");
+            bail!("Steam and Epic launches need the host's signed-in game profile. The owner must explicitly publish this game for community play or play it privately.");
         }
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             bail!("Game launch was cancelled before it started");
@@ -563,8 +563,8 @@ fn validate_launcher_target(executable: &Path, install_root: Option<&Path>) -> R
     Ok(())
 }
 
-fn store_launch_allowed_for_profile(method: &LaunchMethod, owner_private: bool) -> bool {
-    owner_private || matches!(method, LaunchMethod::CustomExe)
+fn store_launch_allowed_for_profile(method: &LaunchMethod, host_profile_approved: bool) -> bool {
+    host_profile_approved || matches!(method, LaunchMethod::CustomExe)
 }
 
 enum ProcessMatcher {
