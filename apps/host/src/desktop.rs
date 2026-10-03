@@ -14,16 +14,16 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::runtime::Handle;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
+use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
+use windows_sys::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT, ODS_SELECTED, ODS_FOCUS, ODS_DISABLED, SetWindowTheme};
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, PostMessageW, PostQuitMessage, RegisterClassW,
     SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
-    TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
+    TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_PASSWORD, HMENU,
     LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
     MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
@@ -62,6 +62,14 @@ const ID_GAMES_SAVED_LABEL: i32 = 133;
 const ID_STATUS_LABEL: i32 = 134;
 const ID_DESKTOP_NOTICE: i32 = 135;
 const TIMER_ID: usize = 7;
+const ID_TITLE_LABEL: i32 = 136;
+const BG: u32 = 0x00231e13;
+const SURFACE: u32 = 0x003b3423;
+const INK: u32 = 0x00eff5f0;
+const ACCENT: u32 = 0x0099eec4;
+static mut BG_BRUSH: HBRUSH = std::ptr::null_mut();
+static mut FIELD_BRUSH: HBRUSH = std::ptr::null_mut();
+static mut UI_FONTS: *mut HashMap<i32, HFONT> = std::ptr::null_mut();
 
 #[derive(Debug)]
 enum Completion {
@@ -216,7 +224,24 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
+        0x0138 | 0x0133 | 0x0134 | 0x0135 => {
+            let dc = wparam as HDC;
+            SetTextColor(dc, INK);
+            let field = message == 0x0133 || message == 0x0134;
+            SetBkColor(dc, if field { SURFACE } else { BG });
+            return if field { FIELD_BRUSH as isize } else { BG_BRUSH as isize };
+        }
+        0x0014 => {
+            let mut rect: RECT = std::mem::zeroed();
+            windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect);
+            FillRect(wparam as HDC, &rect, BG_BRUSH);
+            return 1;
+        }
+        0x002b => { draw_button(lparam); return 1; }
         WM_CREATE => {
+            BG_BRUSH = CreateSolidBrush(BG);
+            FIELD_BRUSH = CreateSolidBrush(SURFACE);
+            UI_FONTS = Box::into_raw(Box::new(HashMap::new()));
             if let Err(error) = create_controls(hwnd) {
                 set_status(&format!("Could not initialize host setup: {error:#}"));
             }
@@ -278,6 +303,13 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_DESTROY => {
+            if !UI_FONTS.is_null() {
+                for font in (*UI_FONTS).values() { DeleteObject(*font); }
+                drop(Box::from_raw(UI_FONTS));
+                UI_FONTS = std::ptr::null_mut();
+            }
+            DeleteObject(BG_BRUSH);
+            DeleteObject(FIELD_BRUSH);
             PostQuitMessage(0);
             0
         }
@@ -379,7 +411,8 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
         0,
     )?;
     edit(hwnd, instance, ID_GAME_ID, "", 262, 294, 220, 26, false)?;
-    label(hwnd, instance, "Game title", 494, 298, 100, 22, 0)?;
+    let title_label = label(hwnd, instance, "Game name", 494, 298, 100, 22, 0)?;
+    state_mut().unwrap().controls.insert(ID_TITLE_LABEL, title_label);
     edit(hwnd, instance, ID_TITLE, "", 600, 294, 187, 26, false)?;
     let executable_label = label(
         hwnd,
@@ -460,7 +493,7 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
         hwnd,
         instance,
         ID_ADD_GAME,
-        "Add game on this PC",
+        "Add game",
         24,
         456,
         210,
@@ -527,7 +560,7 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
         hwnd,
         instance,
         ID_ENABLE,
-        "Enable hosting",
+        "Start hosting",
         463,
         615,
         145,
@@ -538,7 +571,7 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
         hwnd,
         instance,
         ID_STOP,
-        "STOP HOSTING",
+        "Stop hosting",
         616,
         615,
         145,
@@ -555,7 +588,7 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
         hwnd,
         instance,
         ID_RUN_BACKGROUND,
-        "Run Host in background",
+        "Minimize to background",
         620,
         661,
         167,
@@ -570,7 +603,7 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
     let desktop_notice = label(
         hwnd,
         instance,
-        "P2Playr shares this Windows desktop; local app use can pause remote game input.",
+        "Share while your PC is idle. Using another app pauses remote game controls.",
         24,
         738,
         763,
@@ -632,9 +665,7 @@ unsafe fn label(
     if control.is_null() {
         anyhow::bail!("Could not create a text label");
     }
-    if font_size > 0 {
-        set_font(control, scale(font_size));
-    }
+    set_font(control, scale(if font_size > 0 { font_size } else { 14 }));
     Ok(control)
 }
 
@@ -672,6 +703,7 @@ unsafe fn edit(
     if control.is_null() {
         anyhow::bail!("Could not create a text field");
     }
+    set_font(control, scale(14));
     state_mut()
         .context("Missing GUI state")?
         .controls
@@ -708,6 +740,8 @@ unsafe fn checkbox(
     if control.is_null() {
         anyhow::bail!("Could not create the offline-play confirmation");
     }
+    SetWindowTheme(control, wide("").as_ptr(), wide("").as_ptr());
+    set_font(control, scale(14));
     state_mut()
         .context("Missing GUI state")?
         .controls
@@ -758,6 +792,7 @@ unsafe fn multiline_edit(
     if control.is_null() {
         anyhow::bail!("Could not create the launch arguments field");
     }
+    set_font(control, scale(14));
     state_mut()
         .context("Missing GUI state")?
         .controls
@@ -778,10 +813,8 @@ unsafe fn button(
 ) -> Result<()> {
     let class = wide("BUTTON");
     let text = wide(text);
-    let mut style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32;
-    if default {
-        style |= BS_DEFPUSHBUTTON as u32;
-    }
+    let _ = default;
+    let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | 0x000b; // Native owner-drawn button.
     let control = CreateWindowExW(
         0,
         class.as_ptr(),
@@ -799,6 +832,7 @@ unsafe fn button(
     if control.is_null() {
         anyhow::bail!("Could not create a button");
     }
+    set_font(control, scale(14));
     state_mut()
         .context("Missing GUI state")?
         .controls
@@ -839,6 +873,7 @@ unsafe fn listbox(
     if control.is_null() {
         anyhow::bail!("Could not create a game list");
     }
+    set_font(control, scale(14));
     state_mut()
         .context("Missing GUI state")?
         .controls
@@ -851,8 +886,12 @@ unsafe fn set_font(hwnd: HWND, height: i32) {
         CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL,
     };
     const WM_SETFONT: u32 = 0x0030;
+    if let Some(font) = (*UI_FONTS).get(&height) {
+        SendMessageW(hwnd, WM_SETFONT, *font as usize, 1);
+        return;
+    }
     let font = CreateFontW(
-        height,
+        -height,
         0,
         0,
         0,
@@ -868,8 +907,39 @@ unsafe fn set_font(hwnd: HWND, height: i32) {
         wide("Segoe UI").as_ptr(),
     );
     if !font.is_null() {
+        (*UI_FONTS).insert(height, font);
         SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
     }
+}
+
+unsafe fn draw_button(lparam: LPARAM) {
+    let item = &*(lparam as *const DRAWITEMSTRUCT);
+    let disabled = item.itemState & ODS_DISABLED != 0;
+    let primary = matches!(item.CtlID as i32, ID_ENABLE | ID_ADD_GAME | ID_PAIR | ID_DASHBOARD);
+    let color = if disabled { SURFACE } else if item.itemState & ODS_SELECTED != 0 { 0x00629d80 } else if primary { ACCENT } else { SURFACE };
+    let dc = item.hDC;
+    let saved = SaveDC(dc);
+    FillRect(dc, &item.rcItem, BG_BRUSH);
+    let brush = CreateSolidBrush(color);
+    let pen = CreatePen(0, 1, color);
+    SelectObject(dc, brush);
+    SelectObject(dc, pen);
+    let r = item.rcItem;
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, scale(12), scale(12));
+    let font = SendMessageW(item.hwndItem, 0x0031, 0, 0);
+    SelectObject(dc, font as _);
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, if primary && !disabled { BG } else if disabled { 0x008d9b91 } else { INK });
+    let mut caption = vec![0u16; GetWindowTextLengthW(item.hwndItem).max(0) as usize + 1];
+    GetWindowTextW(item.hwndItem, caption.as_mut_ptr(), caption.len() as i32);
+    let mut rect = r;
+    DrawTextW(dc, caption.as_ptr(), -1, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if item.itemState & ODS_FOCUS != 0 {
+        rect.left += 4; rect.top += 4; rect.right -= 4; rect.bottom -= 4;
+        DrawFocusRect(dc, &rect);
+    }
+    RestoreDC(dc, saved);
+    DeleteObject(brush); DeleteObject(pen);
 }
 
 unsafe fn handle_command(id: i32, notification: u16) {
@@ -1012,7 +1082,19 @@ unsafe fn set_advanced_visible(visible: bool) {
 }
 
 unsafe fn reposition_advanced_layout(visible: bool) {
-    let offset = if visible { 32 } else { 0 };
+    let offset = if visible { 32 } else { -100 };
+    move_control(ID_TITLE_LABEL, if visible { 494 } else { 24 }, 298);
+    if let Some(title) = state_mut().and_then(|s| s.controls.get(&ID_TITLE).copied()) {
+        SetWindowPos(title, std::ptr::null_mut(), scale(if visible { 600 } else { 150 }), scale(294), scale(if visible { 187 } else { 450 }), scale(26), SWP_NOACTIVATE | SWP_NOZORDER);
+    }
+    for id in [ID_BROWSE, ID_CHECK_PC, ID_INSTALL_FFMPEG] {
+        if let Some(control) = state_mut().and_then(|s| s.controls.get(&id).copied()) {
+            ShowWindow(control, if visible { SW_SHOW } else { SW_HIDE });
+        }
+    }
+    if !visible {
+        move_control(ID_TEST, 24, 515);
+    }
     for (id, x, base_y) in [
         (ID_OFFLINE_CONFIRM, 24, 418),
         (ID_ADD_GAME, 24, 456),
@@ -1051,7 +1133,7 @@ unsafe fn reposition_advanced_layout(visible: bool) {
         0,
         0,
         width,
-        scale(if visible { 860 } else { 810 }),
+        scale(if visible { 860 } else { 710 }),
         SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
     );
 }
@@ -1712,6 +1794,9 @@ unsafe fn pump_completions() {
             Completion::Prerequisites(message) => set_status(&message),
             Completion::NeedVideoComponent(resume) => {
                 if let Some(state) = state_mut() {
+                    if let Some(button) = state.controls.get(&ID_INSTALL_FFMPEG) {
+                        ShowWindow(*button, SW_SHOW);
+                    }
                     if resume.is_some() {
                         state.pending_after_video_install = resume;
                     }
@@ -1850,10 +1935,7 @@ unsafe fn start_host_child() {
                     ShowWindow(*button, SW_SHOW);
                 }
             }
-            set_status(&format!(
-                "Host agent started. This PC is becoming available to players. Log: {}",
-                log_path.display()
-            ));
+            set_status("Hosting is on. Players can now use your shared games. You can minimize this window.");
         }
         Err(error) => set_status(&format!("Could not start the host agent: {error}")),
     }
