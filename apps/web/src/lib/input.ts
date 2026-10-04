@@ -1,4 +1,5 @@
 export type InputMessage =
+  | { type: "camera"; epoch: number; total_x: number; total_y: number; sequence?: number }
   | { type: "key"; code: string; down: boolean }
   | { type: "mouse"; dx: number; dy: number; buttons?: number; x?: number; y?: number; sequence?: number }
   | { type: "pointer"; dx: number; dy: number; x?: number; y?: number; sequence?: number }
@@ -13,6 +14,7 @@ export type InputMessage =
  * not release keys or buttons owned by another source.
  */
 export class InputArbiter {
+  get mouseButtons() { return [...this.mouseBySource.values()].reduce((mask, value) => mask | value, 0); }
   private keys = new Map<string, Set<string>>();
   private keysBySource = new Map<string, Set<string>>();
   private mouseBySource = new Map<string, number>();

@@ -17,7 +17,7 @@ export class RelayInputBudget {
       && Math.abs(payload.dx) <= 1000 && Math.abs(payload.dy) <= 1000 && (payload.dx !== 0 || payload.dy !== 0)) {
       return ++this.motion > 600 ? "close" : "allow";
     }
-    if (payload.type === "pointer" || payload.type === "gamepad") return ++this.state > 90 ? "drop" : "allow";
+    if (payload.type === "pointer" || payload.type === "gamepad" || payload.type === "camera") return ++this.state > 90 ? "drop" : "allow";
     return ++this.transitions > 120 ? "close" : "allow";
   }
 }

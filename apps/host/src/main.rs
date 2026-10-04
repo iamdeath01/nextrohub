@@ -5,6 +5,8 @@ mod app;
 #[cfg(windows)]
 mod audio;
 #[cfg(windows)]
+mod camera_motion;
+#[cfg(windows)]
 mod config;
 #[cfg(windows)]
 mod desktop;

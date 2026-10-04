@@ -182,6 +182,12 @@ the video encoder at a keyframe; audio and input stay connected.
 In Touch settings, Custom buttons adds labeled keyboard or left/right/middle
 mouse actions. A new button opens placement mode immediately: drag it and press
 Done, or use its saved position sliders. Each game remembers its own layout.
+Every gameplay button can be moved and resized independently. Hold Fire and
+slide the same finger to turn while shooting. Aim can be held or toggled; normal
+look speed, aiming speed, vertical speed, movement dead zone and sprint are
+adjustable. Camera mode never turns a stationary screen tap into a shot.
+Updated direct WebRTC sessions send cumulative camera motion independently of
+reliable key/button edges, with a reliable final motion total for loss recovery.
 The game still uses the active Windows desktop. Independent local work while
 someone plays needs a separate gaming computer or a supported isolated gaming
 session with its own graphics and input; hiding the Host app does not create it.

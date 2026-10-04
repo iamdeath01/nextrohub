@@ -530,7 +530,7 @@ impl RtcSession {
                                 if let Some(id) = value.get("id").and_then(Value::as_u64) {
                                     let _ = reply_channel
                                         .send_text(format!(
-                                            "{{\"type\":\"probe_ack\",\"id\":{id}}}"
+                                            "{{\"type\":\"probe_ack\",\"id\":{id},\"cameraCumulative\":true}}"
                                         ))
                                         .await;
                                 }
@@ -541,7 +541,7 @@ impl RtcSession {
                             if label == "state"
                                 && !matches!(
                                     &event,
-                                    InputEvent::Pointer { .. } | InputEvent::Gamepad { .. }
+                                    InputEvent::Pointer { .. } | InputEvent::Camera { .. } | InputEvent::Gamepad { .. }
                                 )
                             {
                                 return;

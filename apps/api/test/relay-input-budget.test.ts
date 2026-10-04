@@ -23,3 +23,10 @@ test("relay motion, replaceable state and reliable transitions remain bounded", 
   for (let i = 0; i < 120; i++) assert.equal(malformed.accept({ type: "mouse", dx: Infinity, dy: 0 }, 100), "allow");
   assert.equal(malformed.accept({ type: "mouse", dx: Infinity, dy: 0 }, 100), "close", "invalid deltas cannot use the larger motion allowance");
 });
+
+test("cumulative camera state cannot consume reliable button allowance", () => {
+  const budget = new RelayInputBudget();
+  for(let i=0;i<90;i++) assert.equal(budget.accept({type:"camera",epoch:0,total_x:i,total_y:0,sequence:i},100),"allow");
+  assert.equal(budget.accept({type:"camera",epoch:0,total_x:91,total_y:0,sequence:91},100),"drop");
+  assert.equal(budget.accept({type:"mouse",dx:0,dy:0,buttons:0},100),"allow");
+});

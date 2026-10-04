@@ -29,9 +29,9 @@ test("cursor mode retains drag and tap semantics without relative aiming", () =>
 
 test("a stationary long look touch never becomes an accidental shot", () => {
   const gesture = startScreenGesture(3, 100, 100, "look", 500);
-  assert.equal(shouldTapScreen(gesture, 600), true);
+  assert.equal(shouldTapScreen(gesture, 600), false);
   assert.equal(shouldTapScreen(gesture, 950), false);
-  assert.equal(screenGestureMovement(gesture, 101, 101, 1.8, 700).pointer, null);
+  assert.ok(screenGestureMovement(gesture, 101, 101, 1.8, 700).pointer.dx > 0);
 });
 
 test("maximum sensitivity preserves displacement across valid Host packets", () => {

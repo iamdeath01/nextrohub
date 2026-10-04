@@ -115,7 +115,7 @@ test("per-button colours survive reload without allowing invalid styles or chang
     RT: "#ff7777", LT: "#64B5FF", leftStick: "#69dd9a", "custom-use": "#b497ff", A: "url(evil)", B: "red", "unknown": "#ffffff" } });
   const reloaded = normalizeTouchSettings("RE9", JSON.parse(JSON.stringify(saved)));
   assert.deepEqual(reloaded.buttonColors, { RT: "#ff7777", LT: "#64b5ff", leftStick: "#69dd9a", "custom-use": "#b497ff" });
-  assert.deepEqual(reloaded.customButtons, [custom]);
+  assert.deepEqual(reloaded.customButtons, [{ ...custom, behavior: "hold", dragLook: false, size: 100 }]);
   assert.equal(reloaded.bindings.RT, "MouseLeft");
   assert.deepEqual(normalizeTouchSettings("RE9", {}).buttonColors, {});
 });

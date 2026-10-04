@@ -26,7 +26,7 @@ export function screenGestureMovement(gesture: ScreenGesture, x: number, y: numb
   const dx = (x - gesture.x) * gain * scale;
   const dy = (y - gesture.y) * gain * scale;
   const moved = gesture.moved || Math.hypot(x - gesture.startX, y - gesture.startY) > 6;
-  return { gesture: { ...gesture, x, y, moved }, pointer: gesture.mode === "look" && moved ? { type: "pointer" as const, dx, dy } : null };
+  return { gesture: { ...gesture, x, y, moved }, pointer: gesture.mode === "look" && (dx !== 0 || dy !== 0) ? { type: "pointer" as const, dx, dy } : null };
 }
 
 /** Relative movement is displacement, not a replaceable cursor snapshot.
@@ -67,7 +67,7 @@ export class RelativeMotionQueue {
 }
 
 export function shouldTapScreen(gesture: ScreenGesture, at: number) {
-  return !gesture.moved && !gesture.holding && (gesture.mode === "cursor" || at - gesture.startedAt < 450);
+  return gesture.mode === "cursor" && !gesture.moved && !gesture.holding;
 }
 
 export function boundedRelativePointer(dx: number, dy: number) {

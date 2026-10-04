@@ -15,6 +15,7 @@ import { sessionEndMessage } from "@/lib/sessionEndMessage";
 import { togglePlayerFullscreen } from "@/lib/playerFullscreen";
 import { recoverRelayPlayback, receiverBufferTarget } from "@/lib/livePlayback";
 import { streamQualityFeedback, readStreamQualityPreference, streamQualityLabel, type StreamQualityPreference } from "@/lib/streamQuality";
+import { CumulativeCamera } from "@/lib/cumulativeCamera";
 
 type Signal = { type: string; sessionId: string; id?: number; payload?: Record<string, unknown> };
 export type PlayMode = "phone" | "pc";
@@ -121,7 +122,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   const [gamepadName, setGamepadName] = useState("");
   const [touchShown, setTouchShown] = useState(playMode === "phone");
   const [tapAction, setTapAction] = useState("MouseLeft");
-  const [screenSettings, setScreenSettings] = useState<Pick<TouchSettings, "screenMode" | "sensitivity">>({ screenMode: "look", sensitivity: 18 });
+  const [screenSettings, setScreenSettings] = useState<Pick<TouchSettings, "screenMode" | "sensitivity" | "aimSensitivity" | "verticalSensitivity">>({ screenMode: "look", sensitivity: 18, aimSensitivity: 0.55, verticalSensitivity: 1 });
   const screenSettingsRef = useRef(screenSettings);
   const [videoFit, setVideoFitState] = useState<VideoFit>("contain");
   const [displayInfo, setDisplayInfo] = useState<DisplayInfo | null>(null);
@@ -152,6 +153,11 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   const stateSequence = useRef(0);
   const pendingPointer = useRef<Extract<InputMessage, { type: "pointer" }> | null>(null);
   const relativeMotion = useRef(new RelativeMotionQueue());
+  const cumulativeCamera = useRef(new CumulativeCamera());
+  const cameraSupported = useRef(false);
+  const cameraTimer = useRef<number | null>(null);
+  const cameraTailTimer = useRef<number | null>(null);
+  const lastCameraFlush = useRef(0);
   const lastMotionFlush = useRef(0);
   const pointerFrame = useRef<number | null>(null);
   const videoGeometryRef = useRef<VideoGeometry | null>(null);
@@ -389,6 +395,27 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
       // one delta with the next loses distance, unlike absolute cursor state.
     };
     for (const nextMessage of outgoing) {
+      if (nextMessage.type === "pointer" && nextMessage.x === undefined && nextMessage.y === undefined && cameraSupported.current && stateChannel?.readyState === "open") {
+        cumulativeCamera.current.add(nextMessage.dx, nextMessage.dy);
+        const flushCamera = () => {
+          cameraTimer.current = null;
+          if (stateChannel.readyState !== "open" || stateChannel.bufferedAmount > 4_000) return;
+          lastCameraFlush.current = performance.now();
+          stateChannel.send(JSON.stringify({ ...cumulativeCamera.current.snapshot(), sequence: (stateSequence.current = (stateSequence.current + 1) >>> 0) }));
+        };
+        if (performance.now() - lastCameraFlush.current >= 8) {
+          if (cameraTimer.current !== null) window.clearTimeout(cameraTimer.current);
+          flushCamera();
+        } else if (cameraTimer.current === null) cameraTimer.current = window.setTimeout(flushCamera, 8);
+        // A reliable final total recovers a lost last packet, independently of
+        // subsequent fast-path motion. Sequence checks prevent stale replay.
+        if (cameraTailTimer.current !== null) window.clearTimeout(cameraTailTimer.current);
+        cameraTailTimer.current = window.setTimeout(() => {
+          cameraTailTimer.current = null;
+          if (channel?.readyState === "open") writeReliable({ ...cumulativeCamera.current.snapshot(), sequence: (stateSequence.current = (stateSequence.current + 1) >>> 0) });
+        }, 50);
+        continue;
+      }
       if (nextMessage.type === "pointer") {
         pendingPointer.current = nextMessage.x !== undefined && nextMessage.y !== undefined
           ? nextMessage
@@ -442,6 +469,10 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
   }, [initialSession.id]);
 
   const releaseAllInputs = useCallback(() => {
+    if (cameraTimer.current !== null) window.clearTimeout(cameraTimer.current);
+    if (cameraTailTimer.current !== null) window.clearTimeout(cameraTailTimer.current);
+    cameraTimer.current = cameraTailTimer.current = null;
+    cumulativeCamera.current.reset();
     if (touchHoldTimer.current !== null) window.clearTimeout(touchHoldTimer.current);
     if (touchReleaseTimer.current !== null) window.clearTimeout(touchReleaseTimer.current);
     touchHoldTimer.current = null;
@@ -460,7 +491,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
     sendInput({type: "release_all", sequence: (stateSequence.current = (stateSequence.current + 1) >>> 0)}, "system", true);
   }, [sendInput]);
 
-  const changeScreenSettings = useCallback((next: Pick<TouchSettings, "screenMode" | "sensitivity">) => {
+  const changeScreenSettings = useCallback((next: Pick<TouchSettings, "screenMode" | "sensitivity" | "aimSensitivity" | "verticalSensitivity">) => {
     if (next.screenMode !== screenSettingsRef.current.screenMode) releaseAllInputs();
     screenSettingsRef.current = next;
     setScreenSettings(next);
@@ -510,6 +541,7 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
 
   useEffect(() => {
     let alive = true;
+    cameraSupported.current = false;
     let transportType: "webrtc" | "relay" | null = null;
     let cleanupRelayMedia: (() => void) | null = null;
     let playbackCheck: number | null = null;
@@ -856,13 +888,17 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         };
         input.onmessage = event => {
           try {
-            const message = JSON.parse(String(event.data)) as { type?: string; id?: number; bitrateMbps?: number; adaptive?: boolean; reason?: string };
+            const message = JSON.parse(String(event.data)) as { type?: string; id?: number; bitrateMbps?: number; adaptive?: boolean; reason?: string; cameraCumulative?: boolean };
             if (message.type === "quality_status" && typeof message.bitrateMbps === "number" && Number.isFinite(message.bitrateMbps) && message.bitrateMbps > 0 && message.bitrateMbps <= 16) {
               setEncoderQuality({ bitrateMbps: message.bitrateMbps, adaptive: message.adaptive === true, reason: typeof message.reason === "string" ? message.reason.slice(0,160) : "Automatic quality" });
               return;
             }
             if (message.type === "input_overflow") { warnInputOverflow(); return; }
             if (message.type !== "probe_ack" || typeof message.id !== "number") return;
+            if (message.cameraCumulative === true && !cameraSupported.current) {
+              cameraSupported.current = true;
+              relativeMotion.current.clear();
+            }
             const sentAt = pendingProbes.current.get(message.id);
             if (sentAt === undefined) return;
             pendingProbes.current.delete(message.id);
@@ -1505,14 +1541,14 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
         onPointerMove={event => { const gesture = touchGesture.current;
           if (playMode === "phone" && gesture?.id === event.pointerId) {
             event.preventDefault();
-            const movement = screenGestureMovement(gesture, event.clientX, event.clientY, screenLookGain(screenSettingsRef.current.sensitivity), videoGeometryRef.current?.controls.width ?? 0);
+            const movement = screenGestureMovement(gesture, event.clientX, event.clientY, screenLookGain(screenSettingsRef.current.sensitivity) * ((inputArbiterRef.current.mouseButtons & 2) ? screenSettingsRef.current.aimSensitivity : 1), videoGeometryRef.current?.controls.width ?? 0);
             if (!movement) return;
             touchGesture.current = movement.gesture;
             if (movement.gesture.moved) {
               if (touchHoldTimer.current !== null) window.clearTimeout(touchHoldTimer.current);
               touchHoldTimer.current = null;
             }
-            if (movement.pointer) sendInput(movement.pointer, "touch-action");
+            if (movement.pointer) sendInput({ ...movement.pointer, dy: movement.pointer.dy * screenSettingsRef.current.verticalSensitivity }, "touch-action");
             else if (gesture.mode === "cursor") {
               const point = pointAt(event.clientX, event.clientY);
               if (point) sendInput({ type: "pointer", dx: 0, dy: 0, ...point }, "touch-action");
@@ -1530,8 +1566,8 @@ export function PlayerStage({ session: initialSession, gameTitle, playMode, pers
             touchGesture.current = null;
             // The browser may deliver the final sample only in pointer-up.
             // Never map that finger position to a PC cursor in Camera mode.
-            const finalMovement = screenGestureMovement(gesture, event.clientX, event.clientY, screenLookGain(screenSettingsRef.current.sensitivity), videoGeometryRef.current?.controls.width ?? 0);
-            if (finalMovement?.pointer) sendInput(finalMovement.pointer, "touch-action");
+            const finalMovement = screenGestureMovement(gesture, event.clientX, event.clientY, screenLookGain(screenSettingsRef.current.sensitivity) * ((inputArbiterRef.current.mouseButtons & 2) ? screenSettingsRef.current.aimSensitivity : 1), videoGeometryRef.current?.controls.width ?? 0);
+            if (finalMovement?.pointer) sendInput({ ...finalMovement.pointer, dy: finalMovement.pointer.dy * screenSettingsRef.current.verticalSensitivity }, "touch-action");
             const completedGesture = finalMovement?.gesture ?? gesture;
             if (gesture.holding) releaseTapAction();
             else if (shouldTapScreen(completedGesture, performance.now())) {

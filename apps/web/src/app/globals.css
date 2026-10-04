@@ -148,6 +148,8 @@ body.player-open{overflow:hidden}.player-shell{position:fixed;z-index:70;inset:0
 .virtual-gamepad.is-editing{pointer-events:auto}
 .pad-settings-bar button.pad-screen-toggle{width:auto;min-width:54px;padding:0 9px;font-size:10px;font-weight:850}
 .pad-settings-panel{touch-action:pan-y}
+.pad-settings-panel input:not([type=range]):not([type=checkbox]),.pad-settings-panel select,.pad-settings-panel textarea{font-size:16px!important}
+.pad-settings-panel{overscroll-behavior:contain;max-width:calc(100vw - 24px)}
 .pad-settings-panel input,.pad-settings-panel select,.pad-settings-panel textarea,.pad-settings-panel [contenteditable="true"]{user-select:text!important;-webkit-user-select:text!important;-webkit-touch-callout:default!important}
 .pad-screen-settings{margin:9px 0 12px;padding:9px;border:1px solid #536c57;border-radius:8px;background:#101a14}
 .pad-screen-settings>label{margin-top:7px!important}

@@ -688,7 +688,11 @@ fn spawn_video_encoder(config: &VideoEncoderConfig, bitrate_mbps: u32) -> Result
             "-c:v",
             "h264_nvenc",
             "-preset",
-            "p3",
+            "p4",
+            // Quarter-resolution first pass distributes the current frame's
+            // bit budget more accurately. No future-frame lookahead/B frames.
+            "-multipass",
+            "qres",
             "-tune",
             "ull",
             "-profile:v",

@@ -20,14 +20,17 @@ export type QuickButton = "A" | "B" | "X" | "Y";
 export type TouchControlGroupId = "leftStick" | "rightStick" | "dpad" | "face" | "leftShoulder" | "rightShoulder" | "system" | "touchpad";
 export type TouchPosition = { x: number; y: number };
 export type TouchLayout = Record<TouchControlGroupId, TouchPosition>;
-export type CustomTouchButton = { id: string; label: string; action: Binding; position: TouchPosition };
+export type ButtonBehavior = "hold" | "toggle";
+export type CustomTouchButton = { id: string; label: string; action: Binding; position: TouchPosition; behavior?: ButtonBehavior; dragLook?: boolean; size?: number };
 export const colorControlIds = [...Object.keys(buttonIndex), "leftStick", "rightStick", "mouseLeft", "mouseRight"] as const;
 export const buttonColorPresets = [["", "Default"], ["#64b5ff", "Blue"], ["#69dd9a", "Green"], ["#b497ff", "Purple"], ["#ff96ce", "Pink"], ["#ff7777", "Red"], ["#ffb264", "Orange"], ["#ffe075", "Yellow"], ["#ffffff", "White"]] as const;
 export const maxLookSensitivity = 2000;
 export type TouchSettings = { size: number; opacity: number; layout: TouchLayout; mode: TouchMode;
   screenMode: ScreenMode; showLookJoystick: boolean; rightStickMode: RightStickMode; sensitivity: number; bindings: TouchBindings; showExtra: boolean;
+  aimSensitivity: number; verticalSensitivity: number; deadZone: number; floatingStick: boolean; sprintBinding: string;
+  buttonPositions: Record<string, TouchPosition>; buttonSizes: Record<string, number>; aimBehavior: ButtonBehavior;
   quickButtons: QuickButton[]; customButtons: CustomTouchButton[]; buttonColors: Record<string, string> };
-export type ScreenTouchSettings = Pick<TouchSettings, "screenMode" | "sensitivity">;
+export type ScreenTouchSettings = Pick<TouchSettings, "screenMode" | "sensitivity" | "aimSensitivity" | "verticalSensitivity">;
 
 export const maxCustomTouchButtons = 6;
 export const maxCustomTouchButtonLabelLength = 12;
@@ -96,7 +99,9 @@ export function normalizeCustomButtons(saved: unknown): CustomTouchButton[] {
     const action = typeof item.action === "string" ? item.action : "";
     if (!/^[a-zA-Z0-9_-]{1,50}$/.test(id) || ids.has(id) || !label || !validCustomActions.has(action)) continue;
     ids.add(id);
-    result.push({ id, label, action, position: normalizedPosition(item.position, defaultCustomButtonPosition(result.length)) });
+    result.push({ id, label, action, position: normalizedPosition(item.position, defaultCustomButtonPosition(result.length)),
+      behavior: item.behavior === "toggle" ? "toggle" : "hold", dragLook: typeof item.dragLook === "boolean" ? item.dragLook : action === "MouseLeft" || action === "MouseRight",
+      size: normalizedNumber(item.size, 65, 180, 100) });
   }
   return result;
 }
@@ -111,6 +116,14 @@ export function defaultTouchSettings(gameTitle: string): TouchSettings {
     showLookJoystick: false,
     rightStickMode: "mouse",
     sensitivity: 18,
+    aimSensitivity: 0.55,
+    verticalSensitivity: 1,
+    deadZone: 0.2,
+    floatingStick: true,
+    sprintBinding: "None",
+    aimBehavior: "toggle",
+    buttonPositions: {},
+    buttonSizes: {},
     bindings: defaultBindings(gameTitle),
     showExtra: false,
     quickButtons: defaultQuickButtons(gameTitle),
@@ -146,6 +159,16 @@ export function normalizeTouchSettings(gameTitle: string, saved: unknown): Touch
     showLookJoystick: saved.showLookJoystick === true,
     rightStickMode: saved.rightStickMode === "keys" ? "keys" : "mouse",
     sensitivity: normalizedNumber(saved.sensitivity, 1, maxLookSensitivity, base.sensitivity),
+    aimSensitivity: normalizedNumber(saved.aimSensitivity, 0.05, 2, base.aimSensitivity),
+    verticalSensitivity: normalizedNumber(saved.verticalSensitivity, 0.1, 3, base.verticalSensitivity),
+    deadZone: normalizedNumber(saved.deadZone, 0.05, 0.6, base.deadZone),
+    floatingStick: saved.floatingStick !== false,
+    sprintBinding: typeof saved.sprintBinding === "string" && validBindings.has(saved.sprintBinding) ? saved.sprintBinding : "None",
+    aimBehavior: saved.aimBehavior === "hold" ? "hold" : "toggle",
+    buttonPositions: Object.fromEntries(Object.keys(buttonIndex).filter(id => isRecord(saved.buttonPositions) && id in saved.buttonPositions)
+      .map(id => [id, normalizedPosition((saved.buttonPositions as Record<string, unknown>)[id], defaultButtonPosition(id, normalizedLayout(saved.layout, base.layout)))])),
+    buttonSizes: Object.fromEntries(colorControlIds.filter(id => isRecord(saved.buttonSizes) && id in saved.buttonSizes)
+      .map(id => [id, normalizedNumber((saved.buttonSizes as Record<string, unknown>)[id], 65, 180, 100)])),
     bindings: normalizedBindings(gameTitle, saved.bindings),
     showExtra: saved.showExtra === true,
     quickButtons: savedQuickButtons
@@ -171,6 +194,14 @@ export function touchSettingsForSession(gameTitle: string, saved: unknown): Touc
 export function screenLookGain(sensitivity: number): number {
   const normalized = Number.isFinite(sensitivity) ? Math.max(1, Math.min(maxLookSensitivity, sensitivity)) : 18;
   return normalized / 10;
+}
+
+/** Migrate old clusters to individual controls while retaining saved layouts. */
+export function defaultButtonPosition(id: string, layout: TouchLayout): TouchPosition {
+  if (id === "LT" || id === "LB") return { x: layout.leftShoulder.x, y: layout.leftShoulder.y + (id === "LB" ? 13 : 0) };
+  if (id === "RT" || id === "RB") return { x: layout.rightShoulder.x, y: layout.rightShoulder.y + (id === "RB" ? 13 : 0) };
+  const index = Math.max(0, ["Y", "X", "B", "A"].indexOf(id));
+  return normalizedPosition({ x: layout.face.x + (index % 2) * 9 - 4, y: layout.face.y + Math.floor(index / 2) * 16 - 8 }, layout.face);
 }
 
 export function defaultBindings(gameTitle: string): TouchBindings {
@@ -210,15 +241,16 @@ export function normalizedBindings(gameTitle: string, saved: unknown): TouchBind
 export function mappedInput(
   axes: readonly number[], buttons: readonly number[], bindings: TouchBindings,
   rightStickMode: RightStickMode,
+  deadZone = 0.35,
 ): { keys: Set<string>; mouseButtons: number } {
   const active = new Set<ControlId>();
   for (const [id, index] of Object.entries(buttonIndex) as [keyof typeof buttonIndex, number][]) {
     if ((buttons[index] || 0) > 0.5) active.add(id);
   }
-  if ((axes[0] || 0) < -0.35) active.add("leftLeft");
-  if ((axes[0] || 0) > 0.35) active.add("leftRight");
-  if ((axes[1] || 0) < -0.35) active.add("leftUp");
-  if ((axes[1] || 0) > 0.35) active.add("leftDown");
+  if ((axes[0] || 0) < -deadZone) active.add("leftLeft");
+  if ((axes[0] || 0) > deadZone) active.add("leftRight");
+  if ((axes[1] || 0) < -deadZone) active.add("leftUp");
+  if ((axes[1] || 0) > deadZone) active.add("leftDown");
   if (rightStickMode === "keys") {
     if ((axes[2] || 0) < -0.35) active.add("rightLeft");
     if ((axes[2] || 0) > 0.35) active.add("rightRight");

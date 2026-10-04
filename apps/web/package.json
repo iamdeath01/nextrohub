@@ -8,18 +8,20 @@
     "build": "next build",
     "start": "next start --hostname 0.0.0.0",
     "typecheck": "next typegen && tsc --noEmit",
-    "test": "node --test src/lib/input.test.mjs src/lib/screenGesture.test.mjs src/lib/videoGeometry.test.mjs src/lib/fmp4.test.mjs src/lib/accountState.test.mjs src/lib/authMutations.test.mjs src/lib/checkoutOptions.test.mjs src/lib/inviteCode.test.mjs src/lib/hostPairing.test.mjs src/lib/sessionTimer.test.mjs src/lib/sessionEndMessage.test.mjs src/lib/hostFirstTimeFlow.test.mjs src/lib/library.test.mjs src/lib/gameAccess.test.mjs src/lib/playerFullscreen.test.mjs src/lib/livePlayback.test.mjs src/lib/streamQuality.test.mjs"
+    "test": "node --test src/lib/touchCombat.test.mjs src/lib/input.test.mjs src/lib/screenGesture.test.mjs src/lib/videoGeometry.test.mjs src/lib/fmp4.test.mjs src/lib/accountState.test.mjs src/lib/authMutations.test.mjs src/lib/checkoutOptions.test.mjs src/lib/inviteCode.test.mjs src/lib/hostPairing.test.mjs src/lib/sessionTimer.test.mjs src/lib/sessionEndMessage.test.mjs src/lib/hostFirstTimeFlow.test.mjs src/lib/library.test.mjs src/lib/gameAccess.test.mjs src/lib/playerFullscreen.test.mjs src/lib/livePlayback.test.mjs src/lib/streamQuality.test.mjs"
   },
   "dependencies": {
+    "lucide-react": "^0.468.0",
     "next": "^15.5.0",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0",
-    "lucide-react": "^0.468.0"
+    "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "@types/jsdom": "^30.0.0",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
+    "jsdom": "^30.1.1",
     "typescript": "^5.7.0"
   }
 }

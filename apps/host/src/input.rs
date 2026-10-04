@@ -30,6 +30,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputEvent {
+    Camera {
+        epoch: u32,
+        total_x: f64,
+        total_y: f64,
+        sequence: Option<u32>,
+    },
     Key {
         code: String,
         down: bool,
@@ -83,6 +89,7 @@ pub enum InputQueueResult {
 
 #[derive(Clone)]
 pub struct InputQueue {
+    wake_thread: Arc<Mutex<Option<std::thread::Thread>>>,
     sender: SyncSender<InputCommand>,
     replaceable: Arc<Mutex<ReplaceableInputs>>,
     enqueue_gate: Arc<Mutex<()>>,
@@ -92,18 +99,22 @@ pub struct InputQueue {
 }
 
 impl InputQueue {
+    fn wake(&self) {
+        if let Some(thread) = self.wake_thread.lock().unwrap_or_else(|p| p.into_inner()).as_ref() { thread.unpark(); }
+    }
     pub fn enqueue(&self, event: InputEvent) -> InputQueueResult {
         let _gate = self
             .enqueue_gate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match event {
-            event @ (InputEvent::Pointer { .. } | InputEvent::Gamepad { .. }) => {
+            event @ (InputEvent::Pointer { .. } | InputEvent::Camera { .. } | InputEvent::Gamepad { .. }) => {
                 let replacement = self
                     .replaceable
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .replace(event);
+                self.wake();
                 if replacement.is_err() || replacement == Ok(true) {
                     self.dropped_state.fetch_add(1, Ordering::Relaxed);
                     InputQueueResult::DroppedState
@@ -125,7 +136,7 @@ impl InputQueue {
     }
 
     fn send_transition(&self, event: InputEvent) -> InputQueueResult {
-        match self.sender.try_send(InputCommand::Event(event)) {
+        let result = match self.sender.try_send(InputCommand::Event(event)) {
             Ok(()) => InputQueueResult::Queued,
             Err(TrySendError::Full(_)) => {
                 self.dropped_transitions.fetch_add(1, Ordering::Relaxed);
@@ -133,7 +144,9 @@ impl InputQueue {
                 InputQueueResult::DroppedTransition
             }
             Err(TrySendError::Disconnected(_)) => InputQueueResult::Disconnected,
-        }
+        };
+        self.wake();
+        result
     }
 
     fn clear_replaceable(&self) {
@@ -145,6 +158,18 @@ impl InputQueue {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+    }
+
+    fn absorb_unfocused_motion(&self, state: &mut InputState) {
+        let _gate = self.enqueue_gate.lock().unwrap_or_else(|p| p.into_inner());
+        let events = self.replaceable.lock().unwrap_or_else(|p| p.into_inner()).take();
+        for event in events {
+            if let InputEvent::Camera { epoch, total_x, total_y, sequence } = event {
+                if accept_sequence(&mut state.pointer_sequence, sequence) {
+                    state.camera.consume(epoch,total_x,total_y);
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -189,7 +214,7 @@ struct ReplaceableInputs {
 impl ReplaceableInputs {
     fn replace(&mut self, event: InputEvent) -> Result<bool, ()> {
         match event {
-            event @ InputEvent::Pointer { sequence, .. } => {
+            event @ (InputEvent::Pointer { sequence, .. } | InputEvent::Camera { sequence, .. }) => {
                 if !accept_sequence(&mut self.pointer_sequence, sequence) {
                     return Err(());
                 }
@@ -243,7 +268,7 @@ impl ReplaceableInputs {
 
 fn event_sequence(event: &InputEvent) -> Option<u32> {
     match event {
-        InputEvent::Pointer { sequence, .. } | InputEvent::Gamepad { sequence, .. } => *sequence,
+        InputEvent::Pointer { sequence, .. } | InputEvent::Camera { sequence, .. } | InputEvent::Gamepad { sequence, .. } => *sequence,
         _ => None,
     }
 }
@@ -299,6 +324,7 @@ impl InputWorker {
         let release_requested = Arc::new(AtomicBool::new(false));
         let release_flag = release_requested.clone();
         let queue = InputQueue {
+            wake_thread: Arc::new(Mutex::new(None)),
             sender: sender.clone(),
             replaceable: Arc::new(Mutex::new(ReplaceableInputs::default())),
             enqueue_gate: Arc::new(Mutex::new(())),
@@ -311,6 +337,7 @@ impl InputWorker {
         let thread = std::thread::Builder::new()
             .name("p2play-scoped-input".into())
             .spawn(move || {
+                *worker_queue.wake_thread.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::thread::current());
                 let hwnd = hwnd_id as HWND;
                 let mut state = InputState::new(pid, hwnd);
                 let mut warned_unfocused = false;
@@ -357,7 +384,7 @@ impl InputWorker {
                     }
                     if !foreground_is_game(pid) {
                         state.release_controls();
-                        worker_queue.clear_replaceable();
+                        worker_queue.absorb_unfocused_motion(&mut state);
                         match receiver.recv_timeout(Duration::from_millis(8)) {
                             Ok(InputCommand::Shutdown) => break,
                             Ok(InputCommand::Event(_)) => {
@@ -399,12 +426,10 @@ impl InputWorker {
                     // state already waiting in a replaceable slot.
                     worker_queue.apply_replaceable(&mut state);
                     if !got_transition {
-                        match receiver.recv_timeout(Duration::from_millis(8)) {
-                            Ok(InputCommand::Shutdown) => break,
-                            Ok(InputCommand::Event(event)) => state.apply(event),
-                            Err(mpsc::RecvTimeoutError::Timeout) => {},
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        }
+                        // A queued transition or replaceable camera snapshot
+                        // wakes us immediately. The timeout only runs the focus
+                        // watchdog when idle; no busy polling is necessary.
+                        std::thread::park_timeout(Duration::from_millis(8));
                     }
                 }
                 state.release_all();
@@ -493,6 +518,7 @@ impl Drop for InputWorker {
 }
 
 struct InputState {
+    camera: crate::camera_motion::CameraMotion,
     pid: u32,
     hwnd: HWND,
     mouse_buttons: u8,
@@ -518,6 +544,7 @@ impl InputState {
         }
         Self {
             pid,
+            camera: crate::camera_motion::CameraMotion::default(),
             hwnd,
             mouse_buttons: 0,
             pointer_buttons: 0,
@@ -532,6 +559,16 @@ impl InputState {
 
     fn apply(&mut self, event: InputEvent) {
         match event {
+            InputEvent::Camera { epoch, total_x, total_y, sequence } => {
+                if sequence.is_none() || !accept_sequence(&mut self.pointer_sequence, sequence) { return; }
+                if let Some((dx,dy)) = self.camera.consume(epoch,total_x,total_y) {
+                    // Consume totals even when focus is elsewhere: never replay
+                    // motion the player made while input was suspended.
+                    if foreground_is_game(self.pid) && (dx != 0 || dy != 0) {
+                        self.send_mouse(dx,dy,MOUSEEVENTF_MOVE);
+                    }
+                }
+            }
             InputEvent::Key { code, down } => {
                 if let Some(vk) = virtual_key(&code) {
                     self.key(vk, down);
@@ -911,6 +948,7 @@ mod tests {
 
     fn queue(sender: SyncSender<InputCommand>) -> InputQueue {
         InputQueue {
+            wake_thread: Arc::new(Mutex::new(None)),
             sender,
             replaceable: Arc::new(Mutex::new(ReplaceableInputs::default())),
             enqueue_gate: Arc::new(Mutex::new(())),
@@ -1011,6 +1049,25 @@ mod tests {
             matches!(&latest[1], InputEvent::Gamepad { axes, sequence: Some(9999), .. } if axes[0] == 9999.0)
         );
         assert!(queue.take_replaceable().is_empty());
+    }
+
+    #[test]
+    fn cumulative_camera_coalesces_without_consuming_button_queue_and_respects_release() {
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let q = queue(sender);
+        for seq in 1..=100 {
+            q.enqueue(InputEvent::Camera { epoch: 0, total_x: seq as f64 * 2.0, total_y: 0.0, sequence: Some(seq) });
+        }
+        assert!(receiver.try_recv().is_err(), "state motion must not queue reliable transitions");
+        let events=q.take_replaceable();
+        assert!(matches!(&events[..], [InputEvent::Camera { total_x: 200.0, sequence: Some(100), .. }]));
+        assert_eq!(q.enqueue(InputEvent::Camera { epoch:0,total_x:10.0,total_y:0.0,sequence:Some(99) }),InputQueueResult::DroppedState);
+        q.enqueue(InputEvent::ReleaseAll { sequence: Some(101) });
+        q.enqueue(InputEvent::Camera { epoch:0,total_x:202.0,total_y:0.0,sequence:Some(100) });
+        assert!(q.take_replaceable().is_empty());
+        assert!(matches!(receiver.try_recv().unwrap(), InputCommand::Event(InputEvent::ReleaseAll { sequence:Some(101) })));
+        q.enqueue(InputEvent::Camera { epoch:1,total_x:3.0,total_y:0.0,sequence:Some(102) });
+        assert!(matches!(&q.take_replaceable()[..],[InputEvent::Camera { epoch:1,total_x:3.0,.. }]));
     }
 
     #[test]
