@@ -214,8 +214,8 @@ integration("coin grants, transfers, reservation spending and usage settlement a
     assert.equal((await app.inject({ method: "GET", url: "/coins/wallet", headers: playerCookie })).json().balanceCoinUnits, 11_500,
       "the fixed 500-unit quote is held as soon as coin payment is confirmed");
     const activePaidCatalog = await app.inject({ method: "GET", url: "/games" });
-    const activePaidGame = activePaidCatalog.json().games.find((item: any) => item.id === gameId);
-    assert.equal(activePaidGame.demandReservations15m, 1, "an active paid coin reservation counts as demand");
+    assert.ok(!activePaidCatalog.json().games.some((item: any) => item.id === gameId),
+      "a title with only one host disappears from the live catalog while that host is occupied");
     const replay = await app.inject({ method: "POST", url: `/sessions/${sessionId}/payment/coins`, headers: playerCookie, payload: {} });
     assert.equal(replay.statusCode, 200, replay.body);
     const insufficient = await app.inject({ method: "POST", url: "/coins/transfer", headers: playerCookie,

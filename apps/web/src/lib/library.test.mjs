@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mergeLibraryGames } from "./library.ts";
+import { mergeLibraryGames, selectLibraryViews } from "./library.ts";
 
 const game = (id, title, overrides = {}) => ({
   id,
@@ -56,4 +56,25 @@ test("online, unknown, and hidden games are excluded", () => {
   ];
 
   assert.deepEqual(mergeLibraryGames(publicGames, personalGames, true).map(item => item.id), ["offline", "private-offline"]);
+});
+
+test("published personal games cannot resurrect an offline community listing", () => {
+  const personalGames = [game("old", "Old listing", { personalOnly: true, communityPublished: true, availableHosts: 2 })];
+  const views = selectLibraryViews([], personalGames, true);
+  assert.deepEqual(views.communityGames, []);
+  assert.deepEqual(views.accountGames.map(item => item.id), ["old"]);
+  assert.deepEqual(selectLibraryViews([], personalGames, false).accountGames, []);
+});
+
+test("only currently ready public games appear to all accounts and in quick play", () => {
+  const publicGames = [game("stale", "Offline", { availableHosts: 0 }), game("ready", "Dynamic host title", { availableHosts: 1 })];
+  const personalGames = [game("ready", "Account copy", { availableHosts: 0 }), game("private", "Private", { availableHosts: 1 })];
+  for (const signedIn of [false, true]) {
+    const views = selectLibraryViews(publicGames, personalGames, signedIn);
+    assert.deepEqual(views.communityGames.map(item => item.id), ["ready"]);
+    assert.equal(views.communityGames[0].availableHosts, 1);
+    assert.equal(views.communityGames[0].accountOwned, signedIn);
+    assert.deepEqual(views.accountGames.map(item => item.id), signedIn ? ["private"] : []);
+  }
+  assert.deepEqual(selectLibraryViews([], personalGames, true).communityGames, []);
 });

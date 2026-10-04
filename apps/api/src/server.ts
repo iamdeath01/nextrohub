@@ -498,7 +498,12 @@ export async function buildServer(config: Config) {
         AND ((g.rights_status='cleared' AND NOT g.personal_only)
           OR (g.rights_status='cleared' AND g.personal_only AND g.shared_free)
           OR (g.personal_only AND g.community_published AND g.rights_status NOT IN ('revoked','blocked')))
-      GROUP BY g.id HAVING g.id<>$2 ORDER BY available_hosts DESC,g.title`,
+      GROUP BY g.id
+      HAVING g.id<>$2 AND count(DISTINCT m.id) FILTER (WHERE i.enabled AND m.hosting_enabled
+        AND m.last_seen>now()-interval '30 seconds'
+        AND NOT EXISTS(SELECT 1 FROM sessions sc WHERE sc.machine_id=m.id
+          AND sc.status=ANY($1::text[])))>0
+      ORDER BY available_hosts DESC,g.title`,
       [LIVE_STATUSES, "00000000-0000-4000-8000-000000000001"]);
     const demand = await pool.query(`SELECT s.game_id,count(*)::integer AS n FROM sessions s
       JOIN payment_orders o ON o.session_id=s.id WHERE s.created_at>now()-interval '15 minutes'
@@ -1075,6 +1080,47 @@ export async function buildServer(config: Config) {
         gameplayMode: found.rows[0].gameplay_mode,
         enabled: row.enabled, controllerSupported: row.controller_supported,
         keyboardSupported: row.keyboard_supported, mouseSupported: row.mouse_supported } };
+  });
+  app.post<{ Params: { id: string } }>("/host/installations/:id/publish", async (request) => {
+    const id = uuid(request.params.id, "installation ID");
+    const installation = await pool.query("SELECT machine_id FROM installations WHERE id=$1", [id]);
+    if (!installation.rowCount) throw new AppError(404, "Installation not found");
+    await requireMachineAccess(request, installation.rows[0].machine_id);
+    const published = await transaction(async (client) => {
+      const found = await client.query(`SELECT i.id,i.machine_id,i.game_id,i.enabled,
+          i.keyboard_supported,i.mouse_supported,m.owner_id AS machine_owner_id,
+          g.created_by AS game_owner_id,g.title,g.personal_only,g.rights_status,
+          g.gameplay_mode,g.library_hidden,g.community_published
+        FROM installations i JOIN machines m ON m.id=i.machine_id
+        JOIN games g ON g.id=i.game_id WHERE i.id=$1 FOR UPDATE OF i,m,g`, [id]);
+      if (!found.rowCount) throw new AppError(404, "Installation not found");
+      const row = found.rows[0];
+      if (row.machine_owner_id !== row.game_owner_id) {
+        throw new AppError(403, "Community publishing is limited to a game's creator on their own PC");
+      }
+      if (!row.personal_only) throw new AppError(409, "Only a personal game can be published from this installation");
+      if (!isOfflineGame(row.gameplay_mode)) throw new AppError(409, "Confirm offline play before publishing this title");
+      if (row.library_hidden) throw new AppError(409, "Restore this title to the owner's library before publishing it");
+      if (["revoked", "blocked"].includes(row.rights_status)) {
+        throw new AppError(409, "This title is blocked from community play");
+      }
+      if (!row.enabled) throw new AppError(409, "Enable this installation after a successful capture test before publishing it");
+      if (!row.keyboard_supported || !row.mouse_supported) {
+        throw new AppError(409, "Verify keyboard and mouse input before publishing this title");
+      }
+      const updated = await client.query(`UPDATE games SET community_published=true
+        WHERE id=$1 AND created_by=$2 AND personal_only
+        RETURNING title,personal_only,rights_status,gameplay_mode,library_hidden,community_published`,
+        [row.game_id, row.game_owner_id]);
+      if (!updated.rowCount) throw new AppError(409, "This title is no longer available for community publishing");
+      return { ...row, ...updated.rows[0], community_published: true };
+    });
+    return { installation: { id: published.id, machineId: published.machine_id, gameId: published.game_id,
+      enabled: published.enabled, keyboardSupported: published.keyboard_supported,
+      mouseSupported: published.mouse_supported,
+      game: { title: published.title, personalOnly: Boolean(published.personal_only),
+        communityPublished: true, rightsStatus: published.rights_status,
+        gameplayMode: published.gameplay_mode, libraryHidden: Boolean(published.library_hidden) } } };
   });
   app.get<{ Params: { id: string } }>("/host/installations/:id", async (request) => {
     const id = uuid(request.params.id, "installation ID");

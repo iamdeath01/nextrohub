@@ -648,7 +648,53 @@ pub(crate) async fn enable_tested_game(installation_id: String) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn test_installation(installation_id: String) -> Result<()> {
+/// Explicitly publish a locally mapped, already tested installation.
+/// The API verifies machine ownership and that the installation is eligible.
+pub(crate) async fn publish_tested_game(installation_id: String) -> Result<()> {
+    let config = config::load()?;
+    let installation = config
+        .installations
+        .get(&installation_id)
+        .context("Game is not mapped on this PC")?;
+    config::validate_installation(installation)
+        .context("Game is no longer available at its saved location")?;
+
+    let response = http_client()?
+        .post(api_url(
+            &config.api_url,
+            &format!("/host/installations/{installation_id}/publish"),
+        )?)
+        .bearer_auth(&config.agent_token)
+        .send()
+        .await
+        .context("Could not reach P2Playr to share this game")?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        let detail = serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| body.trim().to_owned());
+        let detail = if detail.is_empty() {
+            "P2Playr rejected the sharing request".to_owned()
+        } else {
+            detail.chars().take(400).collect()
+        };
+        bail!("Could not share this game (HTTP {status}): {detail}");
+    }
+    Ok(())
+}
+
+/// Run the local capture test and return whether the API identified this as a
+/// personal game. Personal games need the explicit publish request after they
+/// are enabled; catalog games are already community-listed.
+pub(crate) async fn test_installation(installation_id: String) -> Result<bool> {
     let config = config::load()?;
     let game = config
         .installations
@@ -682,7 +728,7 @@ pub(crate) async fn test_installation(installation_id: String) -> Result<()> {
         "pc".into(),
     )
     .await?;
-    enable_tested_game(installation_id).await
+    Ok(trusted)
 }
 
 pub(crate) async fn off() -> Result<()> {

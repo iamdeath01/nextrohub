@@ -190,8 +190,7 @@ pub fn run(runtime: Handle) -> Result<()> {
             signing_in: false,
             close_after_stop: false,
             status:
-                "Connect your account to start sharing your games."
-                    .into(),
+                "Connect your account, then test and share a game before hosting.".into(),
         });
         GUI_STATE = &mut *state;
         let title = wide("P2Playr Host");
@@ -276,7 +275,7 @@ unsafe extern "system" fn window_proc(
             }
             SetTimer(hwnd, TIMER_ID, 150, None);
             set_status(
-                "Connect your account to start sharing your games.",
+                "Connect your account, then test and share a game before hosting.",
             );
             set_connection_copy(false);
             if let Ok(config) = config::load() {
@@ -286,7 +285,7 @@ unsafe extern "system" fn window_proc(
                 }
                 set_connection_copy(true);
                 set_status(
-                    "Account connected. Your saved games are ready below.",
+                    "Account connected. Add a game, then test and share it before hosting.",
                 );
             }
             set_manual_connect_visible(false);
@@ -355,7 +354,7 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
     button(hwnd, instance, ID_DASHBOARD, "Connect account", 780, 32, 188, 40, false)?;
 
     let hero = label(hwnd, instance, "Make room for more players.", 56, 128, 600, 36, 26)?;
-    let note = label(hwnd, instance, "Share your games while this PC is idle.", 56, 170, 590, 24, 16)?;
+    let note = label(hwnd, instance, "Test & share a game before hosting.", 56, 170, 590, 24, 16)?;
     button(hwnd, instance, ID_ENABLE, "Start hosting", 724, 130, 220, 44, true)?;
     button(hwnd, instance, ID_STOP, "Stop hosting", 724, 180, 105, 34, false)?;
     button(hwnd, instance, ID_RUN_BACKGROUND, "Minimize", 839, 180, 105, 34, false)?;
@@ -364,9 +363,9 @@ unsafe fn create_controls(hwnd: HWND) -> Result<()> {
     button(hwnd, instance, ID_PAIR, "Connect PC", 470, 196, 174, 32, true)?;
 
     let games_saved_label = label(hwnd, instance, "Your game library", 56, 278, 370, 28, 21)?;
-    label(hwnd, instance, "Select a game to check that it is ready to stream.", 56, 312, 390, 18, 14)?;
+    label(hwnd, instance, "Test & share a game before players can find it.", 56, 312, 390, 18, 14)?;
     listbox(hwnd, instance, ID_INSTALLED, 56, 336, 390, 224)?;
-    button(hwnd, instance, ID_TEST, "Test selected game", 56, 566, 390, 36, false)?;
+    button(hwnd, instance, ID_TEST, "Test & share game", 56, 566, 390, 36, false)?;
 
     label(hwnd, instance, "Add a game", 510, 278, 200, 28, 21)?;
     button(hwnd, instance, ID_SCAN, "Scan libraries", 792, 276, 152, 34, false)?;
@@ -738,8 +737,14 @@ unsafe fn update_hosting_visuals() {
     let running = state.host_child.is_some();
     let stopping = state.stop_started.is_some();
     let connected = state.paired_machine_id.is_some();
-    let title = if stopping { "Finishing your hosting session…" } else if running { "Your PC is open to players." } else if connected { "Your next player starts here." } else { "Make room for more players." };
-    let note = if running { "Hosting is on. Keep this PC idle and the app running." } else if connected { "Test a saved game, then go online when your PC is idle." } else { "Connect your account, add a game, and share when you are ready." };
+    let title = if stopping { "Finishing your hosting session…" } else if running { "Hosting connected" } else if connected { "Share a tested game to get started." } else { "Make room for more players." };
+    let note = if running {
+        "Only tested, shared games appear. Keep this PC idle."
+    } else if connected {
+        "Test & share a game, then start hosting."
+    } else {
+        "Connect your account, add a game, then test & share it before hosting."
+    };
     for (id, text) in [(ID_HERO_TITLE,title),(ID_HERO_NOTE,note)] {
         if let Some(control) = state.controls.get(&id) { SetWindowTextW(*control, wide(text).as_ptr()); }
     }
@@ -821,7 +826,7 @@ unsafe fn pair_machine() {
         let result = app::pair_from_code(&code).await;
         let message = result
             .map(|_| {
-                "PC connected. Refresh games, add one privately, test it, then start hosting."
+                "PC connected. Add a game, test & share it, then start hosting."
                     .into()
             })
             .unwrap_or_else(|error| format!("Could not connect this PC: {error:#}"));
@@ -882,7 +887,7 @@ unsafe fn set_connection_copy(connected: bool) {
             wide(if connected {
                 "HOST / ACCOUNT CONNECTED"
             } else {
-                "Connect your account to start sharing your games."
+                "Connect your account, then test and share a game before hosting."
             })
             .as_ptr(),
         );
@@ -994,7 +999,7 @@ unsafe fn poll_pairing_state() {
         clear_field(ID_PAIR_CODE);
         set_manual_connect_visible(false);
         refresh_installed();
-        set_status("Account connected. Your saved games are ready below.");
+        set_status("Account connected. Add a game, then test and share it before hosting.");
     }
 }
 
@@ -1315,7 +1320,7 @@ unsafe fn add_game() {
 
 unsafe fn test_selected_game() {
     let Some(game) = selected_installed() else {
-        set_status("Select a saved game to run its local capture and encoder test.");
+        set_status("Select a saved game to run its capture test and share it.");
         return;
     };
     test_game(game);
@@ -1328,7 +1333,7 @@ unsafe fn test_game(game: LocalGame) {
         config::LaunchMethod::CustomExe =>
             "The selected game may take up to 60 seconds to open. The capture and audio test takes about 15–40 seconds after it opens.",
     };
-    let status_message = format!("Testing {}. {launch_wait}", game.title);
+    let status_message = format!("Testing {} before sharing it. {launch_wait}", game.title);
     let Some(state) = state_mut() else {
         return;
     };
@@ -1347,13 +1352,32 @@ unsafe fn test_game(game: LocalGame) {
             let _ = tx.send(Completion::TestDone(format!("PC setup needs attention: {message}")));
             return;
         }
-        let message = app::test_installation(game.id)
-            .await
-            .map(|_| format!(
-                "{} passed the local capture test. Play privately, or publish it from the website to earn coins while this PC is idle.",
+        let message = match app::test_installation(game.id.clone()).await {
+            Err(error) => format!(
+                "Test & share stopped for {}: {error:#}. No publish request was sent. Check the game, launcher, PC setup, or connection details, then retry.",
                 game.title
-            ))
-            .unwrap_or_else(|error| format!("Local capture test needs attention: {error:#}"));
+            ),
+            Ok(personal_game) => match app::enable_tested_game(game.id.clone()).await {
+                Err(error) => format!(
+                    "Capture passed for {}, but P2Playr could not enable its listing: {error:#}. Check the connection and retry Test & share game.",
+                    game.title
+                ),
+                Ok(()) if !personal_game => format!(
+                    "Capture passed and {} is enabled in the P2Playr catalog. Players can find it while hosting is on; keep this PC idle and the app running.",
+                    game.title
+                ),
+                Ok(()) => match app::publish_tested_game(game.id).await {
+                    Ok(()) => format!(
+                        "{} passed capture and is shared. Players can find it while hosting is on; keep this PC idle and the app running.",
+                        game.title
+                    ),
+                    Err(error) => format!(
+                        "Capture passed and {} is enabled on this PC, but sharing was not confirmed: {error:#}. Check game eligibility and the connection, then retry Test & share game.",
+                        game.title
+                    ),
+                },
+            },
+        };
         let _ = tx.send(Completion::TestDone(message));
     });
     set_status(&status_message);
@@ -1388,7 +1412,7 @@ unsafe fn enable_hosting() {
             }
         }
     });
-    set_status("Checking FFmpeg and NVENC before starting the host…");
+    set_status("Checking FFmpeg and NVENC. Test & share a game first; only shared games appear to players.");
 }
 
 unsafe fn check_pc() {
@@ -1473,7 +1497,7 @@ unsafe fn install_ffmpeg() {
                     "FFmpeg installed, but this PC still needs attention: {error:#}. The selected package may not include a required capture filter or your PC may not have supported NVIDIA encoding."
                 )
             })?;
-            Ok("FFmpeg installed and PC checks passed. You can now test a game or enable hosting.".to_owned())
+            Ok("FFmpeg installed and PC checks passed. You can now test & share a game or start hosting.".to_owned())
         });
         let result = result.map_err(|error| format!(
             "Video component setup needs attention: {error}. This installs only for your Windows account from the WinGet source and does not change firewall or admin settings."
@@ -1604,16 +1628,16 @@ unsafe fn pump_completions() {
                     );
                     let count = state.discovered.len();
                     if count == 0 {
-                        set_status("No installed Steam or Epic games were found. Choose a local .exe to add a private entry.");
+                        set_status("No installed Steam or Epic games were found. Choose a local .exe to add a private entry, then test & share it.");
                     } else {
-                        set_status(&format!("Found {count} game(s). Select one to add, or browse for another executable. Publish shared games from your dashboard."));
+                        set_status(&format!("Found {count} game(s). Select one to add privately, confirm offline play, then test & share it."));
                     }
                 }
                 clear_offline_confirmation();
                 update_custom_launch_button();
             }
             Completion::Added(Ok(_id)) => {
-                set_status(&format!("Game added to your library. Select it and run a quick test before hosting."));
+                set_status("Game added to your library. Select it and choose Test & share game before hosting.");
                 refresh_installed();
             }
             Completion::Added(Err(error)) => {
@@ -1765,7 +1789,7 @@ unsafe fn start_host_child() {
                     ShowWindow(*button, SW_SHOW);
                 }
             }
-            set_status("Hosting is on. Players can now use your shared games. You can minimize this window.");
+            set_status("Hosting is on. Only tested and shared games are available to players. Keep this PC idle; you can minimize this window.");
         }
         Err(error) => set_status(&format!("Could not start the host agent: {error}")),
     }

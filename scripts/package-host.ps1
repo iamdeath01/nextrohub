@@ -136,10 +136,10 @@ and FFmpeg with the gfxcapture filter, h264_nvenc encoder, and libopus encoder.
    Connect this PC. The app connects automatically and remembers your PC.
    Permanent credentials stay encrypted for this Windows account. Connection
    help provides a manual fallback when browser connection is unavailable.
-2. Refresh installed games and select an offline Steam or Epic title. Choose its actual
-   game executable when needed. Use Add custom game... for a custom .exe, then
-   confirm This game supports offline play, then choose Add game. Test
-   game verifies launch and capture before enabling that local installation.
+2. Choose Scan libraries for an offline Steam or Epic title, or Browse .exe
+   for a custom game. Confirm This game supports offline play and choose
+   Add to library. Select the saved game and click Test & share game.
+   Only after a successful capture test does Host enable and publish it.
    Store launchers may require their own sign-in, update or Play click locally.
    The Host captures the selected game, never the launcher's account screen.
 3. Choose Start hosting and play from the website in Phone or PC
@@ -158,8 +158,9 @@ controller is separate; keyboard/mouse touch mappings work without it.
 The stream fits the actual game frame automatically. Unrecognized games keep
 their native display mode and window size. If a game's fullscreen mode cannot
 be captured, select Windowed or Borderless in that game and test it again.
-Games stay private until the owner publishes them for community play on the
-website. Shared play costs 5 coins per session; the host receives the full 5
+Imported games stay private until you explicitly click Test & share game
+and the capture test and publication succeed. The public catalog shows only
+shared games with an online, available host; stopped or busy PCs are excluded. Shared play costs 5 coins per session; the host receives the full 5
 coins once playback is confirmed and the session settles. New accounts start
 with 100 coins. Playing from your own PC is free.
 Publishing approves use of your signed-in Windows/game profile while you are

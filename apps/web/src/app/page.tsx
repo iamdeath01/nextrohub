@@ -13,7 +13,7 @@ import { RecoveryCodeModal } from "@/components/RecoveryCodeModal";
 import { loadPlayMode, savePlayMode, type PlayMode } from "@/lib/playModePreference";
 import { checkoutOptions, DEFAULT_SESSION_PRICE_COIN_UNITS, type PlatformPaymentConfig } from "@/lib/checkoutOptions";
 import { checkoutWalletAction } from "@/lib/checkoutWalletAction";
-import { mergeLibraryGames, type LibraryGame } from "@/lib/library";
+import { selectLibraryViews, type LibraryGame } from "@/lib/library";
 import { isFreeSession, isPrivateGame } from "@/lib/gameAccess";
 
 function savedPlayMode(): PlayMode {
@@ -30,7 +30,7 @@ function GameCard({ game, index, onClick, coinScale, sessionPriceCoinUnits }: { 
   return <button className={`game-card card-art-${index % 6}`} onClick={onClick} aria-label={`View hosts for ${game.title}`}>
     {game.imageUrl && <span className="game-card-image" style={{ backgroundImage: `url(${game.imageUrl})` }}/>}
     <span className="game-card-shine"/>
-    <span className="game-card-top"><span className={`availability-badge ${live ? "available" : "unavailable"}`}><span/>{live ? `${game.availableHosts} ${game.availableHosts === 1 ? "PC" : "PCs"} ready` : "No PC online"}</span><span className="card-arrow"><ArrowUpRight size={18}/></span></span>
+    <span className="game-card-top"><span className={`availability-badge ${live ? "available" : "unavailable"}`}><span/>{live ? `${game.availableHosts} ${game.availableHosts === 1 ? "PC" : "PCs"} ready` : "Not ready to play"}</span><span className="card-arrow"><ArrowUpRight size={18}/></span></span>
     <span className="game-card-monogram" aria-hidden="true">{game.title.slice(0, 1)}</span>
     <span className="game-card-bottom">{game.accountOwned && <span className="game-owner-badge"><MonitorPlay size={13}/>{isPrivateGame(game) ? "PRIVATE · YOUR PC" : "YOUR PC · COMMUNITY"}</span>}<span className="game-title">{game.title}</span><span className="game-card-meta"><span>{gameOffer} · {game.availableHosts} ready</span><ArrowRight size={17}/></span></span>
   </button>;
@@ -218,14 +218,32 @@ export default function HomePage() {
   const [paymentConfigLoading, setPaymentConfigLoading] = useState(true);
   const [paymentConfigError, setPaymentConfigError] = useState("");
   const paymentConfigRevision = useRef(0);
+  const catalogRevision = useRef(0);
   const previousUserId = useRef<string | null | undefined>(undefined);
 
   const loadGames = useCallback(async () => {
-    try { const result = await api<{ games: Game[] }>("/games"); setGames(result.games.filter(game => game.gameplayMode === "offline")); setLoadError(""); }
-    catch (cause) { setLoadError(cause instanceof Error ? cause.message : "Could not load games."); }
-    finally { setLoading(false); }
+    const revision = ++catalogRevision.current;
+    try {
+      const result = await api<{ games: Game[] }>("/games");
+      if (revision === catalogRevision.current) {
+        setGames(result.games.filter(game => game.gameplayMode === "offline")); setLoadError("");
+      }
+    }
+    catch (cause) { if (revision === catalogRevision.current) setLoadError(cause instanceof Error ? cause.message : "Could not load games."); }
+    finally { if (revision === catalogRevision.current) setLoading(false); }
   }, []);
-  useEffect(() => { void loadGames(); const refresh = window.setInterval(() => void loadGames(), 20000); return () => window.clearInterval(refresh); }, [loadGames]);
+  useEffect(() => {
+    const refreshVisible = () => { if (document.visibilityState === "visible") void loadGames(); };
+    void loadGames();
+    const refresh = window.setInterval(refreshVisible, 10000);
+    window.addEventListener("focus", refreshVisible);
+    document.addEventListener("visibilitychange", refreshVisible);
+    return () => {
+      window.clearInterval(refresh);
+      window.removeEventListener("focus", refreshVisible);
+      document.removeEventListener("visibilitychange", refreshVisible);
+    };
+  }, [loadGames]);
   const loadPlatformConfig = useCallback(async () => {
     const revision = ++paymentConfigRevision.current;
     setPaymentConfigLoading(true); setPaymentConfigError("");
@@ -262,16 +280,14 @@ export default function HomePage() {
 
   const visiblePersonalGames = useMemo(() => user && personalLoadedFor === user.id
     ? personalGames.filter(game => game.gameplayMode === "offline" && game.libraryHidden !== true) : [], [user?.id, personalLoadedFor, personalGames]);
-  const libraryGames = useMemo(() => mergeLibraryGames(games, visiblePersonalGames, Boolean(user)), [games, visiblePersonalGames, user?.id]);
-  const privateLibraryGames = useMemo(() => libraryGames.filter(game => game.accountOwned && isPrivateGame(game)), [libraryGames]);
-  const communityGames = useMemo(() => libraryGames.filter(game => !game.accountOwned || !isPrivateGame(game)), [libraryGames]);
+  const { accountGames: accountLibraryGames, communityGames } = useMemo(() => selectLibraryViews(games, visiblePersonalGames, Boolean(user)), [games, visiblePersonalGames, user?.id]);
   const libraryLoading = loading || authLoading;
-  const filteredPrivateGames = useMemo(() => privateLibraryGames
-    .filter(game => game.title.toLowerCase().includes(query.trim().toLowerCase())), [privateLibraryGames, query]);
+  const filteredAccountGames = useMemo(() => accountLibraryGames
+    .filter(game => game.title.toLowerCase().includes(query.trim().toLowerCase())), [accountLibraryGames, query]);
   const filtered = useMemo(() => communityGames
     .filter(game => game.title.toLowerCase().includes(query.trim().toLowerCase()))
     .sort((a, b) => b.availableHosts - a.availableHosts), [communityGames, query]);
-  const liveCount = libraryGames.reduce((sum, game) => sum + game.availableHosts, 0);
+  const liveCount = communityGames.length;
   const quickGames = communityGames.slice(0, 3);
 
   function chooseHost(host: Host) {
@@ -296,24 +312,25 @@ export default function HomePage() {
 
   return <>
     <div className="site-wrap">
-      <header className="site-header"><Link href="/" className="brand" aria-label="P2Playr home"><span className="brand-mark"><Gamepad2 size={21}/></span><span>P2Playr</span></Link><nav><Link href="/" className="nav-active">Offline games</Link><Link href="/host">Host a PC</Link></nav><div className="header-right"><span className="header-live"><span className="live-dot"/>{liveCount > 0 ? `${liveCount} live game ${liveCount === 1 ? "slot" : "slots"}` : "Hosts coming online"}</span>{authLoading ? <span className="account-skeleton"/> : user ? <div className="account-wrap"><button className="account-button" onClick={() => setMenuOpen(current => !current)}><UserRound size={16}/><span>{user.name.split(" ")[0]}</span><ChevronDown size={14}/></button>{menuOpen && <div className="account-menu surface"><span>{user.email}</span><button onClick={() => { setWalletOpen(true); setMenuOpen(false); }}><Coins size={15}/> Coins & transfers</button><button onClick={() => { setHistoryOpen(true); setMenuOpen(false); }}><Clock3 size={15}/> Play history</button><button onClick={() => { setRecoveryOpen(true); setMenuOpen(false); }}><LockKeyhole size={15}/> Account recovery code</button><Link href="/host" onClick={() => setMenuOpen(false)}>Host dashboard</Link><button onClick={() => { void logout(); setMenuOpen(false); }}>Sign out</button></div>}</div> : <button className="button button-outline sign-in" onClick={() => setAuthOpen(true)}>Sign in <ArrowRight size={16}/></button>}</div></header>
+      <header className="site-header"><Link href="/" className="brand" aria-label="P2Playr home"><span className="brand-mark"><Gamepad2 size={21}/></span><span>P2Playr</span></Link><nav><Link href="/" className="nav-active">Offline games</Link><Link href="/host">Host a PC</Link></nav><div className="header-right"><span className="header-live"><span className="live-dot"/>{liveCount > 0 ? `${liveCount} ${liveCount === 1 ? "game" : "games"} ready` : "No hosts online"}</span>{authLoading ? <span className="account-skeleton"/> : user ? <div className="account-wrap"><button className="account-button" onClick={() => setMenuOpen(current => !current)}><UserRound size={16}/><span>{user.name.split(" ")[0]}</span><ChevronDown size={14}/></button>{menuOpen && <div className="account-menu surface"><span>{user.email}</span><button onClick={() => { setWalletOpen(true); setMenuOpen(false); }}><Coins size={15}/> Coins & transfers</button><button onClick={() => { setHistoryOpen(true); setMenuOpen(false); }}><Clock3 size={15}/> Play history</button><button onClick={() => { setRecoveryOpen(true); setMenuOpen(false); }}><LockKeyhole size={15}/> Account recovery code</button><Link href="/host" onClick={() => setMenuOpen(false)}>Host dashboard</Link><button onClick={() => { void logout(); setMenuOpen(false); }}>Sign out</button></div>}</div> : <button className="button button-outline sign-in" onClick={() => setAuthOpen(true)}>Sign in <ArrowRight size={16}/></button>}</div></header>
 
       <main className="home-main">
-        {user && <section className="private-library" id="my-pc"><div className="private-library-head"><div><span className="eyebrow">GAMES ON YOUR ACCOUNT</span><h2>Your PC games</h2><p>Games you keep private are shown here. Your published games appear in the community catalog with a “Your PC” label.</p></div>{privateLibraryGames.length > 0 && <Link href="/host#personal-games" className="button button-outline">Manage games <ArrowRight size={16}/></Link>}</div>
-          {personalLoadError ? <div className="account-library-error" role="alert"><span>Could not load the games linked to this account: {personalLoadError}</span><button className="button button-outline" onClick={() => setPersonalRevision(current => current + 1)}>Try again</button></div>
-            : personalLoadedFor !== user.id ? <div className="game-grid account-library-loading" aria-label="Loading your PC games"><div className="game-card-skeleton"/><div className="game-card-skeleton"/></div>
-              : privateLibraryGames.length > 0 && filteredPrivateGames.length > 0 ? <div className="game-grid">{filteredPrivateGames.map((game, index) => <GameCard key={game.id} game={game} index={index} coinScale={platformConfig?.coinScale ?? 100} sessionPriceCoinUnits={platformConfig?.sessionPriceCoinUnits ?? DEFAULT_SESSION_PRICE_COIN_UNITS} onClick={() => setSelectedGame(game)}/>)}</div>
-                : privateLibraryGames.length > 0 && query ? <div className="private-library-empty">No private games match “{query}”.</div>
-                : <div className="private-library-empty"><MonitorPlay size={20}/><span>No private games are linked to this account yet. You can play community games below without owning a gaming PC.</span></div>}
-        </section>}
-        <section className="hero"><div className="hero-copy"><span className="eyebrow hero-eyebrow"><span className="eyebrow-line"/> OFFLINE PC GAMES</span><h1>Play offline PC<br/><em>games anywhere.</em></h1><p>Play on your phone or PC browser; you don’t need to own a gaming PC. Games run from community Windows PCs. Steam or EA may need an initial sign-in; games that require online servers aren’t supported.</p><div className="hero-search"><Search size={22}/><input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search offline games…" aria-label="Search games"/>{query && <button onClick={() => setQuery("")} aria-label="Clear search"><X size={18}/></button>}<span className="search-shortcut">EXPLORE</span></div><div className="hero-quick"><span className="eyebrow">{liveCount ? "READY NOW" : "IN THE LIBRARY"}</span>{quickGames.map(game => <button key={game.id} onClick={() => setSelectedGame(game)}>{game.title}<span>{game.availableHosts ? `${game.availableHosts} PC ready` : "View game"}</span><ArrowRight size={14}/></button>)}</div></div><div className="hero-visual" aria-hidden="true"><div className="visual-orbit orbit-one"/><div className="visual-orbit orbit-two"/><div className="visual-monitor"><div className="visual-screen"><div className="visual-horizon"/><div className="visual-sun"/><div className="visual-mountain mountain-back"/><div className="visual-mountain mountain-front"/><span className="screen-chip"><span className="live-dot"/> STREAMING</span></div><div className="visual-monitor-stand"/></div><div className="floating-controller"><Gamepad2 size={54} strokeWidth={1.5}/></div><div className="visual-stat"><Signal size={15}/><span>LIVE GAME STREAM</span></div></div></section>
+        <section className="hero"><div className="hero-copy"><span className="eyebrow hero-eyebrow"><span className="eyebrow-line"/> OFFLINE PC GAMES</span><h1>Play offline PC<br/><em>games anywhere.</em></h1><p>Play on your phone or PC browser; you don’t need to own a gaming PC. Games run from community Windows PCs. Steam or EA may need an initial sign-in; games that require online servers aren’t supported.</p><div className="hero-search"><Search size={22}/><input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search offline games…" aria-label="Search games"/>{query && <button onClick={() => setQuery("")} aria-label="Clear search"><X size={18}/></button>}<span className="search-shortcut">EXPLORE</span></div><div className="hero-quick"><span className="eyebrow">{liveCount ? "READY NOW" : "WAITING FOR HOSTS"}</span>{quickGames.map(game => <button key={game.id} onClick={() => setSelectedGame(game)}>{game.title}<span>{game.availableHosts ? `${game.availableHosts} PC ready` : "View game"}</span><ArrowRight size={14}/></button>)}</div></div><div className="hero-visual" aria-hidden="true"><div className="visual-orbit orbit-one"/><div className="visual-orbit orbit-two"/><div className="visual-monitor"><div className="visual-screen"><div className="visual-horizon"/><div className="visual-sun"/><div className="visual-mountain mountain-back"/><div className="visual-mountain mountain-front"/><span className="screen-chip"><span className="live-dot"/> STREAMING</span></div><div className="visual-monitor-stand"/></div><div className="floating-controller"><Gamepad2 size={54} strokeWidth={1.5}/></div><div className="visual-stat"><Signal size={15}/><span>LIVE GAME STREAM</span></div></div></section>
 
         <section className="catalog" id="games"><div className="section-heading"><div><span className="eyebrow">PLAYABLE GAMES</span><h2>{query ? "Search results" : "Offline PC games"}</h2><p>{query ? `Games matching “${query}”` : user ? "Community games are open to every account. Your private games appear only for you." : "Browse games shared by the community. Sign in when you’re ready to book a PC."}</p></div><div className="catalog-count"><SlidersHorizontal size={15}/>{libraryLoading ? "Loading games…" : `${filtered.length} ${filtered.length === 1 ? "game" : "games"}`}</div></div>
-          {libraryLoading ? <div className="game-grid" aria-label="Loading offline games"><div className="game-card-skeleton"/><div className="game-card-skeleton"/><div className="game-card-skeleton"/></div> : filtered.length ? <div className="game-grid">{filtered.map((game, index) => <GameCard key={game.id} game={game} index={index} coinScale={platformConfig?.coinScale ?? 100} sessionPriceCoinUnits={platformConfig?.sessionPriceCoinUnits ?? DEFAULT_SESSION_PRICE_COIN_UNITS} onClick={() => setSelectedGame(game)}/>)}</div> : loadError ? <div className="catalog-empty"><Wifi size={30}/><h3>Couldn’t load community games</h3><p>{loadError}</p><button className="button button-secondary" onClick={() => void loadGames()}>Try again</button></div> : query ? <div className="catalog-empty"><Search size={30}/><h3>No matching community games</h3><p>Try another search or browse all games.</p><button className="button button-secondary" onClick={() => setQuery("")}>Show all games</button></div> : <div className="catalog-empty"><MonitorPlay size={30}/><h3>No community games are listed yet</h3><p>{privateLibraryGames.length ? "Your private games are shown above. Community games become available when a host shares one." : "Community games will appear here when a host shares one. You can play them without owning a gaming PC."}</p>{!user && <button className="button button-primary" onClick={() => setAuthOpen(true)}>Sign in to book a PC <ArrowRight size={16}/></button>}</div>}
+          {libraryLoading ? <div className="game-grid" aria-label="Loading offline games"><div className="game-card-skeleton"/><div className="game-card-skeleton"/><div className="game-card-skeleton"/></div> : filtered.length ? <div className="game-grid">{filtered.map((game, index) => <GameCard key={game.id} game={game} index={index} coinScale={platformConfig?.coinScale ?? 100} sessionPriceCoinUnits={platformConfig?.sessionPriceCoinUnits ?? DEFAULT_SESSION_PRICE_COIN_UNITS} onClick={() => setSelectedGame(game)}/>)}</div> : loadError ? <div className="catalog-empty"><Wifi size={30}/><h3>Couldn’t load community games</h3><p>{loadError}</p><button className="button button-secondary" onClick={() => void loadGames()}>Try again</button></div> : query ? <div className="catalog-empty"><Search size={30}/><h3>No matching community games</h3><p>Try another search or browse all games.</p><button className="button button-secondary" onClick={() => setQuery("")}>Show all games</button></div> : <div className="catalog-empty"><MonitorPlay size={30}/><h3>No hosted games available right now</h3><p>{accountLibraryGames.length ? "Your account games are shown above. In the Host app, test and share a game, then keep hosting on." : "Games appear automatically when a host shares a tested game and their PC is online and free. You do not need your own gaming PC to play."}</p>{!user && <button className="button button-primary" onClick={() => setAuthOpen(true)}>Sign in to book a PC <ArrowRight size={16}/></button>}</div>}
         </section>
 
+        {user && <section className="private-library" id="my-pc"><div className="private-library-head"><div><span className="eyebrow">GAMES ON YOUR ACCOUNT</span><h2>Your PC games</h2><p>Your private and currently unavailable games are shown here. Tested, shared games appear below when their host PC is ready.</p></div>{accountLibraryGames.length > 0 && <Link href="/host#personal-games" className="button button-outline">Manage games <ArrowRight size={16}/></Link>}</div>
+          {personalLoadError ? <div className="account-library-error" role="alert"><span>Could not load the games linked to this account: {personalLoadError}</span><button className="button button-outline" onClick={() => setPersonalRevision(current => current + 1)}>Try again</button></div>
+            : personalLoadedFor !== user.id ? <div className="game-grid account-library-loading" aria-label="Loading your PC games"><div className="game-card-skeleton"/><div className="game-card-skeleton"/></div>
+              : accountLibraryGames.length > 0 && filteredAccountGames.length > 0 ? <div className="game-grid">{filteredAccountGames.map((game, index) => <GameCard key={game.id} game={game} index={index} coinScale={platformConfig?.coinScale ?? 100} sessionPriceCoinUnits={platformConfig?.sessionPriceCoinUnits ?? DEFAULT_SESSION_PRICE_COIN_UNITS} onClick={() => setSelectedGame(game)}/>)}</div>
+                : accountLibraryGames.length > 0 && query ? <div className="private-library-empty">No account games match “{query}”.</div>
+                : <div className="private-library-empty"><MonitorPlay size={20}/><span>No unavailable games on this account. Play any ready community game below, or manage your games in the Host dashboard.</span></div>}
+        </section>}
+
         <section className="how-panel"><div><span className="eyebrow">HOW IT WORKS</span><h2>From search to play,<br/><em>just like that.</em></h2></div><div className="steps"><div><span>01</span><Search size={22}/><strong>Find your game</strong><p>Browse compatible offline PC games.</p></div><div><span>02</span><Signal size={22}/><strong>Choose a host</strong><p>Community play costs 5 coins per session. Your own PC is free.</p></div><div><span>03</span><Gamepad2 size={22}/><strong>Play in your browser</strong><p>Stream the host PC’s game to your device.</p></div></div></section>
-        <section className="host-callout"><div className="host-callout-glow"/><div><span className="eyebrow">OWN A GAMING PC?</span><h2>Host offline PC<br/>games on your PC.</h2><p>Download the Windows Host app, choose and test a compatible game, then publish it when you’re ready. Players can join from a phone or PC browser.</p><div className="host-hero-actions"><a href="/downloads/P2PlayrHostSetup.exe" download className="button button-primary">Download Host for Windows <ArrowRight size={18}/></a><Link href="/host" className="button button-outline">Host setup steps</Link></div></div><div className="earn-card"><span className="earn-card-icon"><MonitorPlay size={22}/></span><span>YOUR PC</span><strong>Ready to host.</strong><div><span>YOU CONTROL</span><b>Games · Availability</b></div></div></section>
+        <section className="host-callout"><div className="host-callout-glow"/><div><span className="eyebrow">OWN A GAMING PC?</span><h2>Host offline PC<br/>games on your PC.</h2><p>Download the Windows Host app, choose a compatible game and click Test & share, then start hosting. Players can join from a phone or PC browser.</p><div className="host-hero-actions"><a href="/downloads/P2PlayrHostSetup.exe" download className="button button-primary">Download Host for Windows <ArrowRight size={18}/></a><Link href="/host" className="button button-outline">Host setup steps</Link></div></div><div className="earn-card"><span className="earn-card-icon"><MonitorPlay size={22}/></span><span>YOUR PC</span><strong>Ready to host.</strong><div><span>YOU CONTROL</span><b>Games · Availability</b></div></div></section>
       </main>
       <footer className="site-footer"><Link href="/" className="brand" aria-label="P2Playr home"><span className="brand-mark"><Gamepad2 size={18}/></span><span>P2Playr</span></Link><span>Offline PC games hosted by the community.</span><Link href="/host">Host offline games <ArrowUpRight size={14}/></Link></footer>
     </div>
