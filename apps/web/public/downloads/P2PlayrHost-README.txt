@@ -12,10 +12,10 @@ and FFmpeg with the gfxcapture filter, h264_nvenc encoder, and libopus encoder.
    Connect this PC. The app connects automatically and remembers your PC.
    Permanent credentials stay encrypted for this Windows account. Connection
    help provides a manual fallback when browser connection is unavailable.
-2. Refresh installed games and select an offline Steam or Epic title. Choose its actual
-   game executable when needed. Use Add custom game... for a custom .exe, then
-   confirm This game supports offline play, then choose Add game. Test
-   game verifies launch and capture before enabling that local installation.
+2. Choose Scan libraries for an offline Steam or Epic title, or Browse .exe
+   for a custom game. Confirm This game supports offline play and choose
+   Add to library. Select the saved game and click Test & share game.
+   Only after a successful capture test does Host enable and publish it.
    Store launchers may require their own sign-in, update or Play click locally.
    The Host captures the selected game, never the launcher's account screen.
 3. Choose Start hosting and play from the website in Phone or PC
@@ -34,8 +34,9 @@ controller is separate; keyboard/mouse touch mappings work without it.
 The stream fits the actual game frame automatically. Unrecognized games keep
 their native display mode and window size. If a game's fullscreen mode cannot
 be captured, select Windowed or Borderless in that game and test it again.
-Games stay private until the owner publishes them for community play on the
-website. Shared play costs 5 coins per session; the host receives the full 5
+Imported games stay private until you explicitly click Test & share game
+and the capture test and publication succeed. The public catalog shows only
+shared games with an online, available host; stopped or busy PCs are excluded. Shared play costs 5 coins per session; the host receives the full 5
 coins once playback is confirmed and the session settles. New accounts start
 with 100 coins. Playing from your own PC is free.
 Publishing approves use of your signed-in Windows/game profile while you are
@@ -62,7 +63,7 @@ someone plays needs a separate gaming computer or a supported isolated gaming
 session with its own graphics and input; hiding the Host app does not create it.
 
 The Host download does not bundle FFmpeg. The optional winget package is GPL-3.0.
-Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-d59b72a305804c05.exe. If the
+Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-42ea380ea40906c8.exe. If the
 app reports a missing filter, encoder, or NVIDIA device, use a Windows FFmpeg
 build containing all three required components and check again. Host
 logs are saved beside the per-user P2Playr Host configuration as host.log.
@@ -71,4 +72,4 @@ Protected or anti-cheat games, exclusive fullscreen, remote use, and publishers'
 licensing may prevent use. VALORANT is not supported. The process job is not a
 security sandbox; do not host untrusted games on an account with personal data.
 
-Release source: be1afaed3811d5b910992eff09f82c453b32a206-d59b72a305804c05
+Release source: a8c63b12f24bee097bbe5f3f320a327dfe684e70-42ea380ea40906c8
