@@ -1,4 +1,4 @@
-P2Playr Host for Windows (0.2.0)
+﻿P2Playr Host for Windows (0.2.0)
 
 This package contains the Windows desktop host app and command-line tools. It
 does not include a game or FFmpeg. Use a dedicated standard Windows account
@@ -58,12 +58,18 @@ the video encoder at a keyframe; audio and input stay connected.
 In Touch settings, Custom buttons adds labeled keyboard or left/right/middle
 mouse actions. A new button opens placement mode immediately: drag it and press
 Done, or use its saved position sliders. Each game remembers its own layout.
+Every gameplay button can be moved and resized independently. Hold Fire and
+slide the same finger to turn while shooting. Aim can be held or toggled; normal
+look speed, aiming speed, vertical speed, movement dead zone and sprint are
+adjustable. Camera mode never turns a stationary screen tap into a shot.
+Updated direct WebRTC sessions send cumulative camera motion independently of
+reliable key/button edges, with a reliable final motion total for loss recovery.
 The game still uses the active Windows desktop. Independent local work while
 someone plays needs a separate gaming computer or a supported isolated gaming
 session with its own graphics and input; hiding the Host app does not create it.
 
 The Host download does not bundle FFmpeg. The optional winget package is GPL-3.0.
-Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-42ea380ea40906c8.exe. If the
+Install a compatible FFmpeg build or put ffmpeg.exe next to P2PlayrHost-v0.2.0-e13a9b77f8f65889.exe. If the
 app reports a missing filter, encoder, or NVIDIA device, use a Windows FFmpeg
 build containing all three required components and check again. Host
 logs are saved beside the per-user P2Playr Host configuration as host.log.
@@ -72,4 +78,4 @@ Protected or anti-cheat games, exclusive fullscreen, remote use, and publishers'
 licensing may prevent use. VALORANT is not supported. The process job is not a
 security sandbox; do not host untrusted games on an account with personal data.
 
-Release source: a8c63b12f24bee097bbe5f3f320a327dfe684e70-42ea380ea40906c8
+Release source: c00099ecacfc0d12fdee77250d6205b24f1cad89-e13a9b77f8f65889
